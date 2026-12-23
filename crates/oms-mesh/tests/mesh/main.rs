@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
+mod administration;
+#[cfg(test)]
 mod commands;
 #[cfg(test)]
 mod delegation;

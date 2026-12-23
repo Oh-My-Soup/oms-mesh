@@ -15,7 +15,7 @@ use oms_mesh::{
 use tempfile::TempDir;
 
 use crate::support::{
-    SOON, agent, control_plane, home_with, invite, join_config, join_with, next_turn, sees,
+    SOON, agent, control_plane, home_with, invite, join_config, join_with, next_turn, sees, soon,
     state_of, to, to_member, until,
 };
 
@@ -77,6 +77,44 @@ async fn channels_and_policy_survive_and_a_second_program_is_kept_out() {
     lead.send(to("#ops", "after the restart")).await.unwrap();
     let latest = mesh.bus().read(&ops, None, 1).await.unwrap();
     assert_eq!(latest.last_seq, count + 1);
+}
+
+/// Whoever runs a member may still have its handle when the node has ended.
+#[tokio::test]
+async fn an_old_handle_ends_with_its_node_and_does_not_disturb_the_next_run() {
+    let dir = TempDir::new().unwrap();
+    let home = home_with(MeshOneConfig::in_memory()).await;
+    let grants = [("*", MeshCap::worker())];
+    let mut config = join_config(&home, invite(&home, "laptop", &grants).await);
+    config.mesh.data_dir = Some(dir.path().join("laptop"));
+    let laptop = join_with(config).await;
+    let old = agent(laptop.bus(), "Lead");
+    old.send(to("#main", "before")).await.unwrap();
+
+    drop(laptop);
+    assert!(
+        soon("the end of the handle", old.next_event())
+            .await
+            .is_none()
+    );
+    let laptop = join_with(JoinConfig::new(MeshAccess {
+        data_dir: Some(dir.path().join("laptop")),
+        ..MeshAccess::default()
+    }))
+    .await;
+    assert!(old.send(to("#main", "late")).await.is_err());
+
+    let lead = agent(laptop.bus(), "Lead");
+    let receipt = lead.send(to("#main", "after")).await.unwrap();
+    assert_eq!(receipt.undelivered(), None);
+    let main = "#main".parse().unwrap();
+    let page = laptop.bus().read(&main, None, 10).await.unwrap();
+    let texts: Vec<_> = page
+        .messages
+        .iter()
+        .map(|message| message.body.as_str())
+        .collect();
+    assert_eq!(texts, ["before", "after"]);
 }
 
 /// Everything restarts: first a node, then the control plane with its router.

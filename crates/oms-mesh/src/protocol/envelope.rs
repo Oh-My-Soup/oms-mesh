@@ -2,8 +2,9 @@
 //!
 //! A router decides whether it relays an envelope, but it cannot forge one. The envelope carries
 //! the credential of its sender and is signed by the holder of that credential, so the receiving
-//! node checks everything again on its own. An answer is signed too, and names the envelope that it
-//! answers.
+//! node checks everything again on its own. An answer names the envelope that it answers. It carries
+//! the credential of the node that gives it and is signed by that node, so a router cannot answer
+//! for somebody who is not part of the mesh.
 
 use std::time::Duration;
 
@@ -205,6 +206,12 @@ impl EnvelopeBody {
         }
     }
 
+    /// Whether the receiving node has to work for this. Work must never be done twice, so it is not
+    /// asked for again unless it is certain that it has not begun.
+    pub(crate) fn is_work(&self) -> bool {
+        matches!(self, Self::InvokeService(_) | Self::SpawnWorker(_))
+    }
+
     /// Whether this content makes sense for this target. A message to a channel must not reach a
     /// single member that the sender may not write to, and the other way round.
     fn fits(&self, target: &EnvelopeTarget) -> bool {
@@ -380,45 +387,67 @@ pub enum ReplyBody {
 pub struct RelayReply {
     /// The envelope that this answers.
     pub request: EnvelopeId,
+    /// What the control plane issued to the node that answers.
+    token: MeshToken,
     /// A [`ReplyBody`] as JSON. The signature covers exactly these bytes.
     body: String,
     signer: PublicKey,
     signature: MeshSignature,
 }
 
+/// An answer whose signatures are valid. The policy still has to say whether the node may give it.
+#[derive(Debug)]
+pub struct OpenedReply {
+    pub token: VerifiedToken,
+    pub body: ReplyBody,
+}
+
 impl RelayReply {
+    /// Signs an answer. `token` has to be the credential that the control plane issued to `signer`.
     pub(crate) fn seal(
         request: EnvelopeId,
+        token: MeshToken,
         body: &ReplyBody,
         signer: &MeshIdentity,
     ) -> Result<Self, MeshError> {
         let body = to_json("reply", body)?;
-        let signature = signer.sign(&Self::canonical(request, &body));
+        let signature = signer.sign(&Self::canonical(request, &token, &body));
         Ok(Self {
             request,
+            token,
             body,
             signer: signer.public_key(),
             signature,
         })
     }
 
-    fn canonical(request: EnvelopeId, body: &str) -> Canonical {
+    fn canonical(request: EnvelopeId, token: &MeshToken, body: &str) -> Canonical {
         Canonical::new("reply")
             .display(&request.node)
             .number(request.session)
             .number(request.seq)
+            .bytes(&token.digest())
             .text(body)
     }
 
-    /// Checks that `expected` wrote the answer, and wrote it for this request.
-    pub fn open(&self, expected: NodeId) -> Result<ReplyBody, MeshError> {
-        let actual = self.signer.node_id();
-        if actual != expected {
-            return Err(MeshError::WrongPeer { expected, actual });
+    /// Checks that `expected` is a node of the mesh, that it wrote the answer, and wrote it for this
+    /// request.
+    pub fn open(&self, trust_root: &PublicKey, expected: NodeId) -> Result<OpenedReply, MeshError> {
+        for actual in [self.signer.node_id(), self.token.holder()] {
+            if actual != expected {
+                return Err(MeshError::WrongPeer { expected, actual });
+            }
         }
+        if !self.token.blocks().is_empty() {
+            return Err(MeshError::malformed(
+                "reply",
+                "its credential was not issued to the node itself",
+            ));
+        }
+        let token = self.token.verify(trust_root)?;
         self.signer.verify(
             "reply",
-            &Self::canonical(self.request, &self.body),
+            &Self::canonical(self.request, &self.token, &self.body),
             &self.signature,
         )?;
         let mut reply: ReplyBody = from_json("reply", &self.body)?;
@@ -434,7 +463,7 @@ impl RelayReply {
             | ReplyBody::Done
             | ReplyBody::WrongSession { .. } => {}
         }
-        Ok(reply)
+        Ok(OpenedReply { token, body: reply })
     }
 }
 
@@ -566,24 +595,63 @@ mod tests {
 
     #[test]
     fn an_answer_counts_only_from_the_node_that_was_asked_and_for_that_question() {
-        let (alice, bob) = (identity(2), identity(3));
+        let (control_plane, alice, bob) = (identity(1), identity(2), identity(3));
+        let trust_root = control_plane.public_key();
+        let token = token_for(&control_plane, &bob);
         let request = EnvelopeId {
             node: alice.node_id(),
             session: 1,
             seq: 1,
         };
         let body = ReplyBody::WrongSession { session: 9 };
-        let reply = RelayReply::seal(request, &body, &bob).unwrap();
-        assert_eq!(reply.open(bob.node_id()).unwrap(), body);
+        let reply = RelayReply::seal(request, token.clone(), &body, &bob).unwrap();
+        let opened = reply.open(&trust_root, bob.node_id()).unwrap();
+        assert_eq!(opened.body, body);
+        assert_eq!(opened.token.holder(), bob.node_id());
         assert!(matches!(
-            reply.open(alice.node_id()),
+            reply.open(&trust_root, alice.node_id()),
             Err(MeshError::WrongPeer { .. })
         ));
-        let mut moved = reply;
+        let mut later = token.grant().clone();
+        later.not_after_ms -= 1;
+        let mut moved = reply.clone();
         moved.request.seq = 2;
-        assert!(matches!(
-            moved.open(bob.node_id()),
-            Err(MeshError::BadSignature("reply"))
-        ));
+        let mut exchanged = reply;
+        exchanged.token = MeshToken::issue(later, &control_plane);
+        for tampered in [moved, exchanged] {
+            assert!(matches!(
+                tampered.open(&trust_root, bob.node_id()),
+                Err(MeshError::BadSignature("reply"))
+            ));
+        }
+    }
+
+    #[test]
+    fn nobody_outside_the_mesh_can_answer() {
+        let (control_plane, alice, mallory) = (identity(1), identity(2), identity(3));
+        let trust_root = control_plane.public_key();
+        let request = EnvelopeId {
+            node: alice.node_id(),
+            session: 1,
+            seq: 1,
+        };
+        let own = token_for(&control_plane, &alice);
+        let passed_on = own
+            .attenuate(
+                &alice,
+                Attenuation {
+                    delegate: mallory.node_id(),
+                    agent: None,
+                    caps: own.caps(),
+                    scope: own.scope().to_vec(),
+                    not_after_ms: own.not_after_ms(),
+                },
+            )
+            .unwrap();
+        // A stolen credential, one that it has made itself, and one that a member passed on to it.
+        for token in [own, token_for(&mallory, &mallory), passed_on] {
+            let reply = RelayReply::seal(request, token, &ReplyBody::Done, &mallory).unwrap();
+            assert!(reply.open(&trust_root, mallory.node_id()).is_err());
+        }
     }
 }

@@ -5,6 +5,7 @@ use oms_mesh::{
     channels::{BusEvent, ChannelBus, Destination, MemberHandle, MemberSpec},
     command::{MeshCommand, message_text},
     error::MeshError,
+    invite::redact,
     node::MeshNode,
 };
 use tokio::{
@@ -42,7 +43,7 @@ async fn read_commands(node: &MeshNode, operator: &MemberId) -> Result<(), MeshE
             line => match carry_out(node, operator, line).await {
                 Ok(Some(text)) => say(&text)?,
                 Ok(None) => {}
-                Err(error) => say(&format!("error: {error}"))?,
+                Err(error) => say(&redact(&format!("error: {error}")))?,
             },
         }
     }

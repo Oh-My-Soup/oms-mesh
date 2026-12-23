@@ -17,8 +17,8 @@ use crate::{
     error::{ErrorCode, MeshError},
     policy::{Target, TargetPattern},
     protocol::{
-        EnvelopeBody, EnvelopeHeader, EnvelopeTarget, Frame, REPLY_DEADLINE, RelayEnvelope,
-        RelayReply, ReplyBody,
+        EnvelopeBody, EnvelopeHeader, EnvelopeTarget, Frame, OpenedReply, REPLY_DEADLINE,
+        RelayEnvelope, RelayReply, ReplyBody,
     },
     runtime::lock,
     token::{Attenuation, MeshToken},
@@ -50,6 +50,9 @@ pub(super) struct Letter {
     outgoing: Outgoing,
     interest: Interest,
     attempts: u8,
+    /// The run of the receiving node that the last attempt was made out to. No run accepts an
+    /// envelope that names none.
+    to_session: Option<u64>,
     written_at: Instant,
 }
 
@@ -59,8 +62,16 @@ impl Letter {
             outgoing,
             interest,
             attempts: 0,
+            to_session: None,
             written_at: Instant::now(),
         })
+    }
+
+    /// Whether it can be sent again after the node has answered that it is in another run. The
+    /// earlier run may have done the work already.
+    fn can_go_to_next_run(&self) -> bool {
+        let may_have_begun = self.outgoing.body.is_work() && self.to_session.is_some();
+        self.attempts < MAX_ATTEMPTS && !may_have_begun
     }
 
     fn is_over(&self) -> bool {
@@ -98,8 +109,16 @@ impl Uplink for NodeUplink {
         let deadline = outgoing.body.deadline();
         let (caller, answer) = oneshot::channel();
         let letter = Letter::new(outgoing, Interest::Caller(caller));
-        node.post(&mut lock(&node.state), letter)
-            .map_err(|(_, error)| error)?;
+        let mut state = lock(&node.state);
+        // Work is not asked for again after an error of the router, so the credential has to be
+        // good before. The member has made sure of that if it has one of its own.
+        if letter.outgoing.body.is_work() && letter.outgoing.credential.is_none() {
+            if let Err(error) = node.check_own_credential(&state) {
+                node.fail(&mut state, *letter, error);
+                return Ok(RelayTicket { answer, deadline });
+            }
+        }
+        node.post(&mut state, letter).map_err(|(_, error)| error)?;
         Ok(RelayTicket { answer, deadline })
     }
 
@@ -183,7 +202,9 @@ impl Inner {
         state: &mut State,
         mut letter: Box<Letter>,
     ) -> Result<(), (Box<Letter>, MeshError)> {
-        let sent = self.send_envelope(state, &letter.outgoing);
+        let receiver = letter.outgoing.to.node();
+        letter.to_session = receiver.and_then(|node| state.sessions.get(&node).copied());
+        let sent = self.send_envelope(state, &letter.outgoing, letter.to_session);
         match sent {
             Ok(seq) => {
                 letter.attempts = letter.attempts.saturating_add(1);
@@ -194,7 +215,12 @@ impl Inner {
         }
     }
 
-    fn send_envelope(&self, state: &mut State, outgoing: &Outgoing) -> Result<u64, MeshError> {
+    fn send_envelope(
+        &self,
+        state: &mut State,
+        outgoing: &Outgoing,
+        to_session: Option<u64>,
+    ) -> Result<u64, MeshError> {
         state.make_room()?;
         self.send_changes(state)?;
         let (token, signer) = match &outgoing.credential {
@@ -210,10 +236,7 @@ impl Inner {
             to: outgoing.to.clone(),
             session: self.bus.session(),
             seq,
-            to_session: outgoing
-                .to
-                .node()
-                .and_then(|node| state.sessions.get(&node).copied()),
+            to_session,
             sent_at_ms: self.bus.now_ms(),
         };
         let envelope = RelayEnvelope::seal(header, token, &outgoing.body, signer)?;
@@ -256,6 +279,10 @@ impl Inner {
             _ => None,
         };
         match (state.pending.remove(&request), error) {
+            // Nobody has signed this, so the other node can have begun the work.
+            (Some(Pending::Letter(letter)), Some(error)) if letter.outgoing.body.is_work() => {
+                self.settle(&mut state, *letter, Err(error));
+            }
             (Some(Pending::Letter(letter)), Some(error)) => self.fail(&mut state, *letter, error),
             (Some(Pending::Letter(letter)), None) => self.settle(&mut state, *letter, Ok(None)),
             (Some(Pending::Request(caller)), error) => {
@@ -276,29 +303,46 @@ impl Inner {
         }
     }
 
-    /// Handles the answer of another node. Fails if the router has changed it.
+    /// Handles the answer of another node. Fails if the router has changed it or made it up.
     pub(super) fn receive_reply(&self, reply: &RelayReply) -> Result<(), MeshError> {
         let request = reply.request;
         if request.node != self.node() || request.session != self.bus.session() {
             return Err(MeshError::malformed("reply", "it is for another node"));
         }
-        let mut state = lock(&self.state);
-        let asked = match state.pending.get(&request.seq) {
-            Some(Pending::Letter(letter)) => letter.outgoing.to.node(),
+        let target = match lock(&self.state).pending.get(&request.seq) {
+            Some(Pending::Letter(letter)) => Some(letter.outgoing.to.clone()),
             _ => None,
         };
         // Nobody waits for the answer any more, or it answers something that nobody was asked.
-        let Some(asked) = asked else {
+        let Some((asked, target)) = target.and_then(|target| Some((target.node()?, target))) else {
             return Ok(());
         };
-        let body = reply.open(asked)?;
+        let OpenedReply { token, body } = reply.open(&self.trust_root, asked)?;
+        // The router can name any node for a service, so the policy has to confirm the choice.
+        let service =
+            matches!(target, EnvelopeTarget::Service { .. }).then(|| target.policy_target());
+        let checked = lock(&self.policy).check_answer(&token, service.as_ref());
+        let mut state = lock(&self.state);
         let Some(Pending::Letter(letter)) = state.pending.remove(&request.seq) else {
             return Ok(());
         };
+        if let Err(error) = checked {
+            self.settle(&mut state, *letter, Err(error));
+            return Ok(());
+        }
         match body {
-            ReplyBody::WrongSession { session } if letter.attempts < MAX_ATTEMPTS => {
+            ReplyBody::WrongSession { session } => {
                 state.sessions.insert(asked, session);
-                self.repeat(&mut state, letter);
+                if letter.can_go_to_next_run() {
+                    self.repeat(&mut state, letter);
+                } else {
+                    let error = MeshError::Remote {
+                        code: ErrorCode::Unavailable,
+                        message: "the node has started again, and nobody knows what became of this"
+                            .into(),
+                    };
+                    self.settle(&mut state, *letter, Err(error));
+                }
             }
             ReplyBody::Refused {
                 code: ErrorCode::StaleCredential,

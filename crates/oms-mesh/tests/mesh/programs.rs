@@ -228,6 +228,59 @@ async fn a_control_plane_and_a_router_can_be_programs_of_their_own() {
     assert!(reason.contains("announce another one"), "{reason}");
 }
 
+/// Quotes in the variable are a common mistake, for example in a file for `docker --env-file`.
+#[tokio::test]
+async fn a_mistyped_invitation_is_refused_without_repeating_it() {
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("node").to_str().unwrap().to_owned();
+    let secret = "5e".repeat(32);
+    let (control_plane, id) = ("ab".repeat(32), "cd".repeat(8));
+    let invitation = format!("omsmesh-invite1-{control_plane}-{id}-{secret}");
+    let node = ["node", "--data-dir", &data_dir];
+    for wrong in [format!("\"{invitation}\""), format!("{invitation}-x")] {
+        let mut by_variable = command(&node);
+        by_variable.env("OMS_MESH_INVITE", &wrong);
+        let wrong = wrong.as_str();
+        let by_option = command(&[&node[..], &["--invite", wrong]].concat());
+        for mut attempt in [by_variable, by_option] {
+            let refused = soon("the refusal", attempt.output()).await.unwrap();
+            assert!(!refused.status.success());
+            let shown = text(&refused.stdout) + &text(&refused.stderr);
+            assert!(shown.contains("invalid invitation"), "{shown}");
+            assert!(!shown.contains("5e5e"), "{shown}");
+        }
+        // `clap` itself refuses these.
+        for misplaced in [
+            [&node[..], &[wrong]].concat(),
+            [&node[..], &["--name", wrong]].concat(),
+            vec![wrong],
+        ] {
+            let refused = run(&misplaced).await;
+            assert_eq!(refused.status.code(), Some(2));
+            let shown = text(&refused.stdout) + &text(&refused.stderr);
+            assert!(shown.contains("omsmesh-invite1-<redacted>"), "{shown}");
+            assert!(!shown.contains("5e5e"), "{shown}");
+        }
+    }
+}
+
+/// The directory is named in its own files, and other programs read them from elsewhere.
+#[tokio::test]
+async fn a_relative_data_directory_can_be_used_from_another_folder() {
+    let dir = TempDir::new().unwrap();
+    let mut one = command(&["one", "--data-dir", "mesh"]);
+    one.current_dir(dir.path());
+    let one = Program::start(one);
+    one.says("type `help`").await;
+    let data_dir = dir.path().join("mesh");
+    let mut status = command(&["status", "--data-dir", data_dir.to_str().unwrap()]);
+    status.current_dir("/");
+    let status = soon("the status", status.output()).await.unwrap();
+    assert!(status.status.success(), "{}", text(&status.stderr));
+    assert!(text(&status.stdout).starts_with("node home node:"));
+    one.quit().await;
+}
+
 #[tokio::test]
 async fn a_key_is_created_once_and_a_credential_for_it_can_be_read() {
     let dir = TempDir::new().unwrap();

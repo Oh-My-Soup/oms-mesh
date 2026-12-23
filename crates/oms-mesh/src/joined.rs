@@ -9,13 +9,14 @@ use oms_sdk::{Clock, SystemClock};
 
 use crate::{
     access::{MeshAccess, Place},
-    channels::{BusConfig, ChannelBus, WorkerHost},
-    control_plane::{AdminCommand, AdminReply, ControlPlaneLink},
-    data_dir::{self, DataDir},
+    channels::{ChannelBus, WorkerHost},
+    control_plane::{AdminActor, AdminCommand, AdminReply, ControlPlaneLink},
+    data_dir,
     error::MeshError,
     node::{MeshNode, NodeConfig, RouterChoice},
     protocol::{Enrollment, RouterAddress},
     report::Report,
+    running::{RunningConfig, RunningNode},
     runtime::blocking,
 };
 
@@ -57,8 +58,7 @@ impl fmt::Debug for JoinConfig {
 /// A node with its channels. It leaves the mesh when this value is dropped.
 #[derive(Debug)]
 pub struct JoinedMesh {
-    node: MeshNode,
-    _dir: Option<DataDir>,
+    node: RunningNode,
 }
 
 impl JoinedMesh {
@@ -66,14 +66,6 @@ impl JoinedMesh {
     pub async fn start(config: JoinConfig) -> Result<Self, MeshError> {
         let place = Place::open(&config.mesh, config.clock.now_unix_ms()).await?;
         let router = config.router.or_else(|| place.router.clone());
-        let bus = ChannelBus::open(BusConfig {
-            node: place.identity.node_id(),
-            session: place.session,
-            clock: config.clock,
-            transcript: place.dir.as_ref().map(DataDir::transcript),
-            host: config.host,
-        })
-        .await?;
         let node_config = NodeConfig {
             identity: place.identity.clone(),
             control_plane: place.link(),
@@ -83,22 +75,27 @@ impl JoinedMesh {
             name: config.mesh.name,
             invite: config.mesh.invite,
         };
-        let node = MeshNode::start(node_config, bus, config.report).await?;
-        place.remember(router)?;
-        Ok(Self {
-            node,
-            _dir: place.dir,
+        let node = RunningNode::start(RunningConfig {
+            node: node_config,
+            session: place.session,
+            clock: config.clock,
+            host: config.host,
+            dir: place.dir.clone(),
+            report: config.report,
         })
+        .await?;
+        place.remember(router)?;
+        Ok(Self { node })
     }
 
     /// The node. Its [`execute`](MeshNode::execute) carries out `/swarm` and `/mesh`.
     pub fn node(&self) -> &MeshNode {
-        &self.node
+        self.node.node()
     }
 
     /// The members, channels and mailboxes of this process.
     pub fn bus(&self) -> &ChannelBus {
-        self.node.bus()
+        self.node().bus()
     }
 }
 
@@ -117,6 +114,7 @@ pub async fn inspect(data_dir: PathBuf) -> Result<MeshReport, MeshError> {
             what: "mesh in the data directory",
             name: data_dir.display().to_string(),
         })?;
+        data_dir::check_private(&data_dir)?;
         Ok((data_dir::node_identity(&data_dir)?, membership))
     })
     .await?;
@@ -127,7 +125,7 @@ pub async fn inspect(data_dir: PathBuf) -> Result<MeshReport, MeshError> {
     Ok(MeshReport {
         enrollment: link.refresh(&identity).await?,
         registry: link
-            .admin(&identity, AdminCommand::Status)
+            .admin(&identity, AdminActor::default(), AdminCommand::Status)
             .await
             .map_err(|error| error.to_string()),
     })

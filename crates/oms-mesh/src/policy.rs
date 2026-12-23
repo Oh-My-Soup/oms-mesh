@@ -96,7 +96,7 @@ pub enum TargetPattern {
 
 /// A name as the kernel compares it. No two members of a node have names that differ only in upper
 /// and lower case, so a rule applies however it is written there. All other names are in lower case.
-fn kernel_text(name: &impl ToString) -> Vec<u8> {
+pub(crate) fn kernel_text(name: &impl ToString) -> Vec<u8> {
     let mut text = name.to_string().into_bytes();
     text.make_ascii_lowercase();
     text
@@ -376,6 +376,10 @@ impl PolicySnapshot {
         }
     }
 
+    fn kernel_rules(&self) -> Vec<kernel::PolicyRule> {
+        self.rules.iter().map(|entry| entry.rule.kernel()).collect()
+    }
+
     /// The nodes that can have other rights than in an older version because of the rules, or `None`
     /// if these can be all nodes.
     pub(crate) fn concerned_since(&self, older: &Self) -> Option<BTreeSet<NodeId>> {
@@ -450,6 +454,16 @@ impl PolicyView {
         }
     }
 
+    /// What the control plane itself decides with. It may not have signed this version yet.
+    pub(crate) fn of_control_plane(trust_root: PublicKey, snapshot: &PolicySnapshot) -> Self {
+        Self {
+            trust_root,
+            revision: snapshot.revision,
+            rules: snapshot.kernel_rules(),
+            fence: snapshot.kernel_fence(),
+        }
+    }
+
     /// The key of the control plane.
     pub fn trust_root(&self) -> &PublicKey {
         &self.trust_root
@@ -461,6 +475,37 @@ impl PolicyView {
 
     pub fn policy_epoch(&self) -> u64 {
         self.fence.policy_epoch
+    }
+
+    /// The revocation epoch that new credentials carry.
+    pub fn revocation_epoch(&self) -> u64 {
+        self.fence.issue_epoch
+    }
+
+    /// Decides whether a node may have given an answer. It must not be revoked, and to answer for a
+    /// service, the rules have to let it expose that service. Its credential can have run out on the
+    /// way. That is no reason to refuse, because nobody can ask for the answer again.
+    pub(crate) fn check_answer(
+        &self,
+        token: &VerifiedToken,
+        service: Option<&Target>,
+    ) -> Result<(), MeshError> {
+        let (root, _) = token.kernel();
+        if self.fence.is_fenced(&root.subject, root.revocation_epoch) {
+            return Err(MeshError::Credential(MeshKernelError::Revoked));
+        }
+        let Some(target) = service else {
+            return Ok(());
+        };
+        let (caps, text) = (MeshCap::EXPOSE_SERVICE, kernel_text(target));
+        match kernel::authorize(&self.rules, &root.subject, &[], &text, caps.kernel()) {
+            kernel::PolicyDecision::Allow { .. } => Ok(()),
+            kernel::PolicyDecision::Deny { reason } => Err(MeshError::Refused {
+                action: caps.to_string(),
+                target: target.to_string(),
+                reason,
+            }),
+        }
     }
 
     /// Takes over a newer version. Returns `false` if this one is already known.
@@ -482,11 +527,7 @@ impl PolicyView {
         self.fence
             .adopt(snapshot.kernel_fence())
             .map_err(MeshError::Credential)?;
-        self.rules = snapshot
-            .rules
-            .iter()
-            .map(|entry| entry.rule.kernel())
-            .collect();
+        self.rules = snapshot.kernel_rules();
         self.revision = snapshot.revision;
         Ok(true)
     }

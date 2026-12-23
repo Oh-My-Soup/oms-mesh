@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use oms_mesh::{
+    address::NodeRef,
     caps::MeshCap,
     error::ErrorCode,
     identity::MeshIdentity,
@@ -21,7 +22,7 @@ use tokio::{
 };
 
 use crate::support::{
-    SOON, agent, home, invite, join_as_peer, next_turn, sees, soon, to_member, until,
+    SOON, agent, control_plane, home, invite, join_as_peer, next_turn, sees, soon, to_member, until,
 };
 
 const IDLE: Duration = Duration::from_secs(5);
@@ -31,6 +32,14 @@ fn address(home: &MeshOne) -> String {
         Endpoint::Tcp(address) => address.clone(),
         Endpoint::Local(path) => panic!("the test needs a TCP address, not {path:?}"),
     }
+}
+
+/// The keys of a connection must not stay in memory after it. This does not compile if the cipher
+/// is built without the feature that wipes its key.
+#[test]
+fn the_cipher_wipes_its_key() {
+    fn is_wiped<T: zeroize::ZeroizeOnDrop>() {}
+    is_wiped::<chacha20poly1305::ChaCha20Poly1305>();
 }
 
 /// Checks that the server still works for everybody else.
@@ -251,6 +260,20 @@ async fn a_node_cannot_speak_for_another_node() {
     still_works(&home).await;
 }
 
+/// A node whose credential is only out of date gets time to renew it. A revoked one gets none.
+#[tokio::test]
+async fn a_revoked_node_that_does_not_renew_its_credential_is_cut_off_at_once() {
+    let home = home().await;
+    let (client, enrollment) = Client::attached(&home, "laptop", &[]).await;
+    let mesh = control_plane(&home);
+    mesh.bump_policy_epoch().await.unwrap();
+    mesh.revoke_node(NodeRef::Id(enrollment.certificate.node))
+        .await
+        .unwrap();
+    let reason = client.expelled().await;
+    assert!(reason.contains("revoked"), "{reason}");
+}
+
 #[tokio::test]
 async fn a_frame_that_a_router_does_not_expect_ends_the_connection() {
     let home = home().await;
@@ -265,11 +288,10 @@ async fn a_frame_that_a_router_does_not_expect_ends_the_connection() {
     assert!(reason.contains("does not expect"), "{reason}");
 
     let (mut client, _) = Client::attached(&home, "large", &[]).await;
-    let member = agent(home.bus(), "Member").address().clone();
-    let huge = Frame::WaitRefused {
-        member: member.member,
-        updated_at_ms: 0,
-        refusal: oms_mesh::protocol::WaitRefusal::NotRunning("x".repeat(MAX_FRAME_BYTES)),
+    let huge = Frame::Error {
+        request: None,
+        code: ErrorCode::Internal,
+        message: "x".repeat(MAX_FRAME_BYTES),
     };
     let refused = client.connection.writer.send(&huge).await;
     assert!(

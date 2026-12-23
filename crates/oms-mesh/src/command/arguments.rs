@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, str::FromStr};
 use serde_json::Value;
 
 use super::grammar::{Operation, Parameter, Shape};
-use crate::{address::printable, error::MeshError};
+use crate::{address::printable, error::MeshError, invite::redact};
 
 /// The values of the parameters of one operation, still as text.
 #[derive(Debug)]
@@ -14,8 +14,9 @@ pub(super) struct Arguments {
     values: BTreeMap<&'static str, Vec<String>>,
 }
 
-fn invalid(reason: impl Into<String>) -> MeshError {
-    MeshError::invalid("command", reason)
+/// Most of these errors quote what was typed, which can be an invitation in the wrong place.
+fn invalid(reason: impl AsRef<str>) -> MeshError {
+    MeshError::invalid("command", redact(reason.as_ref()))
 }
 
 fn unknown(word: &str) -> MeshError {
@@ -66,6 +67,11 @@ impl Arguments {
                     let parameter = self.option(option)?;
                     let value = if parameter.shape == Shape::Flag {
                         "true".to_owned()
+                    } else if words.rest().starts_with("--") {
+                        return Err(invalid(format!(
+                            "`--{option}` needs a value, and one that begins with `--` has to \
+                             stand between double quotes"
+                        )));
                     } else {
                         words
                             .next()?
@@ -129,6 +135,16 @@ impl Arguments {
                 })?;
             match value {
                 Value::Array(items) if parameter.name != "payload" => {
+                    if parameter.shape != Shape::List {
+                        return Err(invalid(format!(
+                            "`{}` can be given only once, not as a list",
+                            parameter.name
+                        )));
+                    }
+                    // Without the parameter, the operation can mean everything.
+                    if items.is_empty() {
+                        return Err(invalid(format!("`{}` is an empty list", parameter.name)));
+                    }
                     for item in items {
                         arguments.add(parameter, as_text(item))?;
                     }
@@ -259,6 +275,11 @@ impl<'a> Words<'a> {
     fn next(&mut self) -> Result<Option<String>, MeshError> {
         if self.0.is_empty() {
             return Ok(None);
+        }
+        if self.0.starts_with('\'') {
+            return Err(invalid(
+                "only double quotes keep several words together, not single ones",
+            ));
         }
         let (word, rest) = if let Some(quoted) = self.0.strip_prefix('"') {
             quoted

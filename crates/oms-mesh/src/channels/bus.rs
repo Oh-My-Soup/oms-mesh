@@ -1,6 +1,8 @@
 //! The bus: the state of all members and channels, its transcript, and the way to other nodes.
 
 mod remote;
+#[cfg(test)]
+mod tests;
 mod workers;
 
 use std::{
@@ -17,7 +19,7 @@ use oms_sdk::Clock;
 use serde::Serialize;
 use tokio::{
     runtime::Handle,
-    sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, broadcast, mpsc, oneshot, watch},
+    sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, broadcast, oneshot, watch},
     time::{sleep, timeout},
 };
 
@@ -25,7 +27,10 @@ pub(crate) use self::remote::{Outgoing, RelayTicket, Uplink, WorkerRights};
 use super::{
     BusEvent, BusMessage, ChannelPage, DeliveryOutcome, DeliveryReceipt, MemberHandle, MemberSpec,
     OutgoingMessage, PostReceipt, RemoteDelivery, TurnOutcome, Unread, WaitRequest,
-    state::{AutomaticReply, BusState, Composed, Origin, OwnCredential, Route, WaitStart},
+    state::{
+        AutomaticReply, BusState, ChannelPlan, Composed, MemberKey, OwnCredential, Route, Runner,
+        WaitStart,
+    },
     transcript::Transcript,
 };
 use crate::{
@@ -44,8 +49,6 @@ use crate::{
     text::{Body, Label},
 };
 
-/// Events for one member that its host has not taken yet.
-const MEMBER_EVENTS: usize = 64;
 /// Events that a slow user interface can fall behind.
 const EVENT_BACKLOG: usize = 1024;
 /// How long to wait for news from other nodes before a wait counts as hopeless.
@@ -112,12 +115,52 @@ struct Published {
     relayed: Option<(Route, Result<RelayTicket, MeshError>)>,
 }
 
+/// A channel that has changed on this node.
+struct Changed {
+    channel: ChannelRecord,
+    /// Set if a member of this node has changed it.
+    relayed: Option<Result<RelayTicket, MeshError>>,
+}
+
+/// The transcript, for whoever changes something at this moment. If the bus is closed meanwhile,
+/// the transcript is closed as soon as this is dropped.
+struct Publishing {
+    // The first field is dropped first, so the transcript is free for the second one.
+    transcript: OwnedMutexGuard<Option<Transcript>>,
+    _release: ReleaseWhenClosed,
+}
+
+struct ReleaseWhenClosed(ChannelBus);
+
+impl Drop for ReleaseWhenClosed {
+    fn drop(&mut self) {
+        self.0.release_if_closed();
+    }
+}
+
+/// Lets a member be idle again once its automatic answers are sent, or their sender gives up.
+struct EndingTurn<'a> {
+    bus: &'a ChannelBus,
+    member: &'a MemberKey,
+}
+
+impl Drop for EndingTurn<'_> {
+    fn drop(&mut self) {
+        let complete = |state: &mut BusState, now_ms| {
+            state.complete_turn(&self.member.id, now_ms);
+            Ok(())
+        };
+        // A member that has ended needs nothing more.
+        self.bus.with_member(self.member, complete).ok();
+    }
+}
+
 struct Inner {
     node: NodeId,
     clock: Arc<dyn Clock>,
     state: Mutex<BusState>,
-    /// Held while a message is stored, delivered and put in line for other nodes, so that all three
-    /// happen in the same order.
+    /// Held while a message or a change of a channel is stored, applied and put in line for other
+    /// nodes, so that all three happen in the same order.
     publishing: Arc<AsyncMutex<Option<Transcript>>>,
     /// The directory lock lives as long as the transcript and every handle that can reach it.
     data_dir: Mutex<Option<DataDir>>,
@@ -199,17 +242,58 @@ impl ChannelBus {
         result
     }
 
+    /// Changes something for a member, unless it has ended. A later member with the same name is
+    /// somebody else.
+    pub(super) fn with_member<T>(
+        &self,
+        member: &MemberKey,
+        change: impl FnOnce(&mut BusState, u64) -> Result<T, MeshError>,
+    ) -> Result<T, MeshError> {
+        self.with_state(|state, now_ms| {
+            state.ensure_current(member)?;
+            change(state, now_ms)
+        })
+    }
+
+    /// The member that has a name now.
+    fn key(&self, member: &MemberId) -> Result<MemberKey, MeshError> {
+        self.with_state(|state, _| state.key(member))
+    }
+
     pub(crate) fn hold_data_dir(&self, data_dir: Option<DataDir>) {
         *lock(&self.0.data_dir) = data_dir;
     }
 
+    /// Ends all members, and gives the transcript and the data directory free. If something is
+    /// written at this moment, that happens right after it.
     pub(crate) fn close(&self) {
         *lock(&self.0.uplink) = None;
         self.with_state(BusState::close);
-        if let Ok(mut publishing) = self.0.publishing.try_lock() {
-            *publishing = None;
+        self.release_if_closed();
+    }
+
+    /// Whoever holds the transcript calls this afterwards, so it is not forgotten.
+    fn release_if_closed(&self) {
+        if !self.with_state(|state, _| state.is_closed()) {
+            return;
+        }
+        if let Ok(mut transcript) = self.0.publishing.try_lock() {
+            *transcript = None;
             *lock(&self.0.data_dir) = None;
         }
+    }
+
+    /// Waits until nobody else changes anything that is stored.
+    async fn publishing(&self) -> Result<Publishing, MeshError> {
+        let release = ReleaseWhenClosed(self.clone());
+        let publishing = Publishing {
+            transcript: Arc::clone(&self.0.publishing).lock_owned().await,
+            _release: release,
+        };
+        if self.with_state(|state, _| state.is_closed()) {
+            return Err(MeshError::Closed);
+        }
+        Ok(publishing)
     }
 
     fn uplink(&self) -> Option<Arc<dyn Uplink>> {
@@ -250,39 +334,29 @@ impl ChannelBus {
             }
             None => None,
         };
-        let (events, received) = mpsc::channel(MEMBER_EVENTS);
+        let (news, received) = watch::channel(());
         let (killed, was_killed) = watch::channel(None);
-        let generation = self
-            .with_state(|state, now_ms| state.register(spec, credential, events, killed, now_ms))?;
+        let key = self
+            .with_state(|state, now_ms| state.register(spec, credential, news, killed, now_ms))?;
         Ok(MemberHandle::new(
             self.clone(),
             address,
-            generation,
+            key,
             received,
             was_killed,
         ))
     }
 
-    pub(super) fn ensure_current(
-        &self,
-        member: &MemberId,
-        generation: u64,
-    ) -> Result<(), MeshError> {
-        self.with_state(|state, _| {
-            state
-                .is_current(member, generation)
-                .then_some(())
-                .ok_or_else(|| MeshError::NotRunning(member.to_string()))
-        })
-    }
-
-    pub(super) fn deregister(&self, member: &MemberId, generation: u64) {
-        let owed = self.with_state(|state, now_ms| state.deregister(member, generation, now_ms));
-        self.send_replies_later(member, owed);
+    pub(super) fn deregister(&self, member: &MemberKey) {
+        let end = |state: &mut BusState, now_ms| Ok(state.deregister(&member.id, now_ms));
+        // Somebody has ended the member already if this fails.
+        if let Ok(owed) = self.with_member(member, end) {
+            self.send_replies_later(member, owed);
+        }
     }
 
     /// Sends answers in the background, for callers that must not wait for other nodes.
-    fn send_replies_later(&self, member: &MemberId, owed: Vec<AutomaticReply>) {
+    fn send_replies_later(&self, member: &MemberKey, owed: Vec<AutomaticReply>) {
         if let (false, Ok(runtime)) = (owed.is_empty(), Handle::try_current()) {
             let (bus, member) = (self.clone(), member.clone());
             runtime.spawn(async move { bus.send_replies(&member, owed).await });
@@ -332,42 +406,26 @@ impl ChannelBus {
         self.with_state(|state, _| state.reset_wake_budgets());
     }
 
-    pub(super) fn begin_turn(&self, member: &MemberId, generation: u64) -> Result<u64, MeshError> {
-        self.with_state(|state, now_ms| {
-            if !state.is_current(member, generation) {
-                return Err(MeshError::NotRunning(member.to_string()));
-            }
-            state.begin_turn(member, now_ms).map(|(_, turn_id)| turn_id)
-        })
-    }
-
-    pub(super) fn park(&self, member: &MemberId) -> Result<(), MeshError> {
-        self.with_state(|state, now_ms| state.park(member, now_ms))
-    }
-
-    pub(super) async fn finish_turn(
-        &self,
-        member: &MemberId,
-        generation: u64,
-        turn_id: u64,
-        outcome: &TurnOutcome,
-    ) {
-        let owed =
-            self.with_state(|state, _| state.finish_turn(member, generation, turn_id, outcome));
-        let tickets = self.publish_replies(member, owed).await;
+    pub(super) async fn finish_turn(&self, member: &MemberKey, outcome: &TurnOutcome) {
+        let finish = |state: &mut BusState, _| Ok(state.finish_turn(&member.id, outcome));
+        let Ok(Some(owed)) = self.with_member(member, finish) else {
+            return;
+        };
         // Keep the member working until its automatic replies have reached local waits.
-        self.with_state(|state, now_ms| state.complete_turn(member, generation, now_ms));
+        let ending = EndingTurn { bus: self, member };
+        let tickets = self.publish_replies(member, owed).await;
+        drop(ending);
         self.report(tickets).await;
     }
 
-    async fn send_replies(&self, member: &MemberId, owed: Vec<AutomaticReply>) {
+    async fn send_replies(&self, member: &MemberKey, owed: Vec<AutomaticReply>) {
         let tickets = self.publish_replies(member, owed).await;
         self.report(tickets).await;
     }
 
     async fn publish_replies(
         &self,
-        member: &MemberId,
+        member: &MemberKey,
         owed: Vec<AutomaticReply>,
     ) -> Vec<Result<Published, MeshError>> {
         let mut published = Vec::with_capacity(owed.len());
@@ -381,7 +439,7 @@ impl ChannelBus {
                 continue;
             }
             let compose = |state: &mut BusState, now_ms| state.compose_reply(member, reply, now_ms);
-            published.push(self.publish(compose, Origin::Local).await);
+            published.push(self.publish(compose).await);
         }
         published
     }
@@ -409,6 +467,14 @@ impl ChannelBus {
     pub async fn send(
         &self,
         from: &MemberId,
+        message: OutgoingMessage,
+    ) -> Result<PostReceipt, MeshError> {
+        self.send_as(&self.key(from)?, message).await
+    }
+
+    pub(super) async fn send_as(
+        &self,
+        from: &MemberKey,
         mut message: OutgoingMessage,
     ) -> Result<PostReceipt, MeshError> {
         let target = match &message.to {
@@ -421,9 +487,9 @@ impl ChannelBus {
                 Target::Member(address)
             }
         };
-        self.check(from, &target, MeshCap::SEND_A2A).await?;
+        self.check_as(from, &target, MeshCap::SEND_A2A).await?;
         let compose = |state: &mut BusState, now_ms| state.compose(from, message, now_ms);
-        let published = self.publish(compose, Origin::Local).await?;
+        let published = self.publish(compose).await?;
         Ok(published.finish().await)
     }
 
@@ -432,13 +498,13 @@ impl ChannelBus {
     async fn publish(
         &self,
         compose: impl FnOnce(&mut BusState, u64) -> Result<Composed, MeshError>,
-        origin: Origin,
     ) -> Result<Published, MeshError> {
-        let publishing = Arc::clone(&self.0.publishing).lock_owned().await;
+        let publishing = self.publishing().await?;
         let composed = self.with_state(compose)?;
-        let is_stored = publishing.is_some() && matches!(composed.route, Route::Channel(_));
+        let is_stored =
+            publishing.transcript.is_some() && matches!(composed.route, Route::Channel(_));
         let bus = self.clone();
-        let deliver = move || bus.deliver(publishing, composed, origin);
+        let deliver = move || bus.deliver(publishing, composed);
         if is_stored {
             blocking(deliver).await
         } else {
@@ -448,22 +514,22 @@ impl ChannelBus {
 
     fn deliver(
         &self,
-        mut publishing: OwnedMutexGuard<Option<Transcript>>,
+        mut publishing: Publishing,
         composed: Composed,
-        origin: Origin,
     ) -> Result<Published, MeshError> {
         let message = composed.message;
-        if let (Some(transcript), Route::Channel(channel), Some(seq)) =
-            (publishing.as_mut(), &composed.route, message.channel_seq)
-        {
+        if let (Some(transcript), Route::Channel(channel), Some(seq)) = (
+            publishing.transcript.as_mut(),
+            &composed.route,
+            message.channel_seq,
+        ) {
             transcript.append(channel, seq, &message)?;
         }
-        let deliveries = self.with_state(|state, now_ms| state.commit(&message, origin, now_ms));
+        let sender = composed.sender.as_ref();
+        let deliveries = self.with_state(|state, now_ms| state.commit(&message, sender, now_ms));
         self.0.news.notify_waiters();
-        let relayed = match origin {
-            Origin::Local => self.relay_message(&message, composed.route),
-            Origin::Remote => None,
-        };
+        let relayed =
+            sender.and_then(|sender| self.relay_message(sender, &message, composed.route));
         Ok(Published {
             receipt: PostReceipt {
                 message: message.id,
@@ -477,6 +543,7 @@ impl ChannelBus {
 
     fn relay_message(
         &self,
+        sender: &MemberKey,
         message: &BusMessage,
         route: Route,
     ) -> Option<(Route, Result<RelayTicket, MeshError>)> {
@@ -502,23 +569,33 @@ impl ChannelBus {
                 }),
             ),
         };
-        match (self.relay(&message.from.member, to, body), &route) {
+        match (self.relay(sender, to, body), &route) {
             // Without a connection, a channel has members on this node only.
             (Err(MeshError::NotConnected), Route::Channel(_)) => None,
             (relayed, _) => Some((route, relayed)),
         }
     }
 
-    pub(crate) fn relay(
+    /// Sends a request of the member that has this name now.
+    pub(crate) fn relay_for(
         &self,
         from: &MemberId,
         to: EnvelopeTarget,
         body: EnvelopeBody,
     ) -> Result<RelayTicket, MeshError> {
+        self.relay(&self.key(from)?, to, body)
+    }
+
+    fn relay(
+        &self,
+        from: &MemberKey,
+        to: EnvelopeTarget,
+        body: EnvelopeBody,
+    ) -> Result<RelayTicket, MeshError> {
         let uplink = self.uplink().ok_or(MeshError::NotConnected)?;
-        let credential = self.credential(from);
+        let credential = self.with_state(|state, _| state.credential_of(from));
         uplink.relay(Outgoing {
-            from: from.clone(),
+            from: from.id.clone(),
             credential,
             to,
             body,
@@ -548,8 +625,20 @@ impl ChannelBus {
         target: &Target,
         caps: MeshCap,
     ) -> Result<(), MeshError> {
-        self.when_renewed(|state, now_ms| state.check(member, target, caps, now_ms))
-            .await
+        self.check_as(&self.key(member)?, target, caps).await
+    }
+
+    async fn check_as(
+        &self,
+        member: &MemberKey,
+        target: &Target,
+        caps: MeshCap,
+    ) -> Result<(), MeshError> {
+        self.when_renewed(|state, now_ms| {
+            state.ensure_current(member)?;
+            state.check(&member.id, target, caps, now_ms)
+        })
+        .await
     }
 
     /// Repeats a check that fails because a credential is out of date, until a new one is there.
@@ -582,14 +671,18 @@ impl ChannelBus {
         member: &MemberId,
         request: WaitRequest,
     ) -> Result<Option<Arc<BusMessage>>, MeshError> {
+        self.wait_as(&self.key(member)?, request).await
+    }
+
+    pub(super) async fn wait_as(
+        &self,
+        member: &MemberKey,
+        request: WaitRequest,
+    ) -> Result<Option<Arc<BusMessage>>, MeshError> {
         let limit = request.timeout.min(WaitRequest::MAX_TIMEOUT);
-        // An idle member that waits has a turn for as long as it waits.
         let mut waiting = Waiting {
             bus: self,
             member,
-            ends_turn: self
-                .with_state(|state, now_ms| state.begin_turn(member, now_ms))?
-                .0,
             active: None,
         };
         let mut settling = pin!(sleep(SETTLING_TIME));
@@ -597,7 +690,11 @@ impl ChannelBus {
         loop {
             let news = self.0.news.notified();
             let begin = |state: &mut BusState, now_ms| {
-                let begun = state.begin_wait(member, request.clone(), now_ms);
+                // An idle member that waits has a turn for as long as it waits.
+                let begun = state
+                    .ensure_current(member)
+                    .and_then(|()| state.begin_turn(&member.id, Runner::Wait, now_ms))
+                    .and_then(|()| state.begin_wait(&member.id, request.clone(), now_ms));
                 (begun, state.knows_other_nodes())
             };
             match self.with_state(begin) {
@@ -624,39 +721,22 @@ impl ChannelBus {
         self.with_state(|state, _| state.channel_records())
     }
 
-    /// Creates a channel. Its creator joins it. The transcript is written before memory or peers
-    /// can observe the channel, so a failed write leaves no partial channel behind.
+    /// Creates a channel. Its creator joins it.
     pub async fn create_channel(
         &self,
         by: &MemberId,
         name: ChannelName,
         topic: Label,
     ) -> Result<ChannelChange, MeshError> {
-        self.check(by, &Target::Channel(name.clone()), MeshCap::SEND_A2A)
-            .await?;
         let event = ChannelEvent::Create {
             topic: topic.clone(),
             created_by: self.address(by),
         };
-        let publishing = Arc::clone(&self.0.publishing).lock_owned().await;
-        let (channel, forgotten) =
-            self.with_state(|state, now_ms| state.plan_channel(by, name, topic, now_ms))?;
-        self.save_planned_channel(publishing, channel.clone(), forgotten.clone())
-            .await?;
-        self.with_state(|state, now_ms| {
-            state.apply_channel(by, channel.clone(), &forgotten, now_ms);
-        });
-        let target = EnvelopeTarget::Channel(channel.name.clone());
-        let relayed = self.relay(by, target, EnvelopeBody::ChannelEvent(event));
-        let remote = match relayed {
-            Err(MeshError::NotConnected) => RemoteDelivery::None,
-            Err(error) => RemoteDelivery::failed(&error),
-            Ok(ticket) => match ticket.outcome().await {
-                Ok(_) => RemoteDelivery::Relayed,
-                Err(error) => RemoteDelivery::failed(&error),
-            },
-        };
-        Ok(ChannelChange { channel, remote })
+        let target = name.clone();
+        self.change_own_channel(by, &target, event, |state, by, now_ms| {
+            state.plan_creation(by, name, topic, now_ms)
+        })
+        .await
     }
 
     pub async fn set_topic(
@@ -668,7 +748,7 @@ impl ChannelBus {
         let event = ChannelEvent::Topic {
             topic: topic.clone(),
         };
-        self.change_channel(by, name, event, |state, _| state.set_topic(name, topic))
+        self.change_own_channel(by, name, event, |state, _, _| state.plan_topic(name, topic))
             .await
     }
 
@@ -684,30 +764,31 @@ impl ChannelBus {
             Ok(()) => MeshCap::ADMIN_POLICY,
             Err(_) => MeshCap::NONE,
         };
-        self.change_channel(by, name, ChannelEvent::Archive, |state, now_ms| {
-            state.archive(name, &address, caps, now_ms)
+        self.change_own_channel(by, name, ChannelEvent::Archive, |state, _, _| {
+            state.plan_archive(name, &address, caps)
         })
         .await
     }
 
-    async fn change_channel(
+    /// Changes a channel for a member of this node, and tells the others.
+    async fn change_own_channel(
         &self,
         by: &MemberId,
         name: &ChannelName,
         event: ChannelEvent,
-        change: impl FnOnce(&mut BusState, u64) -> Result<ChannelRecord, MeshError>,
+        plan: impl FnOnce(&BusState, &MemberKey, u64) -> Result<ChannelPlan, MeshError>,
     ) -> Result<ChannelChange, MeshError> {
-        self.check(by, &Target::Channel(name.clone()), MeshCap::SEND_A2A)
+        let by = self.key(by)?;
+        self.check_as(&by, &Target::Channel(name.clone()), MeshCap::SEND_A2A)
             .await?;
-        let publishing = Arc::clone(&self.0.publishing).lock_owned().await;
-        let channel = self.with_state(change)?;
-        let target = EnvelopeTarget::Channel(channel.name.clone());
-        let relayed = self.relay(by, target, EnvelopeBody::ChannelEvent(event));
-        self.save_channel(publishing, channel.clone()).await?;
+        let publishing = self.publishing().await?;
+        let plan = self.with_member(&by, |state, now_ms| plan(state, &by, now_ms))?;
+        let changed = self.change_channel(publishing, plan, Some((by, event)));
+        let Changed { channel, relayed } = changed.await?;
         let remote = match relayed {
-            Err(MeshError::NotConnected) => RemoteDelivery::None,
-            Err(error) => RemoteDelivery::failed(&error),
-            Ok(ticket) => match ticket.outcome().await {
+            None | Some(Err(MeshError::NotConnected)) => RemoteDelivery::None,
+            Some(Err(error)) => RemoteDelivery::failed(&error),
+            Some(Ok(ticket)) => match ticket.outcome().await {
                 Ok(_) => RemoteDelivery::Relayed,
                 Err(error) => RemoteDelivery::failed(&error),
             },
@@ -715,37 +796,43 @@ impl ChannelBus {
         Ok(ChannelChange { channel, remote })
     }
 
-    /// Stores a change of a channel. `publishing` has to be held since before the change.
-    async fn save_channel(
+    /// Stores a change of a channel, makes it and tells other nodes, in this order. `publishing`
+    /// has to be held since before the plan, so nobody can change anything in between. This is done
+    /// completely or not at all, also if the caller gives up.
+    ///
+    /// `news` is what other nodes hear, and from whom.
+    async fn change_channel(
         &self,
-        mut publishing: OwnedMutexGuard<Option<Transcript>>,
-        channel: ChannelRecord,
-    ) -> Result<(), MeshError> {
-        let forgotten = self.with_state(|state, _| state.take_forgotten_channels());
-        if publishing.is_none() {
-            return Ok(());
+        publishing: Publishing,
+        plan: ChannelPlan,
+        news: Option<(MemberKey, ChannelEvent)>,
+    ) -> Result<Changed, MeshError> {
+        let is_stored = publishing.transcript.is_some();
+        let bus = self.clone();
+        let change = move || bus.make_change(publishing, plan, news);
+        if is_stored {
+            blocking(change).await
+        } else {
+            change()
         }
-        blocking(move || match publishing.as_mut() {
-            Some(transcript) => transcript.save_channel(&channel, &forgotten),
-            None => Ok(()),
-        })
-        .await
     }
 
-    async fn save_planned_channel(
+    fn make_change(
         &self,
-        mut publishing: OwnedMutexGuard<Option<Transcript>>,
-        channel: ChannelRecord,
-        forgotten: Vec<ChannelName>,
-    ) -> Result<(), MeshError> {
-        if publishing.is_none() {
-            return Ok(());
+        mut publishing: Publishing,
+        plan: ChannelPlan,
+        news: Option<(MemberKey, ChannelEvent)>,
+    ) -> Result<Changed, MeshError> {
+        if let Some(transcript) = publishing.transcript.as_mut() {
+            transcript.save_channel(&plan.record, &plan.forgotten)?;
         }
-        blocking(move || match publishing.as_mut() {
-            Some(transcript) => transcript.save_channel(&channel, &forgotten),
-            None => Ok(()),
-        })
-        .await
+        let channel = plan.record.clone();
+        self.with_state(|state, now_ms| state.apply_channel(plan, now_ms));
+        let relayed = news.map(|(from, event)| {
+            let target = EnvelopeTarget::Channel(channel.name.clone());
+            self.relay(&from, target, EnvelopeBody::ChannelEvent(event))
+        });
+        Ok(Changed { channel, relayed })
     }
 
     /// Lets a member receive the messages of a channel. Returns `false` if it did before.
@@ -784,13 +871,13 @@ impl ChannelBus {
         }) else {
             return Ok(page);
         };
-        let publishing = Arc::clone(&self.0.publishing).lock_owned().await;
-        if publishing.is_none() {
+        let publishing = self.publishing().await?;
+        if publishing.transcript.is_none() {
             return Ok(page);
         }
         let limit = limit.clamp(1, super::MAX_PAGE);
         blocking(move || {
-            let messages = match publishing.as_ref() {
+            let messages = match publishing.transcript.as_ref() {
                 Some(transcript) => transcript.page(&page.channel.name, since, limit)?,
                 None => Vec::new(),
             };
@@ -843,8 +930,7 @@ impl Published {
 /// A wait of a member. If the caller gives up, a message that has just arrived is not lost.
 struct Waiting<'a> {
     bus: &'a ChannelBus,
-    member: &'a MemberId,
-    ends_turn: bool,
+    member: &'a MemberKey,
     active: Option<(u64, WaitResult)>,
 }
 
@@ -867,30 +953,36 @@ impl Waiting<'_> {
         self.active = None;
         // The sender is dropped without a result if the member itself has ended.
         ended
-            .map_err(|_| MeshError::NotRunning(self.member.to_string()))?
+            .map_err(|_| MeshError::NotRunning(self.member.id.to_string()))?
             .map(Some)
     }
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        if let Some((ticket, mut result)) = self.active.take() {
-            if !self.bus.abandon_wait(self.member, ticket) {
-                if let Ok(Ok(message)) = result.try_recv() {
-                    self.bus
-                        .with_state(|state, _| state.return_message(self.member, &message));
-                }
+        let id = &self.member.id;
+        let returned = match self.active.take() {
+            Some((ticket, mut result)) if !self.bus.abandon_wait(self.member, ticket) => {
+                result.try_recv().ok().and_then(Result::ok)
             }
-        }
-        if self.ends_turn {
-            self.bus
-                .with_state(|state, now_ms| state.end_turn(self.member, now_ms));
-        }
+            _ => None,
+        };
+        let end = |state: &mut BusState, now_ms| {
+            if let Some(message) = &returned {
+                state.return_message(id, message);
+            }
+            state.end_waiting_turn(id, now_ms);
+            Ok(())
+        };
+        // A member that has ended needs nothing more.
+        self.bus.with_member(self.member, end).ok();
     }
 }
 
 impl ChannelBus {
-    fn abandon_wait(&self, member: &MemberId, ticket: u64) -> bool {
-        self.with_state(|state, now_ms| state.abandon_wait(member, ticket, now_ms))
+    fn abandon_wait(&self, member: &MemberKey, ticket: u64) -> bool {
+        let abandon =
+            |state: &mut BusState, now_ms| Ok(state.abandon_wait(&member.id, ticket, now_ms));
+        self.with_member(member, abandon).unwrap_or(false)
     }
 }

@@ -21,7 +21,7 @@ mod execute;
 mod grammar;
 mod render;
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, fmt, time::Duration};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -32,12 +32,12 @@ pub use self::{
     render::{message_text, policy_text},
 };
 use crate::{
-    address::{ChannelName, MemberId, MemberRef, NodeName, NodeRef, Recipient, ServiceName},
+    address::{ChannelName, MemberRef, NodeName, NodeRef, Recipient, ServiceName},
     caps::MeshCap,
     channels::{MAX_PAGE, MessageId},
     error::MeshError,
     identity::NodeId,
-    invite::InviteId,
+    invite::{InviteId, redact},
     policy::RuleEffect,
     text::{Body, Label},
     token::MeshToken,
@@ -140,7 +140,6 @@ pub enum MeshCommand {
     },
     Delegate {
         to: NodeId,
-        agent: Option<MemberId>,
         caps: MeshCap,
         scope: Vec<String>,
         lifetime: Duration,
@@ -148,11 +147,22 @@ pub enum MeshCommand {
 }
 
 /// The result of a command, for people and models as text and for programs as data.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+///
+/// The result of `token invite` contains the invitation. Whoever has it can join the mesh.
+#[derive(Clone, PartialEq, Serialize)]
 pub struct CommandOutput {
     /// It can contain messages of others, so it has to be cleaned before it goes to a terminal.
     pub text: String,
     pub data: Value,
+}
+
+impl fmt::Debug for CommandOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommandOutput")
+            .field("text", &redact(&self.text))
+            .field("data", &format_args!("{}", redact(&self.data.to_string())))
+            .finish()
+    }
 }
 
 impl MeshCommand {
@@ -193,7 +203,7 @@ impl TryFrom<Arguments> for MeshCommand {
             "channel archive" => Self::ArchiveChannel(args.required("channel")?),
             "channel topic" => Self::SetTopic {
                 name: args.required("channel")?,
-                topic: args.optional("topic")?.unwrap_or_default(),
+                topic: args.required("topic")?,
             },
             "post" => Self::Post {
                 to: args.required("to")?,
@@ -201,14 +211,7 @@ impl TryFrom<Arguments> for MeshCommand {
                 reply_to: args.optional("reply-to")?,
                 progress: args.flag("progress")?,
             },
-            "read" => Self::Read {
-                channel: args.optional("channel")?,
-                since: args.optional("since")?,
-                limit: args
-                    .optional("limit")?
-                    .unwrap_or(DEFAULT_PAGE)
-                    .clamp(1, MAX_PAGE),
-            },
+            "read" => args.reading()?,
             "wait" => Self::Wait {
                 from: args.optional("from")?,
                 channel: args.optional("channel")?,
@@ -261,7 +264,6 @@ impl TryFrom<Arguments> for MeshCommand {
             },
             "token delegate" => Self::Delegate {
                 to: args.required("node")?,
-                agent: args.optional("agent")?,
                 caps: args.required("caps")?,
                 scope: args.list("scope")?,
                 lifetime: args.minutes()?,
@@ -278,6 +280,24 @@ impl Arguments {
             subject: self.required("subject")?,
             caps: self.required("caps")?,
             target: self.required("target")?,
+        })
+    }
+
+    /// Without a channel the whole mailbox is emptied, so nothing may look like a limit for that.
+    fn reading(&self) -> Result<MeshCommand, MeshError> {
+        let channel = self.optional("channel")?;
+        let since = self.optional("since")?;
+        let limit = self.optional::<usize>("limit")?;
+        if channel.is_none() && (since.is_some() || limit.is_some()) {
+            return Err(MeshError::invalid(
+                "command",
+                "`since` and `limit` need a channel",
+            ));
+        }
+        Ok(MeshCommand::Read {
+            channel,
+            since,
+            limit: limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE),
         })
     }
 
@@ -378,6 +398,11 @@ mod tests {
             ("status now", "`now`"),
             ("read #ops --limit many", "limit"),
             ("wait --seconds 5 --seconds 6", "twice"),
+            ("read --limit 5", "need a channel"),
+            ("read --since 9", "need a channel"),
+            ("channel topic #ops", "`topic` is missing"),
+            ("add Scout --role 'code reader' fix it", "double quotes"),
+            ("add Scout --role --model gpt fix", "`--role` needs a value"),
         ] {
             let error = MeshCommand::parse(text).unwrap_err().to_string();
             assert!(error.contains(expected), "{text:?}: {error}");
@@ -390,6 +415,16 @@ mod tests {
                 json!({"op": "post", "to": ["#a", "#b"], "text": "x"}),
                 "once",
             ),
+            // Both would otherwise mean far more than what was asked for.
+            (
+                json!({"op": "policy revoke", "node": "laptop", "credentials": []}),
+                "`credentials`",
+            ),
+            (
+                json!({"op": "token invite", "caps": "all", "scope": []}),
+                "`scope`",
+            ),
+            (json!({"op": "read", "limit": 5}), "need a channel"),
         ] {
             let error = MeshCommand::from_tool(&call).unwrap_err().to_string();
             assert!(error.contains(expected), "{call}: {error}");
@@ -402,6 +437,61 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("credentials"), "{error}");
+    }
+
+    #[test]
+    fn a_topic_can_still_be_removed() {
+        let call = json!({"op": "channel topic", "channel": "#ops", "topic": ""});
+        let MeshCommand::SetTopic { topic, .. } = MeshCommand::from_tool(&call).unwrap() else {
+            panic!("a new topic was expected");
+        };
+        assert_eq!(topic.as_str(), "");
+    }
+
+    #[test]
+    fn an_option_value_can_begin_with_dashes_between_quotes() {
+        let MeshCommand::Spawn { role, .. } = parse("add Scout --role \"--model\" fix it") else {
+            panic!("a worker was expected");
+        };
+        assert_eq!(role.as_str(), "--model");
+    }
+
+    #[test]
+    fn help_and_schema_say_what_a_delegation_needs() {
+        let usage = help();
+        assert!(
+            usage.contains("token delegate <node> --caps <…> [--scope <…>]… [--minutes <…>]"),
+            "{usage}"
+        );
+        let schema = tool_schema();
+        let about = schema["properties"]["op"]["description"].as_str().unwrap();
+        let line = about
+            .lines()
+            .find(|line| line.starts_with("token delegate:"))
+            .unwrap();
+        assert!(line.ends_with("Needs node, caps."), "{line}");
+    }
+
+    #[test]
+    fn no_error_and_no_debug_output_shows_an_invitation() {
+        let secret = "5e".repeat(32);
+        let invitation = format!("omsmesh-invite1-ab-cd-{secret}");
+        for text in [
+            invitation.clone(),
+            format!("status {invitation}"),
+            format!("post {invitation} hello"),
+            format!("token inspect {invitation}"),
+        ] {
+            let error = MeshCommand::parse(&text).unwrap_err().to_string();
+            assert!(!error.contains("5e5e"), "{error}");
+        }
+        let output = CommandOutput {
+            text: format!("Whoever has it can join:\n{invitation}"),
+            data: json!({"invited": invitation}),
+        };
+        let shown = format!("{output:?} {output:#?}");
+        assert!(!shown.contains("5e5e"), "{shown}");
+        assert!(shown.contains("invited"), "{shown}");
     }
 
     /// A model only knows what the schema says, so everything in it has to be accepted.

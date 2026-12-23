@@ -4,19 +4,23 @@
 //! again with their latest messages, and older ones can still be read. Messages to one member are
 //! not stored.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{io::ErrorKind, path::Path, sync::Arc, time::Duration};
 
 use oms_platform_user::private;
 use rusqlite::{Connection, params};
 
-use super::{BusMessage, SCROLLBACK_CAPACITY};
-use crate::{address::ChannelName, error::MeshError, roster::ChannelRecord};
+use super::{BusMessage, SCROLLBACK_BYTES, SCROLLBACK_CAPACITY};
+use crate::{
+    address::ChannelName, data_dir::check_private, error::MeshError, roster::ChannelRecord,
+};
 
 const SCHEMA_VERSION: i64 = 1;
 /// Messages of one channel that stay in the database.
 const KEPT_PER_CHANNEL: u64 = 20_000;
 /// How long to wait for another program that has the database open, such as a backup.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Ends of the names of the files next to the database in which SQLite keeps messages too.
+const SIDE_FILES: [&str; 2] = ["-wal", "-shm"];
 
 /// A channel as it was when the program ended.
 #[derive(Debug)]
@@ -32,11 +36,12 @@ pub(super) struct Transcript {
 }
 
 impl Transcript {
-    /// Opens the database, or creates it as a private file, and reads all channels.
+    /// Opens the database, or creates it as a private file, and reads all channels. Fails if other
+    /// users can access one of its files.
     pub(super) fn open(path: &Path) -> Result<(Self, Vec<StoredChannel>), MeshError> {
         // SQLite would create the file with the permissions that the umask leaves.
         drop(private::open_or_create_file(path)?);
-        private::check_owner_only(path)?;
+        check_files(path)?;
         let mut database = Connection::open(path)?;
         database.busy_timeout(BUSY_TIMEOUT)?;
         let mode: String =
@@ -49,23 +54,27 @@ impl Transcript {
         }
         database.pragma_update(None, "synchronous", "full")?;
         create_tables(&mut database)?;
+        // On Windows the files that SQLite has created by now follow the rules of the directory.
+        check_files(path)?;
         let transcript = Self { database };
-        let channels = transcript.load()?;
+        let channels = transcript.load(SCROLLBACK_BYTES)?;
         Ok((transcript, channels))
     }
 
-    fn load(&self) -> Result<Vec<StoredChannel>, MeshError> {
+    /// Reads all channels. Each gets the same share of `bytes` for its latest messages.
+    fn load(&self, bytes: usize) -> Result<Vec<StoredChannel>, MeshError> {
         let mut statement = self
             .database
             .prepare("SELECT record FROM channels ORDER BY name")?;
         let records = statement
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
+        let share = bytes.checked_div(records.len()).unwrap_or(0);
         records
             .iter()
             .map(|text| {
                 let record: ChannelRecord = from_json(text)?;
-                let messages = self.latest(&record.name)?;
+                let messages = self.latest(&record.name, share)?;
                 let last_seq = messages
                     .last()
                     .and_then(|message| message.channel_seq)
@@ -79,14 +88,27 @@ impl Transcript {
             .collect()
     }
 
-    fn latest(&self, channel: &ChannelName) -> Result<Vec<Arc<BusMessage>>, MeshError> {
-        let mut messages = self.query(
-            "SELECT message FROM messages WHERE channel = ?1 AND seq > ?2 \
-             ORDER BY seq DESC LIMIT ?3",
-            channel,
-            0,
-            SCROLLBACK_CAPACITY,
+    /// The latest messages that fit into `bytes` as they are stored. The very last one is always
+    /// there, because the next number in the channel follows from it.
+    fn latest(
+        &self,
+        channel: &ChannelName,
+        bytes: usize,
+    ) -> Result<Vec<Arc<BusMessage>>, MeshError> {
+        let mut statement = self.database.prepare_cached(
+            "SELECT message FROM messages WHERE channel = ?1 ORDER BY seq DESC LIMIT ?2",
         )?;
+        let mut rows = statement.query(params![channel.as_str(), column(SCROLLBACK_CAPACITY)?])?;
+        let mut left = bytes;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next()? {
+            let text: String = row.get(0)?;
+            if text.len() > left && !messages.is_empty() {
+                break;
+            }
+            left = left.saturating_sub(text.len());
+            messages.push(Arc::new(from_json(&text)?));
+        }
         messages.reverse();
         Ok(messages)
     }
@@ -98,23 +120,9 @@ impl Transcript {
         since: u64,
         limit: usize,
     ) -> Result<Vec<Arc<BusMessage>>, MeshError> {
-        self.query(
-            "SELECT message FROM messages WHERE channel = ?1 AND seq > ?2 \
-             ORDER BY seq LIMIT ?3",
-            channel,
-            since,
-            limit,
-        )
-    }
-
-    fn query(
-        &self,
-        sql: &str,
-        channel: &ChannelName,
-        since: u64,
-        limit: usize,
-    ) -> Result<Vec<Arc<BusMessage>>, MeshError> {
-        let mut statement = self.database.prepare_cached(sql)?;
+        let mut statement = self.database.prepare_cached(
+            "SELECT message FROM messages WHERE channel = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+        )?;
         let rows = statement.query_map(
             params![channel.as_str(), column(since)?, column(limit)?],
             |row| row.get::<_, String>(0),
@@ -167,6 +175,20 @@ impl Transcript {
         transaction.commit()?;
         Ok(())
     }
+}
+
+/// Fails if other users can access the database or a file next to it that belongs to it.
+fn check_files(path: &Path) -> Result<(), MeshError> {
+    check_private(path)?;
+    for ending in SIDE_FILES {
+        let mut side_file = path.as_os_str().to_owned();
+        side_file.push(ending);
+        match check_private(Path::new(&side_file)) {
+            Err(MeshError::Io(error)) if error.kind() == ErrorKind::NotFound => {}
+            checked => checked?,
+        }
+    }
+    Ok(())
 }
 
 fn create_tables(database: &mut Connection) -> Result<(), MeshError> {
@@ -281,6 +303,32 @@ mod tests {
     }
 
     #[test]
+    fn long_messages_do_not_fill_the_memory_at_the_start() {
+        let dir = TempDir::new().unwrap();
+        let (mut transcript, _) = Transcript::open(&dir.path().join("transcript.db")).unwrap();
+        for name in ["dev", "ops"] {
+            let channel = channel(name);
+            transcript.save_channel(&channel, &[]).unwrap();
+            for seq in 1..=5 {
+                let message = message(&channel, seq);
+                transcript.append(&channel.name, seq, &message).unwrap();
+            }
+        }
+        let size = serde_json::to_string(&message(&channel("ops"), 5))
+            .unwrap()
+            .len();
+        let numbers = |bytes| {
+            let channels = transcript.load(bytes).unwrap();
+            channels.into_iter().map(|stored| {
+                let numbers: Vec<_> = stored.messages.iter().map(|one| one.sent_at_ms).collect();
+                (stored.last_seq, numbers)
+            })
+        };
+        assert!(numbers(size * 4).eq([(5, vec![4, 5]), (5, vec![4, 5])]));
+        assert!(numbers(0).eq([(5, vec![5]), (5, vec![5])]));
+    }
+
+    #[test]
     fn a_number_is_never_used_twice() {
         let dir = TempDir::new().unwrap();
         let (mut transcript, _) = Transcript::open(&dir.path().join("transcript.db")).unwrap();
@@ -323,6 +371,30 @@ mod tests {
             .unwrap();
         let error = Transcript::open(&path).unwrap_err();
         assert!(error.to_string().contains("version 99"), "{error}");
+    }
+
+    /// A copy of a data directory often has the permissions of new files.
+    #[cfg(unix)]
+    #[test]
+    fn a_transcript_that_others_can_read_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("transcript.db");
+        let open_transcript = Transcript::open(&path).unwrap();
+        for name in ["transcript.db", "transcript.db-wal", "transcript.db-shm"] {
+            let file = dir.path().join(name);
+            let set_mode = |mode| {
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            set_mode(0o644);
+            let error = Transcript::open(&path).unwrap_err().to_string();
+            let command = format!("chmod go= '{}'", file.display());
+            assert!(error.ends_with(&command), "{error}");
+            set_mode(0o600);
+        }
+        drop(open_transcript);
+        drop(Transcript::open(&path).unwrap());
     }
 
     #[cfg(unix)]

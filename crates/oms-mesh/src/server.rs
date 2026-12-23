@@ -1,6 +1,7 @@
 //! Accepts connections for a control plane, a router, or both at the same address.
 
 use std::{
+    collections::BTreeMap,
     fmt,
     sync::{Arc, Mutex},
     time::Duration,
@@ -29,6 +30,9 @@ const MAX_HANDSHAKES: usize = 256;
 /// Most connections at the same time. A node needs a second one for a moment to renew its
 /// credential.
 const MAX_CONNECTIONS: usize = MAX_NODES * 2;
+/// Most of them that one identity can have, so it cannot keep the others out. A node that has lost
+/// its network leaves some behind until they count as dead.
+const MAX_CONNECTIONS_OF_ONE: usize = 16;
 /// How long to wait when the system cannot accept a connection, for example without free files.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
@@ -38,6 +42,8 @@ struct Inner {
     router: Option<Router>,
     handshakes: Semaphore,
     connections: Arc<Semaphore>,
+    /// How many connections each identity has.
+    peers: Mutex<BTreeMap<NodeId, usize>>,
     closed: watch::Sender<bool>,
     report: Report,
     /// Keeps the router up to date, and connected to its control plane.
@@ -75,6 +81,7 @@ impl MeshServer {
             router,
             handshakes: Semaphore::new(MAX_HANDSHAKES),
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            peers: Mutex::new(BTreeMap::new()),
             closed: watch::Sender::new(false),
             report,
             tasks: Mutex::new(tasks),
@@ -201,6 +208,21 @@ impl MeshServer {
         });
     }
 
+    /// Counts a connection until the result is dropped. Fails if the identity has too many.
+    fn count(&self, peer: NodeId) -> Result<Counted<'_>, MeshError> {
+        let peers = &self.0.peers;
+        let mut counts = lock(peers);
+        let count = counts.entry(peer).or_default();
+        if *count >= MAX_CONNECTIONS_OF_ONE {
+            return Err(MeshError::LimitReached {
+                what: "connections of one node",
+                limit: MAX_CONNECTIONS_OF_ONE,
+            });
+        }
+        *count = count.saturating_add(1);
+        Ok(Counted { peers, peer })
+    }
+
     async fn serve(&self, stream: RawStream) -> Result<(), MeshError> {
         let handshake = self
             .0
@@ -210,6 +232,13 @@ impl MeshServer {
         let mut connection = accept(stream, &self.0.identity).await?;
         let first = connection.reader.receive(HANDSHAKE_DEADLINE).await?;
         drop(handshake);
+        let _counted = match self.count(connection.peer()) {
+            Ok(counted) => counted,
+            Err(error) => {
+                connection.writer.send(&Frame::error(None, &error)).await?;
+                return Err(error);
+            }
+        };
         match first {
             None => Ok(()),
             Some(Frame::Attach { request, attach }) => match &self.0.router {
@@ -232,6 +261,24 @@ impl MeshServer {
     }
 }
 
+/// A connection of an identity.
+struct Counted<'a> {
+    peers: &'a Mutex<BTreeMap<NodeId, usize>>,
+    peer: NodeId,
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        let mut counts = lock(self.peers);
+        if let Some(count) = counts.get_mut(&self.peer) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.peer);
+            }
+        }
+    }
+}
+
 async fn refuse(mut connection: Connection, reason: &str) -> Result<(), MeshError> {
     let error = MeshError::malformed("frame", reason);
     connection.writer.send(&Frame::error(None, &error)).await?;
@@ -248,8 +295,10 @@ mod tests {
         caps::MeshCap,
         channels::{BusConfig, ChannelBus},
         control_plane::{ControlPlaneConfig, ControlPlaneLink},
+        error::ErrorCode,
         node::{MeshNode, NodeConfig, RouterChoice},
         policy::{PolicyRule, SubjectPattern, Target, TargetPattern},
+        protocol::connect,
     };
 
     /// Nodes get a new policy from their router. This one says nothing when it is revoked itself.
@@ -323,5 +372,59 @@ mod tests {
         );
         sleep(Duration::from_mins(5)).await;
         assert_eq!(node.status().router, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_identity_cannot_take_all_connections() {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let identity = MeshIdentity::generate().unwrap();
+        let control_plane = ControlPlane::open(ControlPlaneConfig::in_memory(identity, clock))
+            .await
+            .unwrap();
+        let (greedy, other) = (
+            MeshIdentity::generate().unwrap(),
+            MeshIdentity::generate().unwrap(),
+        );
+        for (identity, name) in [(&greedy, "greedy"), (&other, "other")] {
+            control_plane
+                .register_node(identity.node_id(), name.parse().unwrap())
+                .await
+                .unwrap();
+        }
+        let server = MeshServer::for_control_plane(control_plane, Report::silent()).unwrap();
+        let ask = async |identity: &MeshIdentity| {
+            let stream = server.connect();
+            let mut connection = connect(stream, identity, server.node()).await.unwrap();
+            let question = Frame::Refresh { request: 1 };
+            connection.writer.send(&question).await.unwrap();
+            let answer = connection.reader.receive(HANDSHAKE_DEADLINE).await.unwrap();
+            (connection, answer)
+        };
+
+        let mut open = Vec::new();
+        for _ in 0..MAX_CONNECTIONS_OF_ONE {
+            let (connection, answer) = ask(&greedy).await;
+            assert!(matches!(answer, Some(Frame::Enrolled { .. })), "{answer:?}");
+            open.push(connection);
+        }
+        let (_, answer) = ask(&greedy).await;
+        assert!(
+            matches!(
+                answer,
+                Some(Frame::Error {
+                    code: ErrorCode::Busy,
+                    ..
+                })
+            ),
+            "{answer:?}"
+        );
+        let (_, answer) = ask(&other).await;
+        assert!(matches!(answer, Some(Frame::Enrolled { .. })), "{answer:?}");
+
+        drop(open);
+        // The server notices that at once, and the time passes only when it has nothing to do.
+        sleep(Duration::from_secs(1)).await;
+        let (_, answer) = ask(&greedy).await;
+        assert!(matches!(answer, Some(Frame::Enrolled { .. })), "{answer:?}");
     }
 }

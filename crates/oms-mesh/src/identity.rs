@@ -4,21 +4,23 @@
 //! can choose it, and whoever claims one has to prove that they hold the key.
 
 use std::{
+    ffi::OsString,
     fmt,
-    fs::File,
-    io::{ErrorKind, Read, Write},
+    fs::{self, File},
+    io::{self, ErrorKind, Read, Write},
     path::Path,
     str::FromStr,
 };
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use oms_mesh_kernel::PrincipalId;
-use oms_platform_user::private;
+use oms_platform_user::{TEMP_FILE_PREFIX, private, sync_directory};
 use zeroize::Zeroizing;
 
 use crate::{
     address::{printable, serde_as_text},
     canonical::Canonical,
+    data_dir::check_private,
     error::MeshError,
 };
 
@@ -232,7 +234,7 @@ impl MeshIdentity {
 
     /// Reads a key that [`Self::save_new`] wrote. Fails if other users can read or change it.
     pub fn load(path: &Path) -> Result<Self, MeshError> {
-        private::check_private(path)?;
+        check_private(path)?;
         let mut text = Zeroizing::new(String::new());
         File::open(path)?
             .take(MAX_KEY_FILE_BYTES)
@@ -245,14 +247,14 @@ impl MeshIdentity {
         Ok(Self::from_secret_bytes(&secret))
     }
 
-    /// Writes the key to a new file that only the current user can read. Never replaces a file.
+    /// Writes the key to a new file that only the current user can read. Never replaces a file, and
+    /// leaves none behind if it fails.
     pub fn save_new(&self, path: &Path) -> Result<(), MeshError> {
         let digits = Zeroizing::new(hex::encode(self.signing_key.as_bytes()));
-        let mut file = private::create_new_file(path)?;
-        file.write_all(digits.as_bytes())?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        Ok(())
+        write_new(path, |file| {
+            file.write_all(digits.as_bytes())?;
+            file.write_all(b"\n")
+        })
     }
 
     /// Reads the key, or creates one if the file is missing.
@@ -268,11 +270,44 @@ impl MeshIdentity {
     }
 }
 
+/// Creates a private file that appears under its name only when it is complete.
+fn write_new(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), MeshError> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| MeshError::invalid("key file", "the path has no file name"))?;
+    let mut temp_name = OsString::from(TEMP_FILE_PREFIX);
+    temp_name.push(file_name);
+    temp_name.push(format!("-{}", hex::encode(random_bytes::<8>()?)));
+    let temp_path = path.with_file_name(temp_name);
+
+    let file = private::create_new_file(&temp_path)?;
+    let published = publish(file, &temp_path, path, write);
+    let removed = fs::remove_file(&temp_path);
+    published?;
+    removed?;
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    sync_directory(parent.unwrap_or_else(|| Path::new(".")))?;
+    Ok(())
+}
+
+fn publish(
+    mut file: File,
+    temp_path: &Path,
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    write(&mut file)?;
+    file.sync_all()?;
+    drop(file);
+    // Unlike a rename, a second name for the file never replaces another file.
+    fs::hard_link(temp_path, path)
+}
+
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use std::fs;
-
     use tempfile::TempDir;
 
     use super::*;
@@ -363,6 +398,24 @@ mod tests {
             error.to_string().contains("other users can access"),
             "{error}"
         );
+        assert!(error.to_string().contains("chmod go= "), "{error}");
+    }
+
+    #[test]
+    fn a_key_that_was_not_written_completely_leaves_no_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("node.key");
+        let failed = write_new(&path, |file| {
+            file.write_all(b"abc")?;
+            Err(ErrorKind::StorageFull.into())
+        });
+        assert!(matches!(failed, Err(MeshError::Io(_))), "{failed:?}");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let created = MeshIdentity::load_or_create(&path).unwrap();
+        let loaded = MeshIdentity::load(&path).unwrap();
+        assert_eq!(loaded.node_id(), created.node_id());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

@@ -252,6 +252,15 @@ pub(super) fn services(bus: &ChannelBus, services: &[ServiceRecord]) -> String {
     or(table(&rows), "no service matches")
 }
 
+/// The name of a node, or its ID if it has none, like the control plane itself.
+fn known_as(status: &ControlPlaneStatus, node: &NodeId) -> String {
+    status
+        .nodes
+        .iter()
+        .find(|entry| entry.node == *node)
+        .map_or_else(|| node.to_string(), |entry| entry.name.to_string())
+}
+
 /// The rules, nodes and invitations that a control plane knows.
 pub fn policy_text(status: &ControlPlaneStatus) -> String {
     let policy = &status.policy;
@@ -265,7 +274,12 @@ pub fn policy_text(status: &ControlPlaneStatus) -> String {
         .iter()
         .map(|entry| {
             let state = if entry.is_revoked { "revoked" } else { "" };
-            [entry.name.to_string(), entry.node.to_string(), state.into()]
+            [
+                entry.name.to_string(),
+                entry.node.to_string(),
+                format!("registered by {}", known_as(status, &entry.registered_by)),
+                state.into(),
+            ]
         })
         .collect();
     let invitations: Vec<_> = status

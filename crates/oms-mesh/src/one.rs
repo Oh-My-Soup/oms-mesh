@@ -4,20 +4,29 @@
 //! and an address it opens no file and no socket. With an address, nodes on other machines can join
 //! the same swarm.
 
-use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    future::{Future, poll_fn},
+    path::PathBuf,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::Poll,
+    time::Duration,
+};
 
 use oms_sdk::{Clock, SystemClock};
 
 use crate::{
     address::NodeName,
-    channels::{BusConfig, ChannelBus, WorkerHost},
+    channels::{ChannelBus, WorkerHost},
     control_plane::{ControlPlane, ControlPlaneConfig, ControlPlaneLink},
     data_dir::{DataDir, Membership},
     error::MeshError,
     identity::MeshIdentity,
     node::{MeshNode, NodeConfig, RouterChoice},
     report::Report,
-    runtime::{Background, blocking},
+    running::{RunningConfig, RunningNode},
+    runtime::{Background, blocking, lock},
     server::MeshServer,
     transport::{Endpoint, MeshListener},
 };
@@ -77,25 +86,57 @@ impl fmt::Debug for MeshOneConfig {
 #[derive(Debug)]
 pub struct MeshOne {
     // The node leaves before its server closes, or it would report an interruption.
-    node: MeshNode,
+    node: RunningNode,
     server: OwnServer,
     endpoints: Vec<Endpoint>,
-    _listeners: Vec<Background>,
+    _listeners: Vec<Listening>,
 }
 
-/// Ends the connections of a server when it is dropped.
+/// Ends the connections and the control plane of a server when it is dropped.
 #[derive(Debug)]
 struct OwnServer(MeshServer);
 
 impl Drop for OwnServer {
     fn drop(&mut self) {
         self.0.close();
+        if let Some(control_plane) = self.0.control_plane() {
+            control_plane.close();
+        }
     }
 }
 
-impl Drop for MeshOne {
+type Work = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// A listener in the background. When this value is dropped, the listener is gone at once, with its
+/// socket file. [`Background`] alone only asks the runtime to end the task some time later, and a
+/// new mesh could then lose its own socket file to the old listener.
+struct Listening {
+    work: Arc<Mutex<Option<Work>>>,
+    _task: Background,
+}
+
+impl Listening {
+    fn spawn(work: impl Future<Output = ()> + Send + 'static) -> Self {
+        let work: Work = Box::pin(work);
+        let work = Arc::new(Mutex::new(Some(work)));
+        let shared = Arc::clone(&work);
+        let task = Background::spawn(poll_fn(move |context| match lock(&shared).as_mut() {
+            Some(work) => work.as_mut().poll(context),
+            None => Poll::Ready(()),
+        }));
+        Self { work, _task: task }
+    }
+}
+
+impl fmt::Debug for Listening {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Listening")
+    }
+}
+
+impl Drop for Listening {
     fn drop(&mut self) {
-        self.node.bus().close();
+        *lock(&self.work) = None;
     }
 }
 
@@ -141,6 +182,9 @@ impl MeshOne {
             ..ControlPlaneConfig::in_memory(identity, Arc::clone(&config.clock))
         })
         .await?;
+        if let Some(dir) = &parts.dir {
+            control_plane.hold_data_dir(dir.clone());
+        }
         let name = match config.name {
             Some(name) => name,
             None => DEFAULT_NAME.parse()?,
@@ -153,14 +197,6 @@ impl MeshOne {
             config.report.clone(),
         )?);
 
-        let bus = ChannelBus::open(BusConfig {
-            node: parts.node.node_id(),
-            session: parts.session,
-            clock: Arc::clone(&config.clock),
-            transcript: parts.dir.as_ref().map(DataDir::transcript),
-            host: config.host,
-        })
-        .await?;
         let node_config = NodeConfig {
             identity: parts.node,
             control_plane: ControlPlaneLink::Local(control_plane.clone()),
@@ -172,9 +208,17 @@ impl MeshOne {
             name: None,
             invite: None,
         };
-        let node = MeshNode::start(node_config, bus, config.report).await?;
+        let node = RunningNode::start(RunningConfig {
+            node: node_config,
+            session: parts.session,
+            clock: config.clock,
+            host: config.host,
+            dir: parts.dir.clone(),
+            report: config.report,
+        })
+        .await?;
         if config.is_router {
-            node.connected(START_DEADLINE).await?;
+            node.node().connected(START_DEADLINE).await?;
         }
 
         let mut listen = config.listen;
@@ -193,28 +237,29 @@ impl MeshOne {
             let listener = MeshListener::bind(endpoint).await?;
             endpoints.push(listener.endpoint()?);
             let server = server.0.clone();
-            listeners.push(Background::spawn(async move {
+            // The socket file is in the directory.
+            let dir = parts.dir.clone();
+            listeners.push(Listening::spawn(async move {
                 server.listen(listener).await;
+                drop(dir);
             }));
         }
-        let mesh = Self {
+        Ok(Self {
             node,
             server,
             endpoints,
             _listeners: listeners,
-        };
-        mesh.node.bus().hold_data_dir(parts.dir);
-        Ok(mesh)
+        })
     }
 
     /// The local node. Its [`execute`](MeshNode::execute) carries out `/swarm` and `/mesh`.
     pub fn node(&self) -> &MeshNode {
-        &self.node
+        self.node.node()
     }
 
     /// The members, channels and mailboxes of this process.
     pub fn bus(&self) -> &ChannelBus {
-        self.node.bus()
+        self.node().bus()
     }
 
     pub fn server(&self) -> &MeshServer {
@@ -244,11 +289,36 @@ mod tests {
 
         drop(mesh);
         assert!(member.next_event().await.is_none());
-        let message = OutgoingMessage::new("all".parse().unwrap(), "late".parse().unwrap());
-        assert!(member.send(message).await.is_err());
-        MeshOne::start(config.clone()).await.unwrap();
+        let message =
+            |text: &str| OutgoingMessage::new("all".parse().unwrap(), text.parse().unwrap());
+        assert!(member.send(message("late")).await.is_err());
 
-        drop(member);
+        let next = MeshOne::start(config.clone()).await.unwrap();
+        assert!(member.send(message("still late")).await.is_err());
+        let main = next.bus().register(MemberSpec::main()).unwrap();
+        main.send(message("in the new run")).await.unwrap();
+
+        drop((member, main, next));
+        drop(MeshOne::start(config).await.unwrap());
+    }
+
+    /// The runtime has one thread here, so nothing can run between the end of the mesh and the
+    /// checks.
+    #[tokio::test]
+    async fn nothing_touches_the_directory_once_it_is_free() {
+        let root = TempDir::new().unwrap();
+        let mut config = MeshOneConfig::in_memory();
+        config.data_dir = Some(root.path().join("mesh"));
+        let mesh = MeshOne::start(config.clone()).await.unwrap();
+        let control_plane = mesh.server().control_plane().unwrap().clone();
+        let socket = root.path().join("mesh").join("mesh.sock");
+        #[cfg(unix)]
+        assert!(socket.exists());
+
+        drop(mesh);
+        assert!(!socket.exists(), "the old listener would delete it later");
+        let late = control_plane.bump_policy_epoch().await;
+        assert!(matches!(late, Err(MeshError::Closed)), "{late:?}");
         drop(MeshOne::start(config).await.unwrap());
     }
 }

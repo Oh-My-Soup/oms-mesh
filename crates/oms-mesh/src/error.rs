@@ -4,7 +4,7 @@ use oms_mesh_kernel::MeshKernelError;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{address::ChannelName, identity::NodeId};
+use crate::{address::ChannelName, identity::NodeId, text::Label};
 
 /// The members in `cycle` wait for each other, so no message could end the last wait.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -129,10 +129,11 @@ impl MeshError {
         }
     }
 
+    /// The reason can quote the other side, so it becomes one short line.
     pub(crate) fn malformed(what: &'static str, reason: &(impl ToString + ?Sized)) -> Self {
         Self::Malformed {
             what,
-            reason: reason.to_string(),
+            reason: Label::shortened(&reason.to_string()).to_string(),
         }
     }
 

@@ -4,15 +4,20 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use oms_mesh::{
+    address::NodeRef,
     caps::MeshCap,
     error::{ErrorCode, MeshError},
-    joined::JoinedMesh,
+    joined::{JoinConfig, JoinedMesh},
     node::{ServiceCall, ServiceHandler},
+    one::MeshOneConfig,
     protocol::ServiceResponse,
 };
+use oms_sdk::FixedClock;
 use serde_json::{Value, json};
 
-use crate::support::{agent, allow, home, join, pattern, soon};
+use crate::support::{
+    agent, allow, home, home_with, invite, join, join_config, join_with, pattern, soon, to_member,
+};
 
 /// Adds numbers, and fails for anything else.
 struct Calculator;
@@ -38,6 +43,11 @@ const NAME: &str = "svc://calculator";
 
 async fn with_calculator(home: &oms_mesh::one::MeshOne) -> JoinedMesh {
     let server = join(home, "server", &[(NAME, MeshCap::EXPOSE_SERVICE)]).await;
+    provide_calculator(&server);
+    server
+}
+
+fn provide_calculator(server: &JoinedMesh) {
     server
         .node()
         .provide(
@@ -46,7 +56,6 @@ async fn with_calculator(home: &oms_mesh::one::MeshOne) -> JoinedMesh {
             Arc::new(Calculator),
         )
         .unwrap();
-    server
 }
 
 #[tokio::test]
@@ -92,7 +101,7 @@ async fn a_service_is_found_and_called_only_while_it_is_exposed_and_allowed() {
         .node()
         .call(
             watcher.id(),
-            Some(&oms_mesh::address::NodeRef::Id(node)),
+            Some(&NodeRef::Id(node)),
             &service,
             "add".parse().unwrap(),
             json!([1]),
@@ -176,4 +185,51 @@ async fn failures_and_results_that_are_too_large_are_reported_to_the_caller() {
         call("add").await.unwrap(),
         ServiceResponse::Failed(_)
     ));
+}
+
+/// A call is not sent again after an error of the router, so the node must not send it too early.
+#[tokio::test]
+async fn a_call_waits_for_a_new_credential_if_the_old_one_has_expired() {
+    let clock = Arc::new(FixedClock::new(1_800_000_000_000));
+    let home = home_with(MeshOneConfig {
+        clock: Arc::<FixedClock>::clone(&clock),
+        ..MeshOneConfig::in_memory()
+    })
+    .await;
+    let mut nodes = Vec::new();
+    for (name, caps) in [
+        ("server", MeshCap::EXPOSE_SERVICE),
+        ("client", MeshCap::INVOKE_TOOL),
+    ] {
+        let grants = [(NAME, caps), ("agent://*", MeshCap::SEND_A2A)];
+        nodes.push(
+            join_with(JoinConfig {
+                clock: Arc::<FixedClock>::clone(&clock),
+                ..join_config(&home, invite(&home, name, &grants).await)
+            })
+            .await,
+        );
+    }
+    let (server, client) = (&nodes[0], &nodes[1]);
+    provide_calculator(server);
+    let (owner, user) = (agent(server.bus(), "Owner"), agent(client.bus(), "User"));
+    let service = NAME.parse().unwrap();
+    server.node().expose(owner.id(), &service).await.unwrap();
+
+    clock.advance_ms(2 * 60 * 60 * 1000);
+    // The server renews its credential for this message, and the client has no reason to yet.
+    let receipt = owner.send(to_member(user.address(), "hi")).await.unwrap();
+    assert_eq!(receipt.undelivered(), None);
+    let node = NodeRef::Id(server.node().node());
+    let called = client.node().call(
+        user.id(),
+        Some(&node),
+        &service,
+        "add".parse().unwrap(),
+        json!([1, 2]),
+    );
+    match called.await.unwrap() {
+        ServiceResponse::Result(result) => assert_eq!(result["sum"], 3),
+        ServiceResponse::Failed(reason) => panic!("expected a sum, got {reason:?}"),
+    }
 }

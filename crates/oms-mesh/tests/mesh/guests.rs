@@ -28,7 +28,7 @@ use crate::{
     separate_router::{RELAY, Relay, all_use, without_router},
     support::{
         Reports, agent, allow, bodies, control_plane, home, id, invite, join_as_peer, join_config,
-        join_with, knows_channel, next_turn, sees, soon, to, to_member, until,
+        join_with, knows_channel, next_turn, sees, send_when_allowed, soon, to, to_member, until,
     },
 };
 
@@ -323,6 +323,24 @@ async fn the_workers_of_a_guest_have_its_rights_and_keep_them_in_a_new_epoch() {
             );
         }
     }
+}
+
+/// The credentials of the lab itself stay good, so nothing else tells it to renew them.
+#[tokio::test]
+async fn a_guest_goes_on_after_the_credentials_of_its_node_were_revoked() {
+    let Visit {
+        home,
+        lab,
+        desktop,
+        guest,
+        ..
+    } = &Visit::begin().await;
+    control_plane(home)
+        .revoke_credentials(NodeRef::Id(desktop.node().node()))
+        .await
+        .unwrap();
+    know_the_policy(home, &[lab, desktop]).await;
+    send_when_allowed(guest, to("#lab", "still here")).await;
 }
 
 /// While the lab has no router, it cannot renew the credential of its guest.

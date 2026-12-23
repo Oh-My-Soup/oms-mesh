@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::{BusState, LocalMember, MemberCredential};
+use super::{BusState, LocalMember, MemberCredential, MemberKey};
 use crate::{
     address::{ChannelName, MemberAddress, MemberId, NodeName},
     caps::MeshCap,
@@ -87,6 +87,13 @@ impl BusState {
 
     pub(in crate::channels) fn credential(&self, id: &MemberId) -> Option<Arc<OwnCredential>> {
         self.members.get(id)?.live.as_ref()?.credential.clone()
+    }
+
+    /// Like [`Self::credential`], but never that of a later member with the same name.
+    pub(in crate::channels) fn credential_of(&self, key: &MemberKey) -> Option<Arc<OwnCredential>> {
+        self.is_current(key)
+            .then(|| self.credential(&key.id))
+            .flatten()
     }
 
     /// Replaces the credential of a member that another node has started, and that of the workers
@@ -232,12 +239,12 @@ impl BusState {
     /// whoever started it wants its result. After its end, only this node says that it has ended.
     pub(in crate::channels) fn may_answer(
         &self,
-        id: &MemberId,
+        key: &MemberKey,
         target: &Target,
         now_ms: u64,
     ) -> Result<(), MeshError> {
-        match self.credential(id) {
-            Some(own) => self.authorize(id, &own, target, MeshCap::SEND_A2A, now_ms),
+        match self.credential_of(key) {
+            Some(own) => self.authorize(&key.id, &own, target, MeshCap::SEND_A2A, now_ms),
             None => Ok(()),
         }
     }

@@ -21,12 +21,14 @@ pub(crate) use self::outbox::Outbox;
 pub use self::{
     envelope::{
         ChannelEvent, DirectMessage, EnvelopeBody, EnvelopeHeader, EnvelopeId, EnvelopeTarget,
-        InvokeService, MessageFlags, OpenedEnvelope, PostMessage, RelayEnvelope, RelayReply,
-        ReplyBody, ServiceResponse, SpawnWorker, SteerMember, StopMember,
+        InvokeService, MessageFlags, OpenedEnvelope, OpenedReply, PostMessage, RelayEnvelope,
+        RelayReply, ReplyBody, ServiceResponse, SpawnWorker, SteerMember, StopMember,
     },
     framing::{FrameReader, FrameWriter},
     handshake::{AuthProof, Bytes32, Challenge, Connection, Hello, accept, connect},
-    messages::{Attach, Attached, Enrollment, Frame, RosterSync, RouterAddress, WaitRefusal},
+    messages::{
+        Attach, Attached, CycleEntry, Enrollment, Frame, RosterSync, RouterAddress, WaitRefusal,
+    },
 };
 
 /// Raised when the messages change in a way that older programs do not understand.

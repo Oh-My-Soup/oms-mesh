@@ -15,11 +15,11 @@ The kernel is verified on Linux with these pinned versions.
 
 ## Kernel inventory
 
-All 193 items verify with 0 errors. `scripts/verify-kernel.sh` checks them and fails if the count differs from this table. CI runs it for every change to the kernel.
+All 194 items verify with 0 errors. `scripts/verify-kernel.sh` checks them and fails if the count differs from this table. CI runs it for every change to the kernel.
 
 | Kernel | Verified items | Covers |
 | --- | ---: | --- |
-| `crates/oms-mesh-kernel` | 193 | Policy, delegated credentials, revocation, waits, automatic answers, mailboxes |
+| `crates/oms-mesh-kernel` | 194 | Policy, delegated credentials, revocation, waits, automatic answers, mailboxes |
 
 ## Proof rules
 
@@ -29,6 +29,7 @@ All 193 items verify with 0 errors. `scripts/verify-kernel.sh` checks them and f
 - There is no `assume(...)`, `admit()`, `axiom` or `assume_specification`.
 - There is no `#[verifier::external]` or `#[verus_verify(external)]`, and none of the `external_*` attributes.
 - There is no `cfg(not(verus_only))`.
+- Verus ignores plain Rust outside `verus!`. The only functions there are the two `Default::default` of `FenceState` in `fence.rs` and `SequenceGate` in `mailbox.rs`. Both only call the verified `new`.
 
 `cargo build` and `cargo-verus verify` see the same executable code. `#[cfg(verus_only)]` is used only on imports, on re-exports and on `impl` blocks that contain specifications. No type has a `Ghost` field.
 
@@ -62,11 +63,11 @@ A credential is a grant of the control plane and the delegations that its holder
   - It was passed on at most `max_hops` times.
   - Each delegation is signed by the holder before it. It has no capability, no target and no later end than that holder had. Once a delegation names a task, all later ones name the same task.
   - The time lies between the start of the grant and the end of the last delegation.
-- `authorize_request` allows a request if and only if the credential is valid and covers it, the policy allows it to the subject of the grant, and no deny rule covers it for anybody who ever held the credential (`request_allowed_spec`).
+- `authorize_request` allows a request if and only if the credential is valid and covers it, the policy allows it to the subject of the grant, and no deny rule covers it for anybody who ever held the credential (`request_allowed_spec`). If a delegation was made out to the key of a member, this includes the rules about that member, whoever acts now.
 - An allow rule for a single member of the subject does not count for a credential that was passed on.
-- The reason of a refused credential is a true one (`refusal_is_true_spec`). Revocations are checked first.
+- The reason of a refused credential is a true one (`refusal_is_true_spec`). Revocations are checked first, so a revoked credential is refused as `Revoked` even if it is out of date too, and a router cuts its holder off at once.
 - Whatever is allowed at the end of a chain is within the capabilities, the lifetime, the targets and the task of the grant and of every holder on the way.
-- Proofs: `chain::lemma_chain_only_narrows`, `proof::theorems::{theorem_delegation_never_widens, theorem_only_the_holder_delegates, theorem_denied_participant_ends_the_request}`. Trace: `verified_trace_delegation`.
+- Proofs: `chain::lemma_chain_only_narrows`, `proof::theorems::{theorem_delegation_never_widens, theorem_only_the_holder_delegates, theorem_denied_participant_ends_the_request, theorem_denied_agent_ends_the_request}`. Trace: `verified_trace_delegation`.
 
 ### fence
 
@@ -106,14 +107,16 @@ A credential is a grant of the control plane and the delegations that its holder
 
 `crates/oms-mesh` translates its types into those of the kernel. These translations are not verified, so a theorem holds for the original values only if they are right. Review them like kernel code.
 
-These mappings lose nothing: node IDs (all 256 bits), capabilities (one bit each, and unknown names are refused), times, epochs, revocations, tasks and the number of permitted delegations.
+These mappings lose nothing: node IDs (all 256 bits), capabilities (one bit each, and unknown names are refused), times, epochs, revocations and the number of permitted delegations.
+
+The kernel can also bind a credential to a task. The runtime never sets one, neither in a credential nor in a request, so no credential is limited to a task.
 
 These mappings lose information:
 
 | Mapping | What is lost | What is assumed |
 | --- | --- | --- |
 | Targets and member names to bytes: `kernel_text` in `policy.rs` | Upper and lower case | No two running members of a node have names that differ only in case. `BusState::register` refuses the second one. All other names are in lower case |
-| Credential to `RootGrant` and `DelegationHop`: `MeshToken::kernel_form` in `token.rs` | The signatures, the issuer, the name of the node, and the member that a delegation names | Only `MeshToken::verify` creates a `VerifiedToken`, after it has checked the issuer and every signature. `VerifiedToken::speaks_for` decides for which members the holder may act |
+| Credential to `RootGrant` and `DelegationHop`: `MeshToken::kernel_form` in `token.rs` | The signatures, the issuer and the name of the node | Only `MeshToken::verify` creates a `VerifiedToken`, after it has checked the issuer and every signature. `VerifiedToken::speaks_for` decides for which members the holder may act |
 | Credential to a chain while it is passed on: `MeshToken::attenuate` in `token.rs` | The present time and all revocations | This only tells the holder early that a delegation is too wide. Whoever receives the credential evaluates it with the real time and state |
 | Roster to `MemberActivity`: `WaitView` in `waiting.rs` | What a member that runs is going to do | It is able to write to whoever waits, see below |
 | Message to `FrameFlags`: `BusMessage::flags_for` in `channels/message.rs` | Whom a channel message names | A message is a broadcast for everybody whom it does not name, so they owe no answer |
@@ -148,21 +151,28 @@ These are assumed correct: `rustc 1.100.1`, LLVM code generation, Verus `0.2026.
 - Everything after the handshake is encrypted with one key for each direction. The number of a frame is its nonce, so a frame that was changed, repeated or left out ends the connection.
 - Whoever watches the network sees which identity connects, and the size and time of the frames.
 - Before the handshake is over, a client can send at most 2 KiB for each message and has 10 seconds. At most 256 clients can be in this state. Whoever can reach the port can fill these places and keep nodes out. Only a firewall or a VPN prevents that.
+- After the handshake, one identity can have at most 16 connections to a server at the same time.
 
 ### Control plane
 
 - Its key is the root of trust. Whoever has it can do everything in the mesh. The key cannot be exchanged: a new one is a new mesh.
 - It writes each change to disk before anybody sees it. A restart therefore never takes back a revocation. It refuses to start if its key is there but its state is missing.
 - The credential of a node holds all capabilities, for one hour by default, and can be passed on four times. What a node may do is decided by the policy, and by what is left after a delegation.
-- An invitation contains the ID of the control plane and a secret of 256 bits. It works once. The control plane stores only a digest of the secret.
+- An invitation contains the ID of the control plane and a secret of 256 bits. It works once. The control plane stores only a digest of the secret. If a node is revoked, open invitations that used its rights end with it, also those that it created with rights of another node.
 - `admin-policy` on `mesh://policy` allows a node to change the rules. It can thereby give itself every other capability.
+- Changes happen one after the other, and whether a request is allowed is decided when its turn comes. A request that waits behind the revocation of its node is refused.
+- What a revoked node did before stays: its rules, the nodes that it registered and those that joined with its invitations. The list of nodes says whose rights let each of them in.
+- A request can come from a member with a credential of its own. The policy then decides about that credential and that member. For all other members, the control plane has to believe the node which member acts.
+- The control plane refuses every change after which the node of its own process is revoked, or this node or its `operator` may no longer use `admin-policy` on `mesh://policy`. An admin can therefore not lock the owner out.
 
 ### Routers
 
 - One router at a time passes messages on. It needs `route-relay` on `mesh://relay`, unless the control plane relays itself. All nodes have to reach the same one.
 - A router can read, delay and drop messages, and can say that something was refused. It cannot forge or change a message, because each node checks the signatures and the policy again. Messages are encrypted between a node and its router, and not from node to node.
-- A positive answer to a direct message, a call or a new worker is signed by the node that did it. An error can come from the router. It does not prove that nothing happened.
-- What a router says about the members of other nodes is not signed by those nodes. It can show wrong states, and end a wait with an error. Only the names of the nodes are signed, by the control plane.
+- An answer to a direct message, a call or a new worker carries the credential of the node that did it and is signed by that node. The caller checks both, that the node is not revoked, and for a call that the policy lets this node expose the service.
+- An error can also come from the router, without a signature. It does not prove that nothing happened, so a call or a new worker is not asked for again after one.
+- The list of services comes from the router and is not signed. A router can leave services out or invent some, but an answer counts only if it comes from a node that may expose the service. The router can read a call to an invented service, like every message.
+- What a router says about the members of other nodes is not signed by those nodes. It can show wrong states, and end a wait with an error. Such an error names only members and contains no text of the router. Only the names of the nodes are signed, by the control plane.
 - Who created a channel is not proved either once a node announces it to a new router. This decides only who may archive the channel.
 - A router can hide a change of the policy, even its own revocation. Every node therefore asks the control plane itself at least every 5 minutes.
 
@@ -175,8 +185,9 @@ These are assumed correct: `rustc 1.100.1`, LLVM code generation, Verus `0.2026.
 
 ### Files
 
-- The keys, the state and the list of messages belong to one user and are closed to all others. This relies on `oms-platform-user`. The local socket relies on `oms-platform-ipc`.
-- One lock file keeps a second program out of a data directory.
+- The keys, the state and the list of messages belong to one user and are closed to all others from the moment of their creation. A data directory, a key or a list of messages that other users can access is refused at the start. This relies on `oms-platform-user`, which does not see access control lists on macOS. The local socket relies on `oms-platform-ipc`.
+- A key file appears under its name only when it is complete.
+- One lock file keeps a second program out of a data directory. The lock lasts until the transcript, the state of the control plane and the local socket are closed.
 - Channel messages are kept in SQLite with a write-ahead log and `synchronous = FULL`. They are not encrypted on disk. Direct messages are not stored.
 
 ## What the runtime has to do
@@ -185,10 +196,11 @@ The kernel only decides. These steps make its decisions count:
 
 1. `RelayEnvelope::open` checks the signature of the envelope, the credential in it, its age, that the signer may speak for the sender, and that the content fits the target. The signature covers the header, a digest of the credential and the content.
 2. The router asks the policy before it passes an envelope on. The receiving node asks it again in `Inner::admit`, with the rules that it knows itself, before anything happens.
-3. `Inner::admit` then checks that the envelope is for this node and for this run of it. A `SequenceGate` for each signing key accepts each number once.
+3. `Inner::admit` then checks that the envelope is for this node and for this run of it. Each signing key has two `SequenceGate`s, one for channels and one for everything else, because a router can hold channel events back for a node that has to renew its credential. Each gate accepts a number once. The gates of a key are dropped only when its last envelope is too old to be accepted again.
 4. `BusState::check` limits what a member may do on its own node. For a member with a credential of its own, this asks the policy too.
 5. `PolicyView::adopt` checks the signature of the control plane and the revision before the kernel compares the revocations.
-6. Every new wait goes through `WaitView::admit`. The waits are checked again whenever a member of the node stops running or another node reports a change.
+6. `RelayReply::open` checks the credential and the signature of an answer. `PolicyView::check_answer` then checks the revocations and, for a call, the right to expose the service. The credential may have expired on the way.
+7. Every new wait goes through `WaitView::admit`. The waits are checked again whenever a member of the node stops running or another node reports a change.
 
 ## What is not guaranteed
 

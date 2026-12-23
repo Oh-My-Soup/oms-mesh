@@ -17,7 +17,7 @@ use crate::{
     caps::MeshCap,
     channels::{
         DeliveryOutcome, Destination, MemberCredential, MemberSpec, SteerNote,
-        state::{BusState, Incoming, Origin, OwnCredential},
+        state::{BusState, ChannelPlan, Incoming, OwnCredential},
     },
     error::MeshError,
     identity::NodeId,
@@ -188,7 +188,7 @@ impl ChannelBus {
 
     /// Takes over a channel that the router or another node knows.
     pub(crate) async fn adopt_channel(&self, record: ChannelRecord) -> Result<(), MeshError> {
-        self.change_known_channel(|state, now_ms| state.adopt_channel(record, now_ms))
+        self.change_known_channel(|state| state.plan_adoption(record))
             .await
     }
 
@@ -218,7 +218,7 @@ impl ChannelBus {
 
     async fn receive(&self, incoming: Incoming) -> Result<DeliveryOutcome, MeshError> {
         let compose = |state: &mut BusState, _| state.compose_incoming(incoming);
-        let published = self.publish(compose, Origin::Remote).await?;
+        let published = self.publish(compose).await?;
         let receipt = published.receipt.deliveries.into_iter().next();
         Ok(receipt.map_or(DeliveryOutcome::Queued, |receipt| receipt.outcome))
     }
@@ -256,13 +256,13 @@ impl ChannelBus {
             },
             ChannelEvent::Topic { topic } => {
                 return self
-                    .change_known_channel(|state, _| state.set_topic(&channel, topic).map(Some))
+                    .change_known_channel(|state| state.plan_topic(&channel, topic).map(Some))
                     .await;
             }
             ChannelEvent::Archive => {
                 return self
-                    .change_known_channel(|state, now_ms| {
-                        state.archive(&channel, &from, caps, now_ms).map(Some)
+                    .change_known_channel(|state| {
+                        state.plan_archive(&channel, &from, caps).map(Some)
                     })
                     .await;
             }
@@ -270,16 +270,16 @@ impl ChannelBus {
         self.adopt_channel(record).await
     }
 
-    /// Changes a channel because another node has, and stores it if there is anything new.
+    /// Changes a channel because another node has, if there is anything new.
     async fn change_known_channel(
         &self,
-        change: impl FnOnce(&mut BusState, u64) -> Result<Option<ChannelRecord>, MeshError>,
+        plan: impl FnOnce(&BusState) -> Result<Option<ChannelPlan>, MeshError>,
     ) -> Result<(), MeshError> {
-        let publishing = Arc::clone(&self.0.publishing).lock_owned().await;
-        match self.with_state(change)? {
-            Some(channel) => self.save_channel(publishing, channel).await,
-            None => Ok(()),
+        let publishing = self.publishing().await?;
+        if let Some(plan) = self.with_state(|state, _| plan(state))? {
+            self.change_channel(publishing, plan, None).await?;
         }
+        Ok(())
     }
 
     /// Starts a worker for a member of another node, with the credential that it was given.
@@ -301,7 +301,7 @@ impl ChannelBus {
             }),
             ..MemberSpec::worker(worker.clone(), request.role)
         };
-        self.start_worker(spec).await?;
+        let started = self.start_worker(spec).await?;
         let task = Incoming {
             id: self.with_state(|state, _| state.next_message_id())?,
             from,
@@ -314,7 +314,7 @@ impl ChannelBus {
         };
         match self.receive(task).await? {
             DeliveryOutcome::Failed { reason } => {
-                self.stop_unused(&worker, &reason).await;
+                self.stop_unused(&started, &reason).await;
                 Err(MeshError::Busy(reason))
             }
             _ => Ok(worker),
@@ -346,7 +346,7 @@ impl ChannelBus {
         note: SteerNote,
     ) -> Result<(), MeshError> {
         self.with_state(|state, now_ms| {
-            if !state.descends_from(member, &note.from) {
+            if !state.is_controlled_by(member, &note.from) {
                 return Err(MeshError::NotItsWorker {
                     member: note.from.to_string(),
                     target: member.to_string(),
@@ -364,16 +364,18 @@ impl ChannelBus {
         member: &MemberId,
         reason: Label,
     ) -> Result<(), MeshError> {
-        let owed = self.with_state(|state, now_ms| {
-            if !state.descends_from(member, from) {
+        let (member, owed) = self.with_state(|state, now_ms| {
+            if !state.is_controlled_by(member, from) {
                 return Err(MeshError::NotItsWorker {
                     member: from.to_string(),
                     target: member.to_string(),
                 });
             }
-            state.kill(member, reason, now_ms)
+            let key = state.key(member)?;
+            let owed = state.kill(member, reason, now_ms)?;
+            Ok((key, owed))
         })?;
-        self.send_replies_later(member, owed);
+        self.send_replies_later(&member, owed);
         Ok(())
     }
 }

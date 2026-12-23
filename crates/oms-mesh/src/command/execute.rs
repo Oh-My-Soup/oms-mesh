@@ -402,7 +402,6 @@ impl MeshNode {
             }
             MeshCommand::Delegate {
                 to,
-                agent,
                 caps,
                 scope,
                 lifetime,
@@ -415,7 +414,7 @@ impl MeshNode {
                 let lifetime_ms = u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX);
                 let rights = Attenuation {
                     delegate: to,
-                    agent,
+                    agent: None,
                     caps,
                     scope: names.scope(&scope)?,
                     not_after_ms: own_end.min(self.bus().now_ms().saturating_add(lifetime_ms)),

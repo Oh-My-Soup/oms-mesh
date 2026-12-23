@@ -1,10 +1,13 @@
 //! The side of a member that its host holds: events for it, and what it does.
 
-use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::sync::Arc;
 
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::watch;
 
-use super::{BusMessage, ChannelBus, OutgoingMessage, PostReceipt, WaitRequest};
+use super::{
+    BusMessage, ChannelBus, OutgoingMessage, PostReceipt, WaitRequest,
+    state::{BusState, MemberKey, Runner},
+};
 use crate::{
     address::{MemberAddress, MemberId},
     error::MeshError,
@@ -37,14 +40,6 @@ pub enum MemberEvent {
     Wake(WakeTurn),
     /// Interrupt the current turn with this instruction, or run one if there is none.
     Steer(SteerNote),
-}
-
-/// An event together with the turn that it belongs to. The ID stays inside the handle so hosts
-/// cannot accidentally complete a newer turn with an older result.
-#[derive(Debug)]
-pub(super) struct HostedEvent {
-    pub(super) event: MemberEvent,
-    pub(super) turn_id: u64,
 }
 
 /// Messages from the mailbox of a member.
@@ -82,9 +77,9 @@ impl TurnOutcome {
 pub struct MemberHandle {
     bus: ChannelBus,
     address: MemberAddress,
-    generation: u64,
-    events: Mutex<mpsc::Receiver<HostedEvent>>,
-    active_turn: StdMutex<Option<u64>>,
+    key: MemberKey,
+    /// Changes when there is something to do, and ends together with the member.
+    news: watch::Receiver<()>,
     killed: watch::Receiver<Option<Label>>,
 }
 
@@ -92,18 +87,21 @@ impl MemberHandle {
     pub(super) fn new(
         bus: ChannelBus,
         address: MemberAddress,
-        generation: u64,
-        events: mpsc::Receiver<HostedEvent>,
+        key: MemberKey,
+        news: watch::Receiver<()>,
         killed: watch::Receiver<Option<Label>>,
     ) -> Self {
         Self {
             bus,
             address,
-            generation,
-            events: Mutex::new(events),
-            active_turn: StdMutex::new(None),
+            key,
+            news,
             killed,
         }
+    }
+
+    pub(super) fn key(&self) -> &MemberKey {
+        &self.key
     }
 
     pub fn id(&self) -> &MemberId {
@@ -119,21 +117,21 @@ impl MemberHandle {
     }
 
     /// The next thing to do, or `None` once somebody has ended the member.
+    ///
+    /// An event belongs to the turn that runs at this moment. What nobody takes before the end of a
+    /// turn starts another one, so it never gets the output of a turn that did not know it.
     pub async fn next_event(&self) -> Option<MemberEvent> {
-        let mut events = self.events.lock().await;
-        let hosted = tokio::select! {
-            biased;
-            _ = self.killed() => return None,
-            event = events.recv() => event?,
-        };
-        let mut active = self
-            .active_turn
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if active.is_none() || matches!(hosted.event, MemberEvent::Wake(_)) {
-            *active = Some(hosted.turn_id);
+        let mut news = self.news.clone();
+        loop {
+            // Something that happens after the look at the bus counts as a change.
+            news.mark_unchanged();
+            let take = |state: &mut BusState, _| state.take_event(&self.key.id);
+            match self.bus.with_member(&self.key, take) {
+                Ok(Some(event)) => return Some(event),
+                Ok(None) => news.changed().await.ok()?,
+                Err(_) => return None,
+            }
         }
-        Some(hosted.event)
     }
 
     /// Resolves with the reason once somebody has ended the member. The host then has to stop its
@@ -151,36 +149,28 @@ impl MemberHandle {
         }
     }
 
-    fn ensure_current(&self) -> Result<(), MeshError> {
-        self.bus.ensure_current(self.id(), self.generation)
-    }
-
     pub async fn send(&self, message: OutgoingMessage) -> Result<PostReceipt, MeshError> {
-        self.ensure_current()?;
-        self.bus.send(self.id(), message).await
+        self.bus.send_as(&self.key, message).await
     }
 
     /// Everything that has arrived during the turn. Has to be called at each step of the turn, so
     /// messages reach the member without interrupting it.
     pub fn take_unread(&self) -> Result<Unread, MeshError> {
-        self.ensure_current()?;
-        self.bus.take_unread(self.id())
+        let take = |state: &mut BusState, _| state.take_unread(&self.key.id);
+        self.bus.with_member(&self.key, take)
     }
 
     /// Waits for a message, see [`ChannelBus::wait`].
     pub async fn wait(&self, request: WaitRequest) -> Result<Option<Arc<BusMessage>>, MeshError> {
-        self.ensure_current()?;
-        self.bus.wait(self.id(), request).await
+        self.bus.wait_as(&self.key, request).await
     }
 
-    /// Notes that the host starts a turn by itself, for example for the input of a person.
+    /// Notes that the host starts a turn by itself, for example for the input of a person. A turn
+    /// that has begun already goes on, and now the host runs it.
     pub fn begin_turn(&self) -> Result<(), MeshError> {
-        let turn_id = self.bus.begin_turn(self.id(), self.generation)?;
-        *self
-            .active_turn
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(turn_id);
-        Ok(())
+        self.bus.with_member(&self.key, |state, now_ms| {
+            state.begin_turn(&self.key.id, Runner::Host, now_ms)
+        })
     }
 
     /// Ends a turn. Has to be called after every turn, also after one that failed.
@@ -188,27 +178,18 @@ impl MemberHandle {
     /// If other members started the turn with a question and have not got an answer, they get the
     /// output. The next turn may start before this returns.
     pub async fn finish_turn(&self, outcome: TurnOutcome) {
-        let turn_id = self
-            .active_turn
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(turn_id) = turn_id {
-            self.bus
-                .finish_turn(self.id(), self.generation, turn_id, &outcome)
-                .await;
-        }
+        self.bus.finish_turn(&self.key, &outcome).await;
     }
 
     /// Notes that the session of the idle member was unloaded.
     pub fn park(&self) -> Result<(), MeshError> {
-        self.ensure_current()?;
-        self.bus.park(self.id())
+        self.bus
+            .with_member(&self.key, |state, now_ms| state.park(&self.key.id, now_ms))
     }
 }
 
 impl Drop for MemberHandle {
     fn drop(&mut self) {
-        self.bus.deregister(self.id(), self.generation);
+        self.bus.deregister(&self.key);
     }
 }

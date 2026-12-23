@@ -25,12 +25,28 @@ use oms_mesh::{
     roster::MemberState,
     transport::Endpoint,
 };
-use tokio::time::timeout;
+use oms_sdk::Clock;
+use tokio::time::{Instant, timeout};
 
 /// Longest time for anything that should happen soon.
 pub(crate) const SOON: Duration = Duration::from_secs(10);
 /// How long to watch for something that must not happen.
 pub(crate) const QUIET: Duration = Duration::from_millis(300);
+
+/// Shows the time of Tokio, for tests that pause it and let hours pass in a moment.
+pub(crate) struct PausedClock(Instant);
+
+impl PausedClock {
+    pub(crate) fn start() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl Clock for PausedClock {
+    fn now_unix_ms(&self) -> u64 {
+        1_800_000_000_000 + u64::try_from(self.0.elapsed().as_millis()).unwrap()
+    }
+}
 
 /// Waits for something that has to happen soon.
 pub(crate) async fn soon<T>(what: &str, future: impl Future<Output = T>) -> T {
@@ -200,12 +216,13 @@ impl Reports {
         Report::new(move |_, text| list.lock().unwrap().push(text))
     }
 
+    pub(crate) fn contain(&self, what: &str) -> bool {
+        let list = self.0.lock().unwrap();
+        list.iter().any(|text| text.contains(what))
+    }
+
     pub(crate) async fn mention(&self, what: &str) {
-        until(what, || {
-            let list = self.0.lock().unwrap();
-            list.iter().any(|text| text.contains(what))
-        })
-        .await;
+        until(what, || self.contain(what)).await;
     }
 }
 

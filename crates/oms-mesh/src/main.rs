@@ -12,7 +12,10 @@ use tokio::runtime::Runtime;
 const STOP_DEADLINE: Duration = Duration::from_secs(1);
 
 fn main() -> ExitCode {
-    let arguments = cli::Arguments::parse();
+    let arguments = match cli::Arguments::try_parse() {
+        Ok(arguments) => arguments,
+        Err(error) => return cli::explain(&error),
+    };
     let result = Runtime::new().map_err(Into::into).and_then(|runtime| {
         let result = runtime.block_on(cli::run(arguments));
         // A thread that still reads from the terminal would hold up the program for ever.

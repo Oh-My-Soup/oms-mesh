@@ -9,13 +9,10 @@ use crate::{
     error::MeshError,
     identity::NodeId,
     policy::Target,
-    protocol::{Frame, RosterSync, WaitRefusal},
+    protocol::{CycleEntry, Frame, RosterSync, WaitRefusal},
     roster::{MAX_CHANNELS_PER_MEMBER, MAX_MEMBERS_PER_NODE, MemberRecord},
-    waiting::{LEFT_OUT, WaitView},
+    waiting::WaitView,
 };
-
-/// Stands for a member that the reader must not know about.
-const HIDDEN: &str = "a hidden member";
 
 impl Directory {
     fn sees(&self, viewer: &NodeId, member: MemberAddress, now_ms: u64) -> bool {
@@ -224,7 +221,7 @@ impl Directory {
                 Some(WaitRefusal::Cycle(cycle)) => WaitRefusal::Cycle(
                     cycle
                         .into_iter()
-                        .map(|member| self.name_for(&address.node, member, now_ms))
+                        .map(|entry| self.entry_for(&address.node, entry, now_ms))
                         .collect(),
                 ),
                 // The waiting node named this member itself.
@@ -240,14 +237,14 @@ impl Directory {
         }
     }
 
-    fn name_for(&self, viewer: &NodeId, member: String, now_ms: u64) -> String {
-        let is_known = member
-            .parse::<MemberAddress>()
-            .is_ok_and(|address| address.node == *viewer || self.sees(viewer, address, now_ms));
-        if is_known || member == LEFT_OUT {
-            member
-        } else {
-            HIDDEN.to_owned()
+    fn entry_for(&self, viewer: &NodeId, entry: CycleEntry, now_ms: u64) -> CycleEntry {
+        match entry {
+            CycleEntry::Member(member)
+                if member.node != *viewer && !self.sees(viewer, member.clone(), now_ms) =>
+            {
+                CycleEntry::Hidden
+            }
+            shown => shown,
         }
     }
 }

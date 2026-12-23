@@ -271,7 +271,8 @@ impl Directory {
         }
     }
 
-    /// Passes an answer on to the node that asked. An answer that nobody waits for is dropped.
+    /// Passes an answer on to the node that asked. An answer that nobody waits for is dropped. The
+    /// caller has checked its signatures.
     pub(in crate::router) fn pass_reply(
         &mut self,
         node: NodeId,
@@ -279,9 +280,6 @@ impl Directory {
         reply: Box<RelayReply>,
     ) -> Result<(), MeshError> {
         self.peer(node, generation)?;
-        // Refuse a forged or malformed reply at the peer that sent it. The origin must stay
-        // connected and keep waiting for a valid answer from this node.
-        reply.open(node)?;
         let request = reply.request;
         let is_awaited = self.peers.get_mut(&request.node).is_some_and(|origin| {
             let is_asked = origin.session == request.session

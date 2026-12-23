@@ -2,14 +2,12 @@
 
 use tokio::time::timeout;
 
-use super::{AdminCommand, AdminReply, ControlPlane};
+use super::{AdminActor, AdminCommand, AdminReply, ControlPlane};
 use crate::{
     address::NodeName,
-    caps::MeshCap,
     error::MeshError,
     identity::{MeshIdentity, NodeId},
     invite::Invite,
-    policy::Target,
     protocol::{Enrollment, Frame, REPLY_DEADLINE, connect},
     transport::Endpoint,
 };
@@ -91,20 +89,23 @@ impl ControlPlaneLink {
         self.check(identity, enrollment)
     }
 
+    /// Has a command carried out. `identity` holds the credential of `actor`.
     pub(crate) async fn admin(
         &self,
         identity: &MeshIdentity,
+        actor: AdminActor,
         command: AdminCommand,
     ) -> Result<AdminReply, MeshError> {
         match self {
             Self::Local(control_plane) => {
-                let issuer = identity.node_id();
-                control_plane.authorize(issuer, &Target::Policy, MeshCap::ADMIN_POLICY)?;
-                control_plane.execute(issuer, command).await
+                control_plane
+                    .administer(identity.node_id(), actor, command)
+                    .await
             }
             Self::Remote { .. } => {
                 let frame = Frame::Admin {
                     request: REQUEST,
+                    actor: Box::new(actor),
                     command,
                 };
                 match self.request(identity, frame).await? {

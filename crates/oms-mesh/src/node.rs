@@ -8,6 +8,8 @@ mod connection;
 mod incoming;
 mod outgoing;
 mod services;
+#[cfg(test)]
+mod test_mesh;
 
 use std::{
     collections::BTreeMap,
@@ -19,7 +21,7 @@ use std::{
     time::Duration,
 };
 
-use oms_mesh_kernel::{SequenceGate, next_sequence};
+use oms_mesh_kernel::next_sequence;
 use tokio::{
     sync::{Notify, Semaphore, watch},
     time::timeout,
@@ -27,6 +29,7 @@ use tokio::{
 
 pub use self::services::{ServiceCall, ServiceHandler};
 use self::{
+    incoming::Gates,
     outgoing::{Letter, Pending},
     services::Offer,
 };
@@ -34,7 +37,7 @@ use crate::{
     address::{MemberAddress, MemberId, NodeName, ServiceName},
     caps::MeshCap,
     channels::{ChannelBus, WorkerRights},
-    control_plane::{AdminCommand, AdminReply, ControlPlaneLink},
+    control_plane::{AdminActor, AdminCommand, AdminReply, ControlPlaneLink},
     error::MeshError,
     identity::{MeshIdentity, NodeId, PublicKey},
     invite::Invite,
@@ -109,9 +112,9 @@ struct State {
     stalled: Vec<Letter>,
     /// The present runs of other nodes, as far as they have told this one.
     sessions: BTreeMap<NodeId, u64>,
-    /// The last envelope of each node, and of each agent there that signs with a key of its own, so
+    /// The last envelopes of each node, and of each agent there that signs with a key of its own, so
     /// that none is accepted twice.
-    gates: BTreeMap<NodeId, BTreeMap<NodeId, SequenceGate>>,
+    gates: BTreeMap<NodeId, BTreeMap<NodeId, Gates>>,
     offers: BTreeMap<ServiceName, Offer>,
     /// Workers on other nodes that act with a part of the rights of this one.
     workers: BTreeMap<MemberAddress, WorkerRights>,
@@ -279,19 +282,30 @@ impl MeshNode {
     }
 
     /// Changes the policy or the list of nodes. `by` needs the capability `admin-policy`, and the
-    /// policy has to allow it to this node.
+    /// policy has to allow it to `by`, with the credential that it acts with.
     pub async fn admin(
         &self,
         by: &MemberId,
         command: AdminCommand,
     ) -> Result<AdminReply, MeshError> {
-        self.inner
-            .bus
-            .check(by, &Target::Policy, MeshCap::ADMIN_POLICY)
+        let bus = &self.inner.bus;
+        // A member can end during the check. It must not get the rights of its node by that.
+        let before = bus.credential(by);
+        bus.check(by, &Target::Policy, MeshCap::ADMIN_POLICY)
             .await?;
+        let own = bus.credential(by).or(before);
+        let actor = AdminActor {
+            member: Some(MemberAddress::new(self.node(), by.clone())),
+            credential: own.as_ref().map(|own| own.token.clone()),
+        };
+        // The connection has to prove the key that holds the credential.
+        let identity = own
+            .as_ref()
+            .and_then(|own| own.identity.as_ref())
+            .unwrap_or(&self.inner.identity);
         self.inner
             .control_plane
-            .admin(&self.inner.identity, command)
+            .admin(identity, actor, command)
             .await
     }
 }

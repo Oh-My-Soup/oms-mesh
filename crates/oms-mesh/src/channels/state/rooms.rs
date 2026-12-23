@@ -4,11 +4,13 @@ use std::{collections::VecDeque, sync::Arc};
 
 use oms_mesh_kernel::next_sequence;
 
-use super::BusState;
+use super::{BusState, MemberKey};
 use crate::{
     address::{ChannelName, MemberAddress, MemberId},
     caps::MeshCap,
-    channels::{BusEvent, BusMessage, ChannelPage, MAX_PAGE, SCROLLBACK_CAPACITY},
+    channels::{
+        BusEvent, BusMessage, ChannelPage, MAX_PAGE, SCROLLBACK_BYTES, SCROLLBACK_CAPACITY,
+    },
     error::MeshError,
     roster::{ChannelRecord, MAX_CHANNELS, MAX_CHANNELS_PER_MEMBER},
     text::Label,
@@ -20,6 +22,37 @@ pub(super) struct Channel {
     pub(super) record: ChannelRecord,
     last_seq: u64,
     scrollback: VecDeque<Arc<BusMessage>>,
+    /// The memory that `scrollback` needs.
+    bytes: usize,
+}
+
+/// A change of a channel that is checked, but neither stored nor made. Nothing else may change a
+/// channel until it is made.
+#[derive(Debug)]
+pub(in crate::channels) struct ChannelPlan {
+    /// The channel as it will be.
+    pub(in crate::channels) record: ChannelRecord,
+    /// Archived channels that make room for it.
+    pub(in crate::channels) forgotten: Vec<ChannelName>,
+    /// The member that creates the channel, and so joins it.
+    creator: Option<MemberKey>,
+}
+
+impl ChannelPlan {
+    fn update(record: ChannelRecord) -> Self {
+        Self {
+            record,
+            forgotten: Vec::new(),
+            creator: None,
+        }
+    }
+}
+
+/// About how much memory a message needs.
+fn memory_of(message: &BusMessage) -> usize {
+    size_of_val(message)
+        .saturating_add(message.body.as_str().len())
+        .saturating_add(size_of_val(message.mentions.as_slice()))
 }
 
 impl Channel {
@@ -39,6 +72,7 @@ impl Channel {
             },
             last_seq: 0,
             scrollback: VecDeque::new(),
+            bytes: 0,
         }
     }
 
@@ -47,26 +81,64 @@ impl Channel {
     }
 
     /// Adds a message whose number came from [`Self::next_seq`].
-    pub(super) fn append(&mut self, message: &Arc<BusMessage>, seq: u64) {
+    fn append(&mut self, message: &Arc<BusMessage>, seq: u64) {
         self.last_seq = seq;
         if self.scrollback.len() >= SCROLLBACK_CAPACITY {
-            self.scrollback.pop_front();
+            self.forget_oldest_message();
         }
         self.scrollback.push_back(Arc::clone(message));
+        self.bytes = self.bytes.saturating_add(memory_of(message));
+    }
+
+    /// Makes room in memory. Returns `false` if there is no message.
+    fn forget_oldest_message(&mut self) -> bool {
+        let Some(message) = self.scrollback.pop_front() else {
+            return false;
+        };
+        self.bytes = self.bytes.saturating_sub(memory_of(&message));
+        true
     }
 }
 
 impl BusState {
     /// A channel that takes new messages and members.
-    pub(super) fn open_channel(&mut self, name: &ChannelName) -> Result<&mut Channel, MeshError> {
+    pub(super) fn open_channel(&self, name: &ChannelName) -> Result<&ChannelRecord, MeshError> {
         let channel = self
             .channels
-            .get_mut(name)
+            .get(name)
             .ok_or_else(|| MeshError::not_found("channel", name))?;
         if channel.record.archived {
             return Err(MeshError::Archived(name.clone()));
         }
-        Ok(channel)
+        Ok(&channel.record)
+    }
+
+    /// Adds a message whose number came from [`Channel::next_seq`].
+    pub(super) fn append(&mut self, name: &ChannelName, message: &Arc<BusMessage>, seq: u64) {
+        if let Some(channel) = self.channels.get_mut(name) {
+            channel.append(message, seq);
+        }
+        self.limit_scrollback();
+    }
+
+    /// The memory that the messages of all channels need.
+    fn scrollback_bytes(&self) -> usize {
+        self.channels
+            .values()
+            .fold(0, |sum: usize, channel| sum.saturating_add(channel.bytes))
+    }
+
+    /// Forgets messages until the rest fits into memory. Channels that need little keep theirs.
+    fn limit_scrollback(&mut self) {
+        while self.scrollback_bytes() > SCROLLBACK_BYTES {
+            let largest = self
+                .channels
+                .values_mut()
+                .max_by_key(|channel| channel.bytes);
+            if !largest.is_some_and(Channel::forget_oldest_message) {
+                break;
+            }
+        }
     }
 
     pub(in crate::channels) fn channel_records(&self) -> Vec<ChannelRecord> {
@@ -76,91 +148,68 @@ impl BusState {
             .collect()
     }
 
-    /// Checks a channel creation without changing memory, so it can be stored first.
-    pub(in crate::channels) fn plan_channel(
+    /// Plans a new channel of a member of this node.
+    pub(in crate::channels) fn plan_creation(
         &self,
-        by: &MemberId,
+        by: &MemberKey,
         name: ChannelName,
         topic: Label,
         now_ms: u64,
-    ) -> Result<(ChannelRecord, Vec<ChannelName>), MeshError> {
+    ) -> Result<ChannelPlan, MeshError> {
         if self.channels.contains_key(&name) {
             return Err(MeshError::AlreadyExists {
                 what: "channel",
                 name: name.to_string(),
             });
         }
-        let member = self
-            .members
-            .get(by)
-            .filter(|member| member.live.is_some())
-            .ok_or_else(|| MeshError::NotRunning(by.to_string()))?;
-        if member.record.channels.len() >= MAX_CHANNELS_PER_MEMBER {
-            return Err(MeshError::LimitReached {
-                what: "channels of one member",
-                limit: MAX_CHANNELS_PER_MEMBER,
-            });
-        }
-        let forgotten = if self.channels.len() >= MAX_CHANNELS {
-            let records = self.channels.values().map(|channel| &channel.record);
-            vec![
-                ChannelRecord::oldest_archived(records).ok_or(MeshError::LimitReached {
-                    what: "channels",
-                    limit: MAX_CHANNELS,
-                })?,
-            ]
-        } else {
-            Vec::new()
-        };
-        let created_by = MemberAddress::new(self.node, by.clone());
-        let record = Channel::new(name, topic, created_by, now_ms).record;
-        Ok((record, forgotten))
+        self.may_join_another(&by.id)?;
+        let created_by = MemberAddress::new(self.node, by.id.clone());
+        Ok(ChannelPlan {
+            record: Channel::new(name, topic, created_by, now_ms).record,
+            forgotten: self.room_for_channel()?,
+            creator: Some(by.clone()),
+        })
     }
 
-    /// Applies a channel creation that has already been stored. Nothing here can fail.
-    pub(in crate::channels) fn apply_channel(
-        &mut self,
-        by: &MemberId,
-        record: ChannelRecord,
-        forgotten: &[ChannelName],
-        now_ms: u64,
-    ) {
+    /// The archived channel that has to go before there can be one more, if there are too many.
+    fn room_for_channel(&self) -> Result<Vec<ChannelName>, MeshError> {
+        if self.channels.len() < MAX_CHANNELS {
+            return Ok(Vec::new());
+        }
+        let records = self.channels.values().map(|channel| &channel.record);
+        let oldest = ChannelRecord::oldest_archived(records).ok_or(MeshError::LimitReached {
+            what: "channels",
+            limit: MAX_CHANNELS,
+        })?;
+        Ok(vec![oldest])
+    }
+
+    /// Makes a change that is stored. Nothing here can fail.
+    pub(in crate::channels) fn apply_channel(&mut self, plan: ChannelPlan, now_ms: u64) {
+        let ChannelPlan {
+            record,
+            forgotten,
+            creator,
+        } = plan;
         for name in forgotten {
-            self.channels.remove(name);
-            self.emit(BusEvent::ChannelGone(name.clone()));
+            self.channels.remove(&name);
+            self.emit(BusEvent::ChannelGone(name));
         }
-        self.restore_channel(record.clone(), 0, Vec::new());
+        if let Some(channel) = self.channels.get_mut(&record.name) {
+            channel.record = record.clone();
+        } else {
+            self.restore_channel(record.clone(), 0, Vec::new());
+        }
         self.emit(BusEvent::Channel(record.clone()));
-        if let Some(member) = self
-            .members
-            .get_mut(by)
-            .filter(|member| member.live.is_some())
-        {
-            member.record.channels.insert(record.name);
-            member.record.updated_at_ms = now_ms;
-            self.note_change(by);
+        if record.archived {
+            self.empty_channel(&record.name, now_ms);
         }
-    }
-
-    /// Forgets archived channels until there is room for one more.
-    fn make_room_for_channel(&mut self) -> Result<(), MeshError> {
-        while self.channels.len() >= MAX_CHANNELS {
-            let records = self.channels.values().map(|channel| &channel.record);
-            let oldest =
-                ChannelRecord::oldest_archived(records).ok_or(MeshError::LimitReached {
-                    what: "channels",
-                    limit: MAX_CHANNELS,
-                })?;
-            self.channels.remove(&oldest);
-            self.emit(BusEvent::ChannelGone(oldest.clone()));
-            self.forgotten_channels.push(oldest);
+        if let Some(creator) = creator.filter(|creator| self.is_current(creator)) {
+            // It may have joined others while the channel was stored, and then it has no room left.
+            if self.may_join_another(&creator.id).is_ok() {
+                self.add_to_channel(&creator.id, record.name, now_ms);
+            }
         }
-        Ok(())
-    }
-
-    /// The channels that were forgotten since the last call. The transcript has to forget them too.
-    pub(in crate::channels) fn take_forgotten_channels(&mut self) -> Vec<ChannelName> {
-        std::mem::take(&mut self.forgotten_channels)
     }
 
     /// Puts a channel back as it was when the program ended.
@@ -170,43 +219,51 @@ impl BusState {
         last_seq: u64,
         messages: Vec<Arc<BusMessage>>,
     ) {
+        let bytes = messages.iter().fold(0, |sum: usize, message| {
+            sum.saturating_add(memory_of(message))
+        });
         self.channels.insert(
             record.name.clone(),
             Channel {
                 record,
                 last_seq,
                 scrollback: messages.into(),
+                bytes,
             },
         );
+        self.limit_scrollback();
     }
 
-    /// Takes over a channel from another node. A channel that exists here keeps its topic, but is
-    /// archived once anybody has archived it. Returns the channel if there is anything new.
-    pub(in crate::channels) fn adopt_channel(
-        &mut self,
+    /// Plans to take over a channel from another node. A channel that exists here keeps its topic,
+    /// but is archived once anybody has archived it. Returns `None` if there is nothing new.
+    pub(in crate::channels) fn plan_adoption(
+        &self,
         record: ChannelRecord,
-        now_ms: u64,
-    ) -> Result<Option<ChannelRecord>, MeshError> {
+    ) -> Result<Option<ChannelPlan>, MeshError> {
         if let Some(known) = self.channels.get(&record.name) {
             let is_news =
                 record.archived && !known.record.archived && record.name != ChannelName::main();
-            return is_news
-                .then(|| self.close_channel(&record.name, now_ms))
-                .transpose();
+            return Ok(is_news.then(|| {
+                ChannelPlan::update(ChannelRecord {
+                    archived: true,
+                    ..known.record.clone()
+                })
+            }));
         }
         // One that takes no messages is not worth the loss of another one.
         if record.archived && self.channels.len() >= MAX_CHANNELS {
             return Ok(None);
         }
-        self.make_room_for_channel()?;
-        self.restore_channel(record.clone(), 0, Vec::new());
-        self.emit(BusEvent::Channel(record.clone()));
-        Ok(Some(record))
+        Ok(Some(ChannelPlan {
+            record,
+            forgotten: self.room_for_channel()?,
+            creator: None,
+        }))
     }
 
     /// Fails if a member cannot join one more channel.
-    fn may_join_another(&mut self, member: &MemberId) -> Result<(), MeshError> {
-        let (record, _) = self.live(member)?;
+    fn may_join_another(&self, member: &MemberId) -> Result<(), MeshError> {
+        let record = self.record(member)?;
         if record.channels.len() >= MAX_CHANNELS_PER_MEMBER {
             return Err(MeshError::LimitReached {
                 what: "channels of one member",
@@ -228,11 +285,16 @@ impl BusState {
             return Ok(false);
         }
         self.may_join_another(member)?;
-        let (record, _) = self.live(member)?;
-        record.channels.insert(name.clone());
-        record.updated_at_ms = now_ms;
-        self.note_change(member);
+        self.add_to_channel(member, name.clone(), now_ms);
         Ok(true)
+    }
+
+    fn add_to_channel(&mut self, id: &MemberId, name: ChannelName, now_ms: u64) {
+        if let Some(member) = self.members.get_mut(id) {
+            member.record.channels.insert(name);
+            member.record.updated_at_ms = now_ms;
+            self.note_change(id);
+        }
     }
 
     pub(in crate::channels) fn part(
@@ -250,54 +312,45 @@ impl BusState {
         Ok(left)
     }
 
-    pub(in crate::channels) fn set_topic(
-        &mut self,
+    pub(in crate::channels) fn plan_topic(
+        &self,
         name: &ChannelName,
         topic: Label,
-    ) -> Result<ChannelRecord, MeshError> {
-        let channel = self.open_channel(name)?;
-        channel.record.topic = topic;
-        let record = channel.record.clone();
-        self.emit(BusEvent::Channel(record.clone()));
-        Ok(record)
+    ) -> Result<ChannelPlan, MeshError> {
+        let record = self.open_channel(name)?.clone();
+        Ok(ChannelPlan::update(ChannelRecord { topic, ..record }))
     }
 
-    /// Closes a channel for new messages. Only its creator may do this, or somebody who may change
-    /// the policy.
-    pub(in crate::channels) fn archive(
-        &mut self,
+    /// Plans to close a channel for new messages. Only its creator may do this, or somebody who may
+    /// change the policy.
+    pub(in crate::channels) fn plan_archive(
+        &self,
         name: &ChannelName,
         by: &MemberAddress,
         caps: MeshCap,
-        now_ms: u64,
-    ) -> Result<ChannelRecord, MeshError> {
+    ) -> Result<ChannelPlan, MeshError> {
         if *name == ChannelName::main() {
             return Err(MeshError::invalid(
                 "channel",
                 format!("{name} cannot be archived"),
             ));
         }
-        let channel = self.open_channel(name)?;
-        if channel.record.created_by != *by && !caps.contains(MeshCap::ADMIN_POLICY) {
+        let record = self.open_channel(name)?;
+        if record.created_by != *by && !caps.contains(MeshCap::ADMIN_POLICY) {
             return Err(MeshError::MissingCapability {
                 member: by.to_string(),
                 capability: MeshCap::ADMIN_POLICY.to_string(),
             });
         }
-        self.close_channel(name, now_ms)
+        Ok(ChannelPlan::update(ChannelRecord {
+            archived: true,
+            ..record.clone()
+        }))
     }
 
-    /// Takes no new messages from now on. Nobody stays in the channel, so that it does not count for
-    /// its members any more, and nobody waits for it.
-    fn close_channel(
-        &mut self,
-        name: &ChannelName,
-        now_ms: u64,
-    ) -> Result<ChannelRecord, MeshError> {
-        let channel = self.open_channel(name)?;
-        channel.record.archived = true;
-        let record = channel.record.clone();
-        self.emit(BusEvent::Channel(record.clone()));
+    /// Nobody stays in an archived channel, so that it does not count for its members any more, and
+    /// nobody waits for it.
+    fn empty_channel(&mut self, name: &ChannelName, now_ms: u64) {
         let mut left = Vec::new();
         for (id, member) in &mut self.members {
             if member.record.channels.remove(name) {
@@ -316,7 +369,6 @@ impl BusState {
                 self.refuse_wait(&id, MeshError::Archived(name.clone()), now_ms);
             }
         }
-        Ok(record)
     }
 
     /// The messages after number `since`, or the latest ones. Archived channels can be read too.
@@ -346,5 +398,60 @@ impl BusState {
             messages,
             last_seq: channel.last_seq,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::broadcast;
+
+    use super::*;
+    use crate::{
+        channels::{Destination, MessageId},
+        identity::MeshIdentity,
+        protocol::MessageFlags,
+        text::MAX_MESSAGE_BYTES,
+    };
+
+    #[test]
+    fn large_messages_push_out_each_other_and_not_the_small_ones() {
+        let node = MeshIdentity::from_secret_bytes(&[1; 32]).node_id();
+        let author = MemberAddress::new(node, MemberId::main());
+        let mut state = BusState::new(node, 1, 0, broadcast::channel(1).0);
+        let [quiet, loud @ ..] =
+            ["#quiet", "#a", "#b", "#c", "#d"].map(|name| name.parse::<ChannelName>().unwrap());
+        for name in [&quiet].into_iter().chain(&loud) {
+            let channel = Channel::new(name.clone(), Label::default(), author.clone(), 0);
+            state.restore_channel(channel.record, 0, Vec::new());
+        }
+        let message = |to: &ChannelName, text: &str| {
+            Arc::new(BusMessage {
+                id: MessageId::new(&node, 1, 1),
+                from: author.clone(),
+                to: Destination::Channel(to.clone()),
+                body: text.parse().unwrap(),
+                reply_to: None,
+                flags: MessageFlags::default(),
+                mentions: Vec::new(),
+                sent_at_ms: 0,
+                channel_seq: None,
+            })
+        };
+        state.append(&quiet, &message(&quiet, "hello"), 1);
+        let large = message(&quiet, &"x".repeat(MAX_MESSAGE_BYTES));
+        let count = 400;
+        for seq in 1..=count {
+            for name in &loud {
+                state.append(name, &large, seq);
+            }
+        }
+        assert!(state.scrollback_bytes() <= SCROLLBACK_BYTES);
+        assert_eq!(state.channels[&quiet].scrollback.len(), 1);
+        let kept = loud.map(|name| {
+            let channel = &state.channels[&name];
+            assert_eq!(channel.last_seq, count, "{name}");
+            channel.scrollback.len()
+        });
+        assert!(kept.iter().all(|kept| *kept > 200), "{kept:?}");
     }
 }

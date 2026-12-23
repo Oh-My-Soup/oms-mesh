@@ -1,6 +1,6 @@
 //! A mesh whose control plane is no router. Nodes use a router in between that has its own key.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use oms_mesh::{
     access::MeshAccess,
@@ -14,7 +14,7 @@ use oms_mesh::{
     server::MeshServer,
     transport::{Endpoint, MeshListener},
 };
-use oms_sdk::SystemClock;
+use oms_sdk::{Clock, FixedClock, SystemClock};
 use tokio::{
     io::copy_bidirectional,
     net::{TcpListener, TcpStream},
@@ -23,7 +23,7 @@ use tokio::{
 
 use crate::support::{
     QUIET, Reports, SOON, agent, control_plane, home, home_with, invite, join_as_peer, join_config,
-    knows_channel, next_turn, sees, to_member, until,
+    join_with, knows_channel, next_turn, sees, to, to_member, until,
 };
 
 pub(crate) const RELAY: [(&str, MeshCap); 1] = [("mesh://relay", MeshCap::ROUTE_RELAY)];
@@ -43,10 +43,10 @@ impl Relay {
     ) -> Self {
         let invite = invite(home, name, grants).await;
         let mesh = MeshAccess::with_invite(home.endpoints()[0].clone(), invite);
-        Self::with_access(mesh, reports).await
+        Self::with_access(mesh, Arc::new(SystemClock), reports).await
     }
 
-    async fn with_access(mesh: MeshAccess, reports: &Reports) -> Self {
+    async fn with_access(mesh: MeshAccess, clock: Arc<dyn Clock>, reports: &Reports) -> Self {
         let listener = MeshListener::bind(&Endpoint::Tcp("127.0.0.1:0".into()))
             .await
             .unwrap();
@@ -55,7 +55,7 @@ impl Relay {
             mesh,
             announce: endpoint.clone(),
         };
-        let server = MeshServer::for_router(config, Arc::new(SystemClock), reports.receiver())
+        let server = MeshServer::for_router(config, clock, reports.receiver())
             .await
             .unwrap();
         let accepting = server.clone();
@@ -75,13 +75,13 @@ impl Drop for Relay {
 }
 
 pub(crate) async fn without_router() -> MeshOne {
-    without_router_for(MeshOneConfig::in_memory().credential_lifetime).await
+    without_router_at(Arc::new(SystemClock)).await
 }
 
-async fn without_router_for(credential_lifetime: Duration) -> MeshOne {
+async fn without_router_at(clock: Arc<dyn Clock>) -> MeshOne {
     home_with(MeshOneConfig {
         is_router: false,
-        credential_lifetime,
+        clock,
         ..MeshOneConfig::in_memory()
     })
     .await
@@ -181,18 +181,42 @@ async fn all_nodes_use_the_same_router_and_another_one_takes_over_when_it_is_gon
 /// The control plane then takes another router for all nodes, but the first one does not know that.
 #[tokio::test]
 async fn nodes_leave_a_router_that_has_lost_the_control_plane() {
-    let home = without_router_for(Duration::from_secs(2)).await;
+    let time = Arc::new(FixedClock::new(1_800_000_000_000));
+    let clock = || -> Arc<dyn Clock> { Arc::<FixedClock>::clone(&time) };
+    let home = without_router_at(clock()).await;
+    let peer = |invitation| {
+        join_with(JoinConfig {
+            clock: clock(),
+            ..join_config(&home, invitation)
+        })
+    };
+    let everything = [("*", MeshCap::worker())];
+
     let (address, way) = detour(&home).await;
     let access = MeshAccess::with_invite(address, invite(&home, "first", &RELAY).await);
-    let first = Relay::with_access(access, &Reports::default()).await;
-    let laptop = join_as_peer(&home, "laptop").await;
+    let first = Relay::with_access(access, clock(), &Reports::default()).await;
+    let laptop = peer(invite(&home, "laptop", &everything).await).await;
     all_use(&first, &[&laptop]).await;
-    let second = Relay::start(&home, "second", &RELAY, &Reports::default()).await;
+    let reports = Reports::default();
+    let access = MeshAccess::with_invite(
+        home.endpoints()[0].clone(),
+        invite(&home, "second", &RELAY).await,
+    );
+    let second = Relay::with_access(access, clock(), &reports).await;
+    reports.mention("this one stands by").await;
     way.abort();
+    reports.mention("nodes use this router now").await;
+
+    // All credentials end. The new policy tells the second router at once that it needs another
+    // one, and the first router does not hear of it.
+    time.advance_ms(2 * 60 * 60 * 1000);
+    control_plane(&home).bump_policy_epoch().await.unwrap();
+    // The first router refuses the old credential, so the laptop asks the control plane.
+    let lead = agent(laptop.bus(), "Lead");
+    let _receipt = lead.send(to("#main", "is anybody there?")).await;
     all_use(&second, &[&laptop]).await;
-    let server = join_as_peer(&home, "server").await;
-    let (lead, scout) = (agent(laptop.bus(), "Lead"), agent(server.bus(), "Scout"));
-    reaches(&lead, &scout).await;
+    let server = peer(invite(&home, "server", &everything).await).await;
+    reaches(&lead, &agent(server.bus(), "Scout")).await;
 }
 
 #[tokio::test]

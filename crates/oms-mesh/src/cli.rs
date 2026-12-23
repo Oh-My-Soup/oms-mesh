@@ -3,8 +3,13 @@
 mod console;
 
 use std::{
+    borrow::Cow,
+    convert::Infallible,
+    fmt,
     io::{self, Write},
     path::PathBuf,
+    process::ExitCode,
+    str::FromStr,
     sync::Arc,
 };
 
@@ -16,7 +21,7 @@ use oms_mesh::{
     control_plane::AdminReply,
     error::MeshError,
     identity::{MeshIdentity, NodeId},
-    invite::Invite,
+    invite::{Invite, redact},
     joined::{JoinConfig, JoinedMesh, inspect},
     node::MeshNode,
     one::{MeshOne, MeshOneConfig},
@@ -29,6 +34,10 @@ use oms_mesh::{
 };
 use oms_platform_user::Termination;
 use oms_sdk::{SystemClock, sanitize_terminal_text};
+use zeroize::Zeroizing;
+
+/// The exit code for arguments that make no sense, as `clap` has it.
+const USAGE_ERROR: u8 = 2;
 
 /// One network for OMS agents, inside a process and across machines.
 #[derive(Debug, Parser)]
@@ -114,6 +123,25 @@ struct OneArguments {
     name: Option<NodeName>,
 }
 
+/// The text of an invitation. `clap` quotes a value that it cannot read, so it has to accept every
+/// text here, and the program reads it later.
+#[derive(Clone)]
+struct InviteText(Zeroizing<String>);
+
+impl FromStr for InviteText {
+    type Err = Infallible;
+
+    fn from_str(text: &str) -> Result<Self, Infallible> {
+        Ok(Self(Zeroizing::new(text.to_owned())))
+    }
+}
+
+impl fmt::Debug for InviteText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 #[derive(Debug, Args)]
 struct MembershipArguments {
     /// The address of the control plane.
@@ -124,21 +152,24 @@ struct MembershipArguments {
     control_plane_id: Option<NodeId>,
     /// The invitation, for the first time. Others on this machine cannot see the variable.
     #[arg(long, env = "OMS_MESH_INVITE", hide_env_values = true)]
-    invite: Option<Invite>,
+    invite: Option<InviteText>,
     /// The name that this program would like to have in the mesh.
     #[arg(long)]
     name: Option<NodeName>,
 }
 
 impl MembershipArguments {
-    fn access(self, data_dir: PathBuf) -> MeshAccess {
-        MeshAccess {
+    fn access(self, data_dir: PathBuf) -> Result<MeshAccess, MeshError> {
+        Ok(MeshAccess {
             data_dir: Some(data_dir),
             control_plane: self.control_plane,
             control_plane_id: self.control_plane_id,
-            invite: self.invite,
+            invite: self
+                .invite
+                .map(|text| text.0.parse::<Invite>())
+                .transpose()?,
             name: self.name,
-        }
+        })
     }
 }
 
@@ -177,13 +208,29 @@ fn say(text: &str) -> Result<(), MeshError> {
     Ok(())
 }
 
-/// Writes a line to the standard error stream.
+/// Writes a line to the standard error stream. An invitation in it is hidden, because the stream
+/// often ends up in a log.
 #[expect(
     clippy::let_underscore_must_use,
     reason = "there is no other place for a problem if this stream is closed"
 )]
 pub(crate) fn complain(text: &str) {
-    let _ = writeln!(io::stderr().lock(), "{}", sanitize_terminal_text(text));
+    let _ = writeln!(
+        io::stderr().lock(),
+        "{}",
+        sanitize_terminal_text(&redact(text))
+    );
+}
+
+/// Shows what `clap` has to say instead of running the program. Its errors quote the arguments, and
+/// an invitation can be among them by mistake.
+pub(crate) fn explain(error: &clap::Error) -> ExitCode {
+    let text = error.to_string();
+    if let Cow::Borrowed(_) = redact(&text) {
+        error.exit();
+    }
+    complain(text.trim_end());
+    ExitCode::from(USAGE_ERROR)
 }
 
 fn report(is_verbose: bool) -> Report {
@@ -251,7 +298,7 @@ async fn run_node(arguments: NodeArguments, report: Report) -> Result<(), MeshEr
     let mesh = JoinedMesh::start(JoinConfig {
         router,
         report,
-        ..JoinConfig::new(arguments.mesh.access(arguments.dir.path("node")?))
+        ..JoinConfig::new(arguments.mesh.access(arguments.dir.path("node")?)?)
     })
     .await?;
     serve_node(mesh.node()).await
@@ -282,7 +329,7 @@ async fn run_router(arguments: RouterArguments, report: Report) -> Result<(), Me
             reason: "the router listens nowhere".into(),
         })?;
     let config = RouterConfig {
-        mesh: arguments.mesh.access(arguments.dir.path("router")?),
+        mesh: arguments.mesh.access(arguments.dir.path("router")?)?,
         announce,
     };
     let server = MeshServer::for_router(config, Arc::new(SystemClock), report).await?;

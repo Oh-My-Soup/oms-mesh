@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-use tokio::time::{Duration, sleep};
+use tokio::time::{Duration, sleep, timeout};
 
 use super::{Inner, Link, RouterChoice, State, assigned_router, outgoing::NodeUplink};
 use crate::{
@@ -153,23 +153,28 @@ impl Inner {
             request: ATTACH,
             attach: Box::new(attach),
         };
-        connection.writer.send(&hello).await?;
-        let mut reader = connection.reader;
-        let attached = loop {
-            match reader.receive(REPLY_DEADLINE).await? {
-                Some(Frame::RevokeEpoch(policy)) => self.adopt_policy(&policy)?,
-                Some(Frame::Attached { attached, .. }) => break *attached,
-                Some(Frame::Heartbeat) => {}
-                Some(other) => return Err(unexpected(other)),
-                None => return Err(MeshError::Closed),
+        let attaching = async {
+            connection.writer.send(&hello).await?;
+            loop {
+                match connection.reader.receive(REPLY_DEADLINE).await? {
+                    Some(Frame::RevokeEpoch(policy)) => self.adopt_policy(&policy)?,
+                    Some(Frame::Attached { attached, .. }) => return Ok(*attached),
+                    Some(Frame::Heartbeat) => {}
+                    Some(other) => return Err(unexpected(other)),
+                    None => return Err(MeshError::Closed),
+                }
             }
         };
+        // A router that only shows signs of life must not keep the node away from the next one.
+        let attached = timeout(REPLY_DEADLINE, attaching)
+            .await
+            .map_err(|_| MeshError::Timeout("the answer of the router"))??;
         Ok(Line {
             router,
             token,
             credential: self.check_router(router, attached.credential.as_ref())?,
             channels: attached.channels,
-            reader,
+            reader: connection.reader,
             writer: connection.writer,
         })
     }
@@ -367,9 +372,15 @@ impl Inner {
         }
     }
 
-    fn check_own_credential(&self, state: &State) -> Result<(), MeshError> {
+    pub(super) fn check_own_credential(&self, state: &State) -> Result<(), MeshError> {
         let token = state.token.verify(&self.trust_root)?;
         lock(&self.policy).check_credential(&token, self.bus.now_ms())
+    }
+
+    /// Whether the credential was issued before the last time that credentials of some node were
+    /// revoked. It can still be good itself, but not what this node passes on to a worker there.
+    fn precedes_revocation(&self, state: &State) -> bool {
+        state.token.grant().revocation_epoch < lock(&self.policy).revocation_epoch()
     }
 
     /// Renews the credential in time, and as soon as somebody refuses it.
@@ -381,7 +392,10 @@ impl Inner {
                 () = due.as_mut() => true,
                 () = self.refresh_wanted.notified() => false,
             };
-            let is_good = self.check_own_credential(&lock(&self.state)).is_ok();
+            let is_good = {
+                let state = lock(&self.state);
+                self.check_own_credential(&state).is_ok() && !self.precedes_revocation(&state)
+            };
             if is_good && !is_due {
                 self.resend_stalled(&mut lock(&self.state));
                 continue;
@@ -421,5 +435,36 @@ impl Inner {
             self.resend_stalled(&mut state);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_sdk::SystemClock;
+
+    use super::*;
+    use crate::{
+        node::test_mesh::{TestMesh, identity},
+        protocol::{HEARTBEAT_INTERVAL, accept},
+    };
+
+    /// The node would never ask for another router otherwise, even if this one is revoked.
+    #[tokio::test(start_paused = true)]
+    async fn a_router_that_only_shows_signs_of_life_is_given_up() {
+        let (laptop, router) = (identity(2), identity(3));
+        let mesh = TestMesh::start(Arc::new(SystemClock), &[(&laptop, "laptop")], Vec::new()).await;
+        let node = mesh.node(&laptop, RouterChoice::Assigned).await;
+        let (near, far) = RawStream::pair();
+        let expected = router.node_id();
+        tokio::spawn(async move {
+            let mut connection = accept(far, &router).await.unwrap();
+            while connection.writer.send(&Frame::Heartbeat).await.is_ok() {
+                sleep(HEARTBEAT_INTERVAL).await;
+            }
+        });
+        let attaching = node.inner.attach(near, expected);
+        let attached = timeout(REPLY_DEADLINE * 2, attaching).await.unwrap();
+        let error = attached.err().unwrap();
+        assert!(matches!(error, MeshError::Timeout(_)), "{error}");
     }
 }

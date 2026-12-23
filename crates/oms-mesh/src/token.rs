@@ -19,7 +19,7 @@ use crate::{
     caps::MeshCap,
     error::MeshError,
     identity::{MeshIdentity, MeshSignature, NodeId, PublicKey},
-    policy::TargetPattern,
+    policy::{TargetPattern, kernel_text},
     text::utc,
 };
 
@@ -239,6 +239,7 @@ impl MeshToken {
                 .map(|block| kernel::DelegationHop {
                     signer: block.signer.node_id().principal(),
                     delegate: block.rights.delegate.principal(),
+                    agent: block.rights.agent.as_ref().map(kernel_text),
                     caps: block.rights.caps.kernel(),
                     scope: kernel_scope(&block.rights.scope),
                     not_after_ms: block.rights.not_after_ms,
@@ -340,6 +341,12 @@ impl VerifiedToken {
     /// The only one that may use the credential.
     pub fn holder(&self) -> NodeId {
         self.holder
+    }
+
+    /// Everybody to whom the credential was passed on, in this order.
+    pub(crate) fn delegates(&self) -> impl Iterator<Item = NodeId> + '_ {
+        let hops = self.form.hops.iter();
+        hops.map(|hop| NodeId::from_principal(hop.delegate))
     }
 
     /// Whether the holder may act as this member. Either the holder is the node of the member, or

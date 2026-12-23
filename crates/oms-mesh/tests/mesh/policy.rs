@@ -5,19 +5,22 @@ use std::{sync::Arc, time::Duration};
 use oms_mesh::{
     address::{ChannelName, MemberAddress, NodeRef},
     caps::MeshCap,
-    channels::{MemberEvent, RemoteDelivery, TurnOutcome, WaitRequest},
+    channels::{DeliveryOutcome, RemoteDelivery, TurnOutcome, WaitRequest},
     error::MeshError,
     joined::{JoinConfig, JoinedMesh},
-    one::MeshOneConfig,
+    one::{MeshOne, MeshOneConfig},
     roster::MemberState,
 };
 use oms_sdk::FixedClock;
 
 use crate::support::{
-    QUIET, Reports, SOON, agent, allow, control_plane, deny, home, home_with, invite, join,
-    join_as_peer, join_config, join_with, knows_channel, next_turn, refusal, sees,
+    PausedClock, QUIET, Reports, SOON, agent, allow, bodies, control_plane, deny, home, home_with,
+    invite, join, join_as_peer, join_config, join_with, knows_channel, next_turn, refusal, sees,
     send_when_allowed, soon, state_of, stays_quiet, to, to_member, until,
 };
+
+/// Turns that the members of one node can start on another one, as the README says.
+const WAKE_BUDGET: usize = 20;
 
 #[tokio::test]
 async fn a_node_without_a_rule_sees_nobody_and_reaches_nobody() {
@@ -229,20 +232,25 @@ async fn an_expired_credential_is_renewed_when_it_is_needed() {
     assert!(nodes[0].node().status().credential_expires_at_ms > before);
 }
 
-#[tokio::test]
+/// Nothing here uses a socket, so the time can be paused.
+#[tokio::test(start_paused = true)]
 async fn credentials_are_renewed_in_time_so_the_connection_stays() {
-    let home = home_with(MeshOneConfig {
-        credential_lifetime: Duration::from_secs(2),
+    let reports = Reports::default();
+    let home = MeshOne::start(MeshOneConfig {
+        credential_lifetime: Duration::from_mins(4),
+        clock: Arc::new(PausedClock::start()),
+        report: reports.receiver(),
         ..MeshOneConfig::in_memory()
     })
-    .await;
-    let laptop = join_as_peer(&home, "laptop").await;
-    let first = laptop.node().status().credential_expires_at_ms;
-    until("two renewals", || {
-        laptop.node().status().credential_expires_at_ms > first + 1_500
-    })
-    .await;
-    assert_eq!(laptop.node().status().router, Some(home.server().node()));
+    .await
+    .unwrap();
+    let first = home.node().status().credential_expires_at_ms;
+    tokio::time::sleep(Duration::from_mins(20)).await;
+    let status = home.node().status();
+    // It would have been out of date four times by now.
+    assert!(status.credential_expires_at_ms >= first + 16 * 60 * 1_000);
+    assert_eq!(status.router, Some(home.server().node()));
+    assert!(!reports.contain("no connection to the mesh"));
 }
 
 /// Members that cannot see each other can still write to each other. Only the router knows that
@@ -375,10 +383,10 @@ async fn a_node_can_start_only_so_many_turns_elsewhere_until_a_person_is_there()
             .finish_turn(TurnOutcome::Finished("yes?".into()))
             .await;
         turns += 1;
-        assert!(turns < 100, "there is no limit");
+        assert!(turns <= WAKE_BUDGET, "there is no limit");
     };
     assert!(reason.contains("too many turns"), "{reason}");
-    assert!(turns >= 10, "{turns} turns are too few to work together");
+    assert_eq!(turns, WAKE_BUDGET);
     server.bus().operator_active();
     let receipt = eager.send(to_member(scout.address(), "hey")).await.unwrap();
     assert_eq!(receipt.undelivered(), None);
@@ -402,8 +410,8 @@ async fn queued_remote_messages_also_spend_the_wake_budget() {
         .unwrap();
     next_turn(&scout).await;
 
-    let mut turns = 1;
-    loop {
+    // The end of a turn starts the next one at once, or leaves the member idle.
+    for turn in 1..=WAKE_BUDGET {
         let receipt = eager
             .send(to_member(scout.address(), "while you work"))
             .await
@@ -412,15 +420,41 @@ async fn queued_remote_messages_also_spend_the_wake_budget() {
         scout
             .finish_turn(TurnOutcome::Finished("done".into()))
             .await;
-        match tokio::time::timeout(SOON, scout.next_event()).await {
-            Err(_) => break,
-            Ok(Some(MemberEvent::Wake(_))) => {}
-            other => panic!("unexpected event after a queued wake: {other:?}"),
+        if turn < WAKE_BUDGET {
+            next_turn(&scout).await;
         }
-        turns += 1;
-        assert!(turns < 100, "queued messages bypassed the wake budget");
     }
-    assert!(turns >= 10, "{turns} turns are too few to work together");
+    assert_eq!(
+        state_of(server.bus(), scout.address()),
+        Some(MemberState::Idle),
+        "queued messages bypassed the wake budget"
+    );
+    assert_eq!(server.bus().unread_count(scout.id()), 1);
+
+    // Others can still start turns, and the message of the first node comes along.
+    let desk = join_as_peer(&home, "desk").await;
+    sees(desk.bus(), scout.address()).await;
+    let others = [agent(server.bus(), "Local"), agent(desk.bus(), "Remote")];
+    for other in &others {
+        let receipt = other
+            .send(to_member(scout.address(), "and now?"))
+            .await
+            .unwrap();
+        assert_eq!(receipt.deliveries[0].outcome, DeliveryOutcome::Woken);
+        let turn = next_turn(&scout).await;
+        assert_eq!(bodies(&turn), ["while you work", "and now?"]);
+        eager
+            .send(to_member(scout.address(), "while you work"))
+            .await
+            .unwrap();
+        scout
+            .finish_turn(TurnOutcome::Finished("done".into()))
+            .await;
+        assert_eq!(
+            state_of(server.bus(), scout.address()),
+            Some(MemberState::Idle)
+        );
+    }
 }
 
 /// Asks for something that only a node with the right to it may do.

@@ -35,6 +35,9 @@ pub use self::{
 pub const MAILBOX_CAPACITY: usize = 256;
 /// Messages of a channel that stay in memory.
 pub const SCROLLBACK_CAPACITY: usize = 500;
+/// Most memory for the messages of all channels together. The channel that needs the most of it
+/// forgets its oldest messages first.
+pub const SCROLLBACK_BYTES: usize = 64 * 1024 * 1024;
 /// Most messages that one call returns.
 pub const MAX_PAGE: usize = 200;
 /// Most members that one message can mention.

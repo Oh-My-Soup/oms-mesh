@@ -3,7 +3,7 @@
 //! An invitation can be used once and only for a limited time. Its text names the identity of the
 //! control plane, so the new node knows whom it has to reach before it reveals the secret.
 
-use std::{fmt, str::FromStr};
+use std::{borrow::Cow, fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -16,6 +16,28 @@ use crate::{
 };
 
 const INVITE_PREFIX: &str = "omsmesh-invite1";
+
+/// Hides every invitation in a text, also one with a mistake in it. For errors and logs, which can
+/// quote what somebody has typed in the wrong place.
+pub fn redact(text: &str) -> Cow<'_, str> {
+    let mut pieces = text.split(INVITE_PREFIX);
+    let mut shown = Cow::Borrowed(pieces.next().unwrap_or_default());
+    for piece in pieces {
+        let shown = shown.to_mut();
+        shown.push_str(INVITE_PREFIX);
+        let secret = piece
+            .strip_prefix('-')
+            .filter(|rest| rest.starts_with(|ch: char| ch.is_ascii_alphanumeric()));
+        let Some(secret) = secret else {
+            shown.push_str(piece);
+            continue;
+        };
+        shown.push_str("-<redacted>");
+        let end = secret.find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '`'));
+        shown.push_str(end.and_then(|end| secret.get(end..)).unwrap_or_default());
+    }
+    shown
+}
 
 /// Tells invitations apart. It is no secret.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -174,5 +196,16 @@ mod tests {
         let short = text.strip_suffix(|_: char| true).unwrap();
         let broken = short.parse::<Invite>().unwrap_err().to_string();
         assert!(!broken.contains(secret.get(..60).unwrap()), "{broken}");
+    }
+
+    #[test]
+    fn invitations_are_hidden_wherever_they_stand_in_a_text() {
+        assert_eq!(redact("nothing to hide"), "nothing to hide");
+        let form = "it is not `omsmesh-invite1-<control plane>-<ID>-<secret>`";
+        assert_eq!(redact(form), form);
+        assert_eq!(
+            redact("'\"omsmesh-invite1-ab-cd-ef\"' and omsmesh-invite1-12-34-56-x, then"),
+            "'\"omsmesh-invite1-<redacted>\"' and omsmesh-invite1-<redacted> then"
+        );
     }
 }

@@ -6,7 +6,7 @@ use super::{ChannelBus, SpawnRequest, WorkerRights, unexpected};
 use crate::{
     address::{MemberAddress, MemberId, MemberRef, Recipient},
     caps::MeshCap,
-    channels::{MemberSpec, OutgoingMessage, SteerNote, message::same_name},
+    channels::{MemberSpec, OutgoingMessage, SteerNote, message::same_name, state::MemberKey},
     error::MeshError,
     policy::Target,
     protocol::{
@@ -23,16 +23,17 @@ impl ChannelBus {
         by: &MemberId,
         request: SpawnRequest,
     ) -> Result<MemberAddress, MeshError> {
-        self.require(by, request.capabilities)?;
+        let by = &self.key(by)?;
+        self.require(&by.id, request.capabilities)?;
         let node = self.with_state(|state, _| state.resolve_node(request.member.node.as_ref()))?;
         let worker = MemberAddress::new(node, request.member.member);
         let target = Target::Member(worker.clone());
-        self.check(by, &target, MeshCap::SPAWN_WORKER).await?;
-        let own = self.credential(by);
+        self.check_as(by, &target, MeshCap::SPAWN_WORKER).await?;
+        let own = self.with_state(|state, _| state.credential_of(by));
         if node != self.0.node {
             let uplink = self.uplink().ok_or(MeshError::NotConnected)?;
             let rights = WorkerRights {
-                giver: own.map(|_| by.clone()),
+                giver: own.map(|_| by.id.clone()),
                 caps: request.capabilities,
                 channels: request.channels.clone(),
             };
@@ -55,26 +56,26 @@ impl ChannelBus {
             model: request.model,
             channels: request.channels,
             capabilities: request.capabilities,
-            spawned_by: Some(self.address(by)),
+            spawned_by: Some(self.address(&by.id)),
             credential,
             ..MemberSpec::worker(worker.member.clone(), request.role)
         };
-        self.start_worker(spec).await?;
+        let started = self.start_worker(spec).await?;
         let task = OutgoingMessage::new(Recipient::Member(worker.clone().into()), request.task);
-        let undelivered = match self.send(by, task).await {
+        let undelivered = match self.send_as(by, task).await {
             Ok(receipt) => receipt.undelivered(),
             Err(error) => Some(error.to_string()),
         };
         match undelivered {
             None => Ok(worker),
             Some(reason) => {
-                self.stop_unused(&worker.member, &reason).await;
+                self.stop_unused(&started, &reason).await;
                 Err(MeshError::invalid("task", reason))
             }
         }
     }
 
-    pub(super) async fn start_worker(&self, spec: MemberSpec) -> Result<(), MeshError> {
+    pub(super) async fn start_worker(&self, spec: MemberSpec) -> Result<MemberKey, MeshError> {
         let host = self.0.host.as_ref().ok_or_else(|| {
             MeshError::invalid("node", "this one has no program that runs workers")
         })?;
@@ -89,18 +90,25 @@ impl ChannelBus {
             ));
         }
         let worker = self.register(spec)?;
+        let key = worker.key().clone();
         timeout(WORK_DEADLINE, host.start(worker))
             .await
-            .map_err(|_| MeshError::Timeout("the start of the worker"))?
+            .map_err(|_| MeshError::Timeout("the start of the worker"))??;
+        Ok(key)
     }
 
     /// Ends a worker that never got its task.
-    pub(super) async fn stop_unused(&self, worker: &MemberId, reason: &str) {
-        let reason = Label::shortened(reason);
+    pub(super) async fn stop_unused(&self, worker: &MemberKey, reason: &str) {
         // It may have ended by itself, which is what this is for.
-        if let Ok(owed) = self.with_state(|state, now_ms| state.kill(worker, reason, now_ms)) {
-            self.send_replies(worker, owed).await;
-        }
+        self.end(worker, Label::shortened(reason)).await.ok();
+    }
+
+    async fn end(&self, member: &MemberKey, reason: Label) -> Result<(), MeshError> {
+        let owed = self.with_member(member, |state, now_ms| {
+            state.kill(&member.id, reason, now_ms)
+        })?;
+        self.send_replies(member, owed).await;
+        Ok(())
     }
 
     /// Interrupts a member with an instruction that it has to follow at once.
@@ -110,14 +118,17 @@ impl ChannelBus {
         target: &MemberRef,
         note: Body,
     ) -> Result<MemberAddress, MeshError> {
-        let target = self.may_control(by, target).await?;
-        if target.node != self.0.node {
+        let by = &self.key(by)?;
+        let (target, own) = self.may_control(by, target).await?;
+        let Some(member) = own else {
             let body = EnvelopeBody::SteerMember(SteerMember { note });
             return self.control(by, target, body).await;
-        }
-        let from = self.address(by);
+        };
+        let from = self.address(&by.id);
         let note = SteerNote { from, note };
-        self.with_state(|state, now_ms| state.steer(&target.member, note, now_ms))?;
+        self.with_member(&member, |state, now_ms| {
+            state.steer(&member.id, note, now_ms)
+        })?;
         Ok(target)
     }
 
@@ -128,48 +139,49 @@ impl ChannelBus {
         target: &MemberRef,
         reason: Label,
     ) -> Result<MemberAddress, MeshError> {
-        let target = self.may_control(by, target).await?;
-        if target.node != self.0.node {
+        let by = &self.key(by)?;
+        let (target, own) = self.may_control(by, target).await?;
+        let Some(member) = own else {
             let body = EnvelopeBody::StopMember(StopMember { reason });
             return self.control(by, target, body).await;
-        }
-        let owed = self.with_state(|state, now_ms| state.kill(&target.member, reason, now_ms))?;
-        self.send_replies(&target.member, owed).await;
+        };
+        self.end(&member, reason).await?;
         Ok(target)
     }
 
     /// Members of this node can be controlled by whoever started them, by the main agent and by the
-    /// operator. For members of other nodes, only the policy decides.
+    /// operator. A member of another node is not looked up here, because its node decides about it.
     async fn may_control(
         &self,
-        by: &MemberId,
+        by: &MemberKey,
         target: &MemberRef,
-    ) -> Result<MemberAddress, MeshError> {
-        let actor = self.address(by);
-        let address = self.with_state(|state, _| {
-            state.require(by, MeshCap::SPAWN_WORKER)?;
+    ) -> Result<(MemberAddress, Option<MemberKey>), MeshError> {
+        let actor = self.address(&by.id);
+        let (address, own) = self.with_member(by, |state, _| {
+            state.require(&by.id, MeshCap::SPAWN_WORKER)?;
             let address = state.resolve(target)?;
-            let leads = [MemberId::main(), MemberId::operator()].contains(by);
-            let is_other = address != actor && address.member != MemberId::operator();
-            if address.node != self.0.node
-                || (is_other && (leads || state.descends_from(&address.member, &actor)))
-            {
-                Ok(address)
-            } else {
-                Err(MeshError::NotItsWorker {
-                    member: by.to_string(),
-                    target: address.member.to_string(),
-                })
+            if address.node != self.0.node {
+                return Ok((address, None));
             }
+            let leads = [MemberId::main(), MemberId::operator()].contains(&by.id);
+            let is_other = address != actor && address.member != MemberId::operator();
+            if !(is_other && (leads || state.is_controlled_by(&address.member, &actor))) {
+                return Err(MeshError::NotItsWorker {
+                    member: by.id.to_string(),
+                    target: address.member.to_string(),
+                });
+            }
+            let key = state.key(&address.member)?;
+            Ok((address, Some(key)))
         })?;
         let target = Target::Member(address.clone());
-        self.check(by, &target, MeshCap::SPAWN_WORKER).await?;
-        Ok(address)
+        self.check_as(by, &target, MeshCap::SPAWN_WORKER).await?;
+        Ok((address, own))
     }
 
     async fn control(
         &self,
-        by: &MemberId,
+        by: &MemberKey,
         target: MemberAddress,
         body: EnvelopeBody,
     ) -> Result<MemberAddress, MeshError> {

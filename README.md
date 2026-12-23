@@ -24,7 +24,7 @@ node home node:86527142…
 type `help` for all commands and `quit` to end
 ```
 
-Create an invitation there. It works once, for one hour, and says what the new node may do:
+Create an invitation there. It works once, for one hour or for `--minutes`, and says what the new node may do:
 
 ```console
 token invite --name laptop --caps discover,send-a2a
@@ -89,7 +89,7 @@ Each command works after `/swarm` and `/mesh`, in the tool with `op` as its name
 | `peers` | Lists the other nodes |
 | `expose [service]`, `discover [pattern]`, `call <service> <operation> [payload…]` | Offers, finds and calls services of nodes, such as `mcp://github` |
 | `policy show`, `allow`, `deny`, `remove`, `revoke`, `bump` | Shows and changes who may do what |
-| `token show`, `invite`, `register`, `delegate`, `inspect` | Lets nodes in, and passes rights on |
+| `token show`, `invite`, `withdraw`, `register`, `delegate`, `inspect` | Lets nodes in, takes back an unused invitation, and passes rights on |
 
 `Scout` is a member of this node, and `laptop/Scout` one of another node. `add laptop/Scout …` starts a worker there.
 
@@ -106,7 +106,7 @@ A message asks a member something if it goes directly to the member or mentions 
 
 If somebody asks an idle member directly or by name, the output of its turn goes back by itself, unless the member has answered already. Nobody answers such an automatic answer automatically, so two members cannot keep each other awake.
 
-The members of another node can start 20 turns on a node within 10 minutes. The count starts again when a person uses the node.
+The members of another node can start or steer 20 turns on a node within 10 minutes. The count starts again when a person uses the node.
 
 ## Permissions
 
@@ -130,9 +130,9 @@ A deny rule always wins. `*` stands for everybody or everything.
 | `route-relay` | To work as a router, on `mesh://relay` |
 | `admin-policy` | To change the policy, invite and revoke, on `mesh://policy`. Whoever has this can get every other capability |
 
-The node that runs `oms-mesh one` may do everything. `policy revoke laptop` shuts a node out for ever, with all rights that it has passed on. With `--credentials`, the node only has to get a new credential.
+The node that runs `oms-mesh one` may do everything. `policy revoke laptop` shuts a node out for ever, with all rights that it has passed on. With `--credentials`, the node only has to get a new credential. The control plane refuses every change after which the node of `oms-mesh one` is revoked, or after which this node or its `operator` may no longer use `admin-policy` on `mesh://policy`.
 
-A node can pass a part of its rights on, for a while and also for a single task. Whoever gets them can pass on only a part of that. A worker on another node has only the rights that its creator passed on to it, and cannot use those of the node where it runs.
+A node can pass a part of its rights on for a while. Whoever gets them can pass on only a part of that. A worker on another node has only the rights that its creator passed on to it, and cannot use those of the node where it runs.
 
 ## Use it in a program
 
@@ -212,10 +212,12 @@ Whoever runs the turns of a member has to do this:
 - Call `begin_turn` before a turn that no event started, for example for the input of a person.
 - Stop the turn when `killed` resolves.
 - Decide which tools a worker of another node gets. `MemberRecord::spawned_by` says who started it.
+- Ask the user before a model uses `policy`, `token`, `expose` or `call`. The tool offers a model all commands, and the crate checks only the capabilities of the member and the policy.
+- Keep the output of `token invite` away from models. Whoever has the invitation can join the mesh.
 
 ## Files
 
-Without `--data-dir`, a program keeps its files in `oms-mesh/one`, `oms-mesh/node` or `oms-mesh/router` below the data directory of the user, which is `~/.local/share` on Linux. Only one program can use a directory at a time.
+Without `--data-dir`, a program keeps its files in `oms-mesh/one`, `oms-mesh/node` or `oms-mesh/router` below the data directory of the user, which is `~/.local/share` on Linux. Only one program can use a directory at a time. A program refuses to start if other users can access the directory, a key or the messages, and names the command that closes them.
 
 | File | Content |
 | --- | --- |
@@ -239,6 +241,8 @@ Without `--data-dir`, a program keeps its files in `oms-mesh/one`, `oms-mesh/nod
 | Unread messages of one member | 256 |
 | Stored messages of one channel | 20,000 |
 | Length of a message | 64 KiB |
+| Channel messages in memory | 64 MiB |
+| Time until an invitation ends | 24 hours |
 | Difference between the clocks of two machines | 30 seconds |
 
 - One router works at a time. Several routers do not share the work.
@@ -257,7 +261,7 @@ This needs [Verus](https://github.com/verus-lang/verus/releases) `0.2026.12.13.c
 VERUS_BIN_DIR=/path/to/verus-x86-linux ./scripts/verify-kernel.sh
 ```
 
-The script also runs the tests of the kernel, and fails if the number of proofs differs from the one in [TCB.md](TCB.md).
+The script also runs the tests of the kernel. It fails if the number of proofs differs from the one in [TCB.md](TCB.md), or if the kernel has a function that Verus does not see and that is not listed there.
 
 ## Development
 

@@ -18,6 +18,8 @@ pub(super) enum Shape {
     OptionalText,
     /// `--name <value>`.
     Value,
+    /// `--name <value>`, which cannot be left out.
+    RequiredValue,
     /// `--name <value>`, any number of times.
     List,
     /// `--name`.
@@ -33,7 +35,7 @@ impl Shape {
     }
 
     const fn is_required(self) -> bool {
-        matches!(self, Self::Word | Self::Text)
+        matches!(self, Self::Word | Self::Text | Self::RequiredValue)
     }
 }
 
@@ -78,7 +80,7 @@ const fn also(alias: &'static str, operation: Operation) -> Operation {
 }
 
 const CHANNEL: Parameter = param("channel", Shape::Word, "a channel, such as `#ops`");
-const TOPIC: Parameter = param("topic", Shape::OptionalText, "what the channel is for");
+const TOPIC: &str = "what the channel is for";
 const MEMBER: Parameter = param(
     "member",
     Shape::Word,
@@ -178,11 +180,15 @@ pub(super) const OPERATIONS: &[Operation] = &[
         "Shows a channel, or without one everything new for you.",
         &[
             param("channel", Shape::OptionalWord, CHANNEL.about),
-            param("since", Shape::Value, "only messages after this number"),
+            param(
+                "since",
+                Shape::Value,
+                "only messages of the channel after this number",
+            ),
             param(
                 "limit",
                 Shape::Value,
-                "at most so many messages; 20 if missing",
+                "at most so many messages of the channel; 20 if missing",
             ),
         ],
     ),
@@ -227,7 +233,7 @@ pub(super) const OPERATIONS: &[Operation] = &[
     operation(
         "channel create",
         "Creates a channel and joins it.",
-        &[CHANNEL, TOPIC],
+        &[CHANNEL, param("topic", Shape::OptionalText, TOPIC)],
     ),
     operation(
         "channel join",
@@ -238,7 +244,7 @@ pub(super) const OPERATIONS: &[Operation] = &[
     operation(
         "channel topic",
         "Changes the topic of a channel.",
-        &[CHANNEL, TOPIC],
+        &[CHANNEL, param("topic", Shape::Text, TOPIC)],
     ),
     operation(
         "channel archive",
@@ -356,7 +362,7 @@ pub(super) const OPERATIONS: &[Operation] = &[
         "Passes a part of your rights on.",
         &[
             NODE_ID,
-            param("caps", Shape::Value, "what may be done with it"),
+            param("caps", Shape::RequiredValue, "what may be done with it"),
             SCOPE,
             MINUTES,
         ],
@@ -398,6 +404,7 @@ impl Operation {
                     Shape::OptionalWord => format!("[{name}]"),
                     Shape::OptionalText => format!("[{name}…]"),
                     Shape::Value => format!("[--{name} <…>]"),
+                    Shape::RequiredValue => format!("--{name} <…>"),
                     Shape::List => format!("[--{name} <…>]…"),
                     Shape::Flag => format!("[--{name}]"),
                 }),
@@ -428,6 +435,8 @@ struct Property {
     shape: Shape,
     /// The operations, and what the parameter means for each.
     uses: Vec<(&'static str, &'static str)>,
+    /// The operations that take several values.
+    lists: Vec<&'static str>,
 }
 
 /// The JSON schema of the arguments of a tool call.
@@ -436,20 +445,25 @@ pub fn tool_schema() -> Value {
     for operation in OPERATIONS {
         for parameter in operation.parameters {
             let entry = (operation.name, parameter.about);
+            let is_list = parameter.shape == Shape::List;
             let known = about
                 .iter_mut()
                 .find(|property| property.name == parameter.name);
             if let Some(property) = known {
-                // If one operation takes several values, a single one is accepted as well.
-                if parameter.shape == Shape::List {
-                    property.shape = Shape::List;
-                }
                 property.uses.push(entry);
+                if is_list {
+                    property.lists.push(operation.name);
+                }
             } else {
                 about.push(Property {
                     name: parameter.name,
                     shape: parameter.shape,
                     uses: vec![entry],
+                    lists: if is_list {
+                        vec![operation.name]
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
         }
@@ -477,15 +491,25 @@ pub fn tool_schema() -> Value {
         "op".into(),
         json!({"type": "string", "enum": operations, "description": list.join("\n")}),
     );
-    for Property { name, shape, uses } in about {
+    for Property {
+        name,
+        shape,
+        uses,
+        lists,
+    } in about
+    {
         let description = describe(&uses);
         let schema = match (name, shape) {
             ("payload", _) => json!({"description": description}),
             (_, Shape::Flag) => json!({"type": "boolean", "description": description}),
-            (_, Shape::List) => json!({
+            _ if !lists.is_empty() => json!({
                 "type": ["string", "array"],
                 "items": {"type": "string"},
-                "description": description,
+                "minItems": 1,
+                "description": format!(
+                    "{description} Only {} can have several in an array.",
+                    lists.join(", ")
+                ),
             }),
             ("since" | "limit" | "seconds" | "minutes" | "rule", _) => {
                 json!({"type": "integer", "minimum": 0, "description": description})

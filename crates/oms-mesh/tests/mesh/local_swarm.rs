@@ -453,6 +453,79 @@ async fn a_worker_can_be_steered_and_ended_by_whoever_started_it_and_by_nobody_e
     assert!(late.undelivered().is_some());
 }
 
+/// A turn can be over although nobody who steers it can know that yet.
+#[tokio::test]
+async fn an_instruction_that_is_too_late_for_a_turn_gets_one_of_its_own() {
+    let mesh = swarm().await;
+    let bus = mesh.bus();
+    let main = bus.register(MemberSpec::main()).unwrap();
+    let (asker, scout) = (agent(bus, "Asker"), agent(bus, "Scout"));
+    asker.send(to("Scout", "the first question")).await.unwrap();
+    next_turn(&scout).await;
+    let target: MemberRef = "Scout".parse().unwrap();
+    bus.steer(main.id(), &target, "look again".parse().unwrap())
+        .await
+        .unwrap();
+    scout.finish_turn(TurnOutcome::Finished("one".into())).await;
+    assert_eq!(bodies(&next_turn(&asker).await), ["one"]);
+    let is_working = || state_of(bus, scout.address()) == Some(MemberState::Working);
+    assert!(is_working(), "the instruction waits for its host");
+
+    let event = soon("the instruction", scout.next_event()).await;
+    assert!(matches!(event, Some(MemberEvent::Steer(_))), "{event:?}");
+    // A question in this turn does not get the output that belongs to the instruction.
+    let receipt = asker
+        .send(to("Scout", "the second question"))
+        .await
+        .unwrap();
+    assert_eq!(receipt.deliveries[0].outcome, DeliveryOutcome::Injected);
+    stays_quiet(&scout).await;
+    scout
+        .finish_turn(TurnOutcome::Finished("looked again".into()))
+        .await;
+    assert_eq!(asker.take_unread().unwrap().messages.len(), 0);
+    assert_eq!(bodies(&next_turn(&scout).await), ["the second question"]);
+    scout.finish_turn(TurnOutcome::Finished("two".into())).await;
+    let unread = asker.take_unread().unwrap().messages;
+    assert_eq!(unread[0].body.as_str(), "two");
+    assert!(!is_working());
+}
+
+/// The program of a member can need a moment to notice its end, and its name is free before that.
+#[tokio::test]
+async fn an_old_wait_does_not_end_the_turn_of_a_new_member_with_the_same_name() {
+    let mesh = swarm().await;
+    let bus = mesh.bus();
+    let main = bus.register(MemberSpec::main()).unwrap();
+    let (asker, old) = (agent(bus, "Asker"), agent(bus, "Scout"));
+    let request = WaitRequest {
+        independent: true,
+        ..WaitRequest::for_anyone(WAIT)
+    };
+    let mut wait = Box::pin(old.wait(request));
+    tokio::select! {
+        biased;
+        ended = &mut wait => panic!("nobody has written: {ended:?}"),
+        () = std::future::ready(()) => {}
+    }
+    let target: MemberRef = "Scout".parse().unwrap();
+    bus.kill(main.id(), &target, "a new one comes".parse().unwrap())
+        .await
+        .unwrap();
+    let new = agent(bus, "Scout");
+    asker.send(to("Scout", "are you new?")).await.unwrap();
+    next_turn(&new).await;
+    drop(wait);
+    assert!(matches!(old.begin_turn(), Err(MeshError::NotRunning(_))));
+    assert_eq!(
+        state_of(bus, new.address()),
+        Some(MemberState::Working),
+        "the old member has ended the turn of the new one"
+    );
+    new.finish_turn(TurnOutcome::Finished("yes".into())).await;
+    assert_eq!(bodies(&next_turn(&asker).await), ["yes"]);
+}
+
 #[tokio::test]
 async fn a_member_can_only_do_what_it_was_given_and_pass_on_only_that() {
     let mesh = swarm().await;

@@ -2,8 +2,9 @@
 
 use std::{
     fs::{self, File, TryLockError},
-    io::ErrorKind,
-    path::{Path, PathBuf},
+    io::{self, ErrorKind},
+    path::{self, Path, PathBuf},
+    sync::Arc,
 };
 
 use oms_platform_user::private;
@@ -34,17 +35,25 @@ struct Session {
 }
 
 /// A data directory that no other program uses at the same time.
+///
+/// Copies share one lock, which ends with the last of them. Whatever writes to the directory keeps a
+/// copy until it is done.
+#[derive(Debug, Clone)]
+pub(crate) struct DataDir(Arc<Locked>);
+
 #[derive(Debug)]
-pub(crate) struct DataDir {
+struct Locked {
+    /// Absolute, because other programs read paths that are made from it.
     path: PathBuf,
     lock: File,
 }
 
 impl DataDir {
-    /// Opens the directory, and creates it if it is missing.
+    /// Opens the directory, and creates it if it is missing. Fails if other users can access it.
     pub(crate) fn open(path: &Path) -> Result<Self, MeshError> {
-        private::create_dir_all(path)?;
-        private::check_owner_only(path)?;
+        let path = path::absolute(path)?;
+        private::create_dir_all(&path)?;
+        check_private(&path)?;
         let lock = private::open_or_create_file(&path.join("lock"))?;
         lock.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => MeshError::Busy(format!(
@@ -53,23 +62,20 @@ impl DataDir {
             )),
             TryLockError::Error(error) => error.into(),
         })?;
-        Ok(Self {
-            path: path.to_owned(),
-            lock,
-        })
+        Ok(Self(Arc::new(Locked { path, lock })))
     }
 
     pub(crate) fn node_identity(&self) -> Result<MeshIdentity, MeshError> {
-        node_identity(&self.path)
+        node_identity(&self.0.path)
     }
 
     pub(crate) fn transcript(&self) -> PathBuf {
-        self.path.join("transcript.db")
+        self.0.path.join("transcript.db")
     }
 
     /// Where programs of the same user reach the control plane in this directory.
     pub(crate) fn socket(&self) -> Endpoint {
-        Endpoint::Local(self.path.join("mesh.sock"))
+        Endpoint::Local(self.0.path.join("mesh.sock"))
     }
 
     /// The key of the control plane and the file with its state. Creates both for a new mesh.
@@ -77,8 +83,8 @@ impl DataDir {
     /// Fails if only the state is missing. Without it, all revocations would be forgotten.
     pub(crate) fn control_plane(&self) -> Result<(MeshIdentity, PathBuf), MeshError> {
         let (key, state) = (
-            self.path.join("control-plane.key"),
-            self.path.join("control-plane.json"),
+            self.0.path.join("control-plane.key"),
+            self.0.path.join("control-plane.json"),
         );
         if !key.try_exists()? {
             if !state.try_exists()? {
@@ -99,7 +105,7 @@ impl DataDir {
 
     /// A number that is higher than in every earlier run, even if the clock was set back.
     pub(crate) fn next_session(&self, now_ms: u64) -> Result<u64, MeshError> {
-        let path = self.path.join("session.json");
+        let path = self.0.path.join("session.json");
         let last = read_json::<Session>(&path)?.map_or(0, |session| session.last);
         let next = oms_mesh_kernel::next_sequence(last)
             .map_err(MeshError::Credential)?
@@ -109,15 +115,15 @@ impl DataDir {
     }
 
     pub(crate) fn membership(&self) -> Result<Option<Membership>, MeshError> {
-        membership(&self.path)
+        membership(&self.0.path)
     }
 
     pub(crate) fn save_membership(&self, membership: &Membership) -> Result<(), MeshError> {
-        write_json(&self.path.join("mesh.json"), membership)
+        write_json(&self.0.path.join("mesh.json"), membership)
     }
 }
 
-impl Drop for DataDir {
+impl Drop for Locked {
     /// Closing the file is not enough. While another thread starts a program, that program has a
     /// copy of every open file for a moment, and the copy would keep the lock.
     #[expect(
@@ -126,6 +132,41 @@ impl Drop for DataDir {
     )]
     fn drop(&mut self) {
         let _ = self.lock.unlock();
+    }
+}
+
+/// Fails if other users can access a file or directory. The error names a command that closes it to
+/// them.
+pub(crate) fn check_private(path: &Path) -> Result<(), MeshError> {
+    private::check_private(path).map_err(|error| {
+        if error.kind() != ErrorKind::PermissionDenied {
+            return error.into();
+        }
+        // The command does not help with a file of somebody else.
+        let advice = if private::is_owned_by_user(path).unwrap_or(false) {
+            format!(
+                ". This command closes it to them: {}",
+                closing_command(path)
+            )
+        } else {
+            String::new()
+        };
+        let text = format!("`{}`: {error}{advice}", path.display());
+        io::Error::new(error.kind(), text).into()
+    })
+}
+
+fn closing_command(path: &Path) -> String {
+    let shown = path.display().to_string();
+    if cfg!(windows) {
+        let inherited = if path.is_dir() { "(OI)(CI)" } else { "" };
+        // The three numbers are Everyone, Authenticated Users and Users in every language.
+        format!(
+            "icacls \"{shown}\" /inheritance:r /remove:g *S-1-1-0 *S-1-5-11 *S-1-5-32-545 \
+             /grant:r \"%USERNAME%:{inherited}F\""
+        )
+    } else {
+        format!("chmod go= '{}'", shown.replace('\'', r"'\''"))
     }
 }
 
@@ -169,10 +210,56 @@ mod tests {
         let path = dir.path().join("mesh");
         let first = DataDir::open(&path).unwrap();
         assert!(matches!(DataDir::open(&path), Err(MeshError::Busy(_))));
-        let copy = first.lock.try_clone().unwrap();
+        let copy = first.0.lock.try_clone().unwrap();
         drop(first);
         DataDir::open(&path).unwrap();
         drop(copy);
+    }
+
+    #[test]
+    fn the_directory_is_free_after_the_last_copy_is_gone() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("mesh");
+        let first = DataDir::open(&path).unwrap();
+        let writer = first.clone();
+        drop(first);
+        assert!(matches!(DataDir::open(&path), Err(MeshError::Busy(_))));
+        drop(writer);
+        DataDir::open(&path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_others_can_access_is_refused_with_the_command_that_helps() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("it's mine");
+        drop(DataDir::open(&path).unwrap());
+        for mode in [0o755, 0o775, 0o710] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let error = DataDir::open(&path).unwrap_err().to_string();
+            let command = format!("chmod go= '{}/it'\\''s mine'", dir.path().display());
+            assert!(error.ends_with(&command), "{mode:o}: {error}");
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        DataDir::open(&path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_that_others_can_read_is_refused_with_the_command_that_helps() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("mesh");
+        drop(DataDir::open(&path).unwrap());
+        let changed = std::process::Command::new("icacls")
+            .arg(&path)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)R"])
+            .output()
+            .unwrap();
+        assert!(changed.status.success(), "{changed:?}");
+        let error = DataDir::open(&path).unwrap_err().to_string();
+        assert!(error.contains("icacls"), "{error}");
     }
 
     #[test]

@@ -7,13 +7,14 @@ use oms_platform_user::private;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ControlPlaneStatus, Grant, InviteOptions, MAX_INVITE_LIFETIME_MS, NodeEntry, OpenInvitation,
+    AdminCommand, AdminReply, ControlPlaneStatus, Grant, InviteOptions, MAX_INVITE_LIFETIME_MS,
+    NodeEntry, OpenInvitation,
 };
 use crate::{
     address::{NodeName, NodeRef, serde_as_text},
     error::MeshError,
     identity::{NodeId, decode_hex},
-    invite::InviteId,
+    invite::{Invite, InviteId},
     policy::{
         MAX_NODES, MAX_POLICY_RULES, NumberedRule, PolicyRule, PolicySnapshot, Revocation,
         SubjectPattern,
@@ -47,14 +48,32 @@ impl std::str::FromStr for SecretDigest {
 
 serde_as_text!(SecretDigest);
 
+/// Whose rights a command uses.
+#[derive(Debug)]
+pub(super) struct Author {
+    /// The node that the control plane gave the credential to.
+    pub(super) node: NodeId,
+    /// Everybody to whom the credential was passed on.
+    pub(super) holders: Vec<NodeId>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PendingInvite {
     digest: SecretDigest,
     issuer: NodeId,
+    /// Everybody to whom the issuer had passed on the right to invite.
+    holders: Vec<NodeId>,
     expires_at_ms: u64,
     name: Option<NodeName>,
     grants: Vec<Grant>,
+}
+
+impl PendingInvite {
+    /// Whether a node had a part in the invitation, so that it ends with the rights of the node.
+    fn involves(&self, node: NodeId) -> bool {
+        self.issuer == node || self.holders.contains(&node)
+    }
 }
 
 /// The state of the control plane. Each method either succeeds or leaves a value that has to be
@@ -141,6 +160,40 @@ impl Registry {
         }
     }
 
+    /// Carries out a command that `author` is allowed to give.
+    pub(super) fn execute(
+        &mut self,
+        control_plane: NodeId,
+        author: Author,
+        command: AdminCommand,
+        now_ms: u64,
+    ) -> Result<AdminReply, MeshError> {
+        Ok(match command {
+            AdminCommand::AddRule(rule) => AdminReply::RuleAdded(self.add_rule(rule)?),
+            AdminCommand::RemoveRule(id) => {
+                self.remove_rule(id)?;
+                AdminReply::Done
+            }
+            AdminCommand::RevokeNode(node) => AdminReply::Revoked(self.revoke_node(&node)?),
+            AdminCommand::RevokeCredentials(node) => {
+                AdminReply::Revoked(self.revoke_credentials(&node)?)
+            }
+            AdminCommand::BumpPolicyEpoch => AdminReply::PolicyEpoch(self.bump_policy_epoch()?),
+            AdminCommand::Invite(options) => {
+                AdminReply::Invited(self.invite(control_plane, author, options, now_ms)?)
+            }
+            AdminCommand::WithdrawInvite(id) => {
+                self.withdraw_invite(id)?;
+                AdminReply::Done
+            }
+            AdminCommand::RegisterNode { node, name } => {
+                self.register(node, name, author.node, now_ms)?;
+                AdminReply::Done
+            }
+            AdminCommand::Status => AdminReply::Status(self.status(now_ms)),
+        })
+    }
+
     fn next_revision(&mut self) -> Result<(), MeshError> {
         self.policy.revision =
             next_sequence(self.policy.revision).map_err(MeshError::Credential)?;
@@ -224,7 +277,8 @@ impl Registry {
             fence.revoke_forever(principal);
             Ok(())
         })?;
-        self.invites.retain(|_, invite| invite.issuer != entry.node);
+        self.invites
+            .retain(|_, invite| !invite.involves(entry.node));
         Ok(entry)
     }
 
@@ -232,18 +286,19 @@ impl Registry {
         let entry = self.find(node)?.clone();
         let principal = entry.node.principal();
         self.change_fence(|fence| fence.revoke_issued(principal))?;
-        self.invites.retain(|_, invite| invite.issuer != entry.node);
+        self.invites
+            .retain(|_, invite| !invite.involves(entry.node));
         Ok(entry)
     }
 
-    pub(super) fn add_invite(
+    /// Creates an invitation and keeps only the digest of its secret.
+    pub(super) fn invite(
         &mut self,
-        id: InviteId,
-        digest: [u8; 32],
-        issuer: NodeId,
+        control_plane: NodeId,
+        author: Author,
         options: InviteOptions,
         now_ms: u64,
-    ) -> Result<(), MeshError> {
+    ) -> Result<Invite, MeshError> {
         self.invites
             .retain(|_, invite| invite.expires_at_ms > now_ms);
         if self.invites.len() >= MAX_INVITES {
@@ -274,20 +329,22 @@ impl Registry {
         let expires_at_ms = now_ms
             .checked_add(options.lifetime_ms)
             .ok_or_else(|| MeshError::invalid("lifetime", "it is too long"))?;
+        let invite = Invite::new(control_plane)?;
         self.invites.insert(
-            id,
+            invite.id,
             PendingInvite {
-                digest: SecretDigest(digest),
-                issuer,
+                digest: SecretDigest(invite.secret.digest()),
+                issuer: author.node,
+                holders: author.holders,
                 expires_at_ms,
                 name: options.name,
                 grants: options.grants,
             },
         );
-        Ok(())
+        Ok(invite)
     }
 
-    pub(super) fn withdraw_invite(&mut self, id: InviteId) -> Result<(), MeshError> {
+    fn withdraw_invite(&mut self, id: InviteId) -> Result<(), MeshError> {
         self.invites
             .remove(&id)
             .map(|_| ())
@@ -312,6 +369,7 @@ impl Registry {
         &mut self,
         node: NodeId,
         name: NodeName,
+        registered_by: NodeId,
         now_ms: u64,
     ) -> Result<(), MeshError> {
         if self.nodes.contains_key(&node) {
@@ -333,6 +391,7 @@ impl Registry {
                 node,
                 name,
                 registered_at_ms: now_ms,
+                registered_by,
                 is_revoked: false,
             },
         );
@@ -365,8 +424,8 @@ impl Registry {
             Some(name) => name,
             None => format!("node-{}", node.short()).parse()?,
         };
-        let grants = pending.grants.clone();
-        self.register(node, name, now_ms)?;
+        let (grants, issuer) = (pending.grants.clone(), pending.issuer);
+        self.register(node, name, issuer, now_ms)?;
         self.invites.remove(&id);
         for grant in grants {
             let subject = SubjectPattern::Node(node);

@@ -1,13 +1,13 @@
 //! Credentials that are passed on, and get narrower each time.
 
 use oms_mesh::{
-    address::NodeRef,
+    address::{MemberAddress, NodeRef},
     caps::MeshCap,
     channels::{MemberCredential, MemberHandle, MemberSpec, RemoteDelivery, WaitRequest},
     error::MeshError,
     identity::{MeshIdentity, NodeId},
     joined::JoinedMesh,
-    policy::TargetPattern,
+    policy::{PolicyRule, SubjectPattern, TargetPattern},
     token::{Attenuation, MeshToken},
 };
 use tempfile::TempDir;
@@ -90,6 +90,59 @@ async fn an_agent_with_its_own_key_can_do_only_what_its_node_has_passed_on() {
         refused.to_string().contains("may not speak for"),
         "{refused}"
     );
+}
+
+/// A member that must not write somewhere cannot start another one to do it.
+#[tokio::test]
+async fn a_rule_against_a_member_also_binds_whom_it_passes_its_rights_on_to() {
+    let home = home().await;
+    let laptop = join_as_peer(&home, "laptop").await;
+    let lead = agent(laptop.bus(), "Lead");
+    let key = MeshIdentity::generate().unwrap();
+    let scope = vec![pattern("#main"), members_of(&laptop)];
+    let own = laptop.node().credential();
+    let to_courier = laptop
+        .node()
+        .delegate(
+            lead.id(),
+            Attenuation {
+                agent: Some(id("Courier")),
+                ..rights(key.node_id(), &own, scope.clone())
+            },
+        )
+        .unwrap();
+    // What a worker on the same node gets, which uses the key of the node.
+    let node = laptop.node().node();
+    let to_runner = to_courier
+        .attenuate(&key, rights(node, &to_courier, scope))
+        .unwrap();
+    let runner = laptop
+        .bus()
+        .register(MemberSpec {
+            credential: Some(MemberCredential {
+                token: to_runner,
+                identity: None,
+            }),
+            ..MemberSpec::worker(id("Runner"), "agent".parse().unwrap())
+        })
+        .unwrap();
+    runner.send(to("#main", "allowed")).await.unwrap();
+
+    let courier = MemberAddress::new(node, id("Courier"));
+    control_plane(&home)
+        .add_rule(PolicyRule::deny(
+            SubjectPattern::Member(courier),
+            pattern("#main"),
+            MeshCap::SEND_A2A,
+        ))
+        .await
+        .unwrap();
+    let reason = refusal(&runner, to("#main", "denied")).await;
+    assert!(reason.contains("denies"), "{reason}");
+    // The rule is about the channel only.
+    lead.begin_turn().unwrap();
+    let receipt = runner.send(to_member(lead.address(), "hi")).await.unwrap();
+    assert_eq!(receipt.undelivered(), None);
 }
 
 #[tokio::test]

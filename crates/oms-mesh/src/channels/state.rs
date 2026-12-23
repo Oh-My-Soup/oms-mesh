@@ -12,17 +12,18 @@ use std::{
 };
 
 use oms_mesh_kernel::{BoundedMailbox, next_sequence};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, watch};
 
 pub(crate) use self::rights::OwnCredential;
 use self::{delivery::Turn, rooms::Channel, waits::ActiveWait};
 pub(super) use self::{
-    delivery::{AutomaticReply, Composed, Incoming, Route},
+    delivery::{AutomaticReply, Composed, Incoming, Route, Runner},
+    rooms::ChannelPlan,
     waits::WaitStart,
 };
 use super::{
     BusEvent, BusMessage, MAILBOX_CAPACITY, MemberEvent, MessageId, SteerNote, TurnOutcome, Unread,
-    handle::HostedEvent, message::same_name,
+    message::same_name,
 };
 use crate::{
     address::{ChannelName, MemberAddress, MemberId, MemberRef, NodeName, NodeRef},
@@ -38,17 +39,27 @@ use crate::{
     token::MeshToken,
 };
 
-/// How often the members of one other node may start turns here within [`WAKE_WINDOW_MS`].
+/// How often the members of one other node may start or steer turns here within
+/// [`WAKE_WINDOW_MS`].
 ///
 /// Two models that keep answering each other across nodes would otherwise never stop.
 const WAKE_BUDGET: usize = 20;
 const WAKE_WINDOW_MS: u64 = 10 * 60 * 1000;
+/// Events for one member that its host has not taken yet.
+const MAX_PENDING_EVENTS: usize = 64;
 
 /// Where a message was written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Origin {
     Local,
     Remote,
+}
+
+/// A member of this node, and no other one that gets its name later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MemberKey {
+    pub(super) id: MemberId,
+    generation: u64,
 }
 
 /// A credential with which a member acts instead of using that of its node.
@@ -121,7 +132,7 @@ struct Unseen {
     message: Arc<BusMessage>,
     /// It asks for a turn. If the member ends its turn without having seen it, a new one starts.
     wakes: bool,
-    /// The remote node whose wake budget the next turn spends.
+    /// The other node whose wake budget pays for that turn. A member of this node pays nothing.
     wake_source: Option<NodeId>,
 }
 
@@ -133,14 +144,26 @@ struct Live {
     /// Messages of channels that the member did not get, because its mailbox was full or its
     /// credential was out of date.
     missed: u64,
-    events: mpsc::Sender<HostedEvent>,
+    /// What the host has to do and has not taken yet. All of it belongs to the current turn, or to
+    /// the next one while the current one ends. An idle member has nothing here.
+    pending: VecDeque<MemberEvent>,
+    /// Tells the host about something in `pending`.
+    news: watch::Sender<()>,
     killed: watch::Sender<Option<Label>>,
     wait: Option<ActiveWait>,
-    turn: Turn,
-    turn_id: Option<u64>,
+    /// The current turn. An idle member has none, and one whose last answers are on their way has
+    /// none any more.
+    turn: Option<Turn>,
     takes_turns: bool,
     answers_automatically: bool,
     credential: Option<Arc<OwnCredential>>,
+}
+
+impl Live {
+    fn push_event(&mut self, event: MemberEvent) {
+        self.pending.push_back(event);
+        self.news.send_replace(());
+    }
 }
 
 #[derive(Debug)]
@@ -165,8 +188,8 @@ pub(super) struct BusState {
     members: BTreeMap<MemberId, LocalMember>,
     remote: BTreeMap<NodeId, RemoteNode>,
     channels: BTreeMap<ChannelName, Channel>,
-    /// Channels that had to make room and are still in the transcript.
-    forgotten_channels: Vec<ChannelName>,
+    /// The mesh has ended, and nobody can take part any more.
+    is_closed: bool,
     /// Whether other nodes want to know what changes here.
     is_connected: bool,
     /// Members whose records other nodes have not received yet.
@@ -212,7 +235,7 @@ impl BusState {
             members: BTreeMap::new(),
             remote: BTreeMap::new(),
             channels: BTreeMap::from([(ChannelName::main(), main)]),
-            forgotten_channels: Vec::new(),
+            is_closed: false,
             is_connected: false,
             changed: BTreeSet::new(),
             wakes: BTreeMap::new(),
@@ -262,10 +285,13 @@ impl BusState {
         &mut self,
         spec: MemberSpec,
         credential: Option<Arc<OwnCredential>>,
-        events: mpsc::Sender<HostedEvent>,
+        news: watch::Sender<()>,
         killed: watch::Sender<Option<Label>>,
         now_ms: u64,
-    ) -> Result<u64, MeshError> {
+    ) -> Result<MemberKey, MeshError> {
+        if self.is_closed {
+            return Err(MeshError::Closed);
+        }
         // Whoever calls somebody by name does not have to know how it is written.
         let namesake = self
             .members
@@ -328,11 +354,11 @@ impl BusState {
             generation,
             mailbox: BoundedMailbox::new(MAILBOX_CAPACITY),
             missed: 0,
-            events,
+            pending: VecDeque::new(),
+            news,
             killed,
             wait: None,
-            turn: Turn::default(),
-            turn_id: None,
+            turn: None,
             takes_turns: spec.takes_turns,
             answers_automatically: spec.answers_automatically,
             credential,
@@ -346,7 +372,7 @@ impl BusState {
             },
         );
         self.note_change(&id);
-        Ok(generation)
+        Ok(MemberKey { id, generation })
     }
 
     fn forget_oldest_ended(&mut self) -> bool {
@@ -383,14 +409,43 @@ impl BusState {
             .ok_or_else(|| MeshError::not_found("member", id))
     }
 
-    pub(super) fn is_current(&self, id: &MemberId, generation: u64) -> bool {
-        self.members
+    /// The member that has a name now.
+    pub(super) fn key(&self, id: &MemberId) -> Result<MemberKey, MeshError> {
+        let member = self
+            .members
             .get(id)
+            .ok_or_else(|| MeshError::not_found("member", id))?;
+        match &member.live {
+            Some(live) => Ok(MemberKey {
+                id: id.clone(),
+                generation: live.generation,
+            }),
+            None => Err(MeshError::NotRunning(id.to_string())),
+        }
+    }
+
+    pub(super) fn is_current(&self, key: &MemberKey) -> bool {
+        self.members
+            .get(&key.id)
             .and_then(|member| member.live.as_ref())
-            .is_some_and(|live| live.generation == generation)
+            .is_some_and(|live| live.generation == key.generation)
+    }
+
+    /// Fails if a member has ended, also if another one has its name by now.
+    pub(super) fn ensure_current(&self, key: &MemberKey) -> Result<(), MeshError> {
+        if self.is_current(key) {
+            Ok(())
+        } else {
+            Err(MeshError::NotRunning(key.id.to_string()))
+        }
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.is_closed
     }
 
     pub(super) fn close(&mut self, now_ms: u64) {
+        self.is_closed = true;
         let members: Vec<_> = self.members.keys().cloned().collect();
         for id in members {
             if let Some(member) = self.members.get_mut(&id) {
@@ -444,21 +499,9 @@ impl BusState {
         Ok(())
     }
 
-    /// Ends a member whose handle was dropped, unless a new member has its name by now. Returns what
-    /// it still owed to others.
-    pub(super) fn deregister(
-        &mut self,
-        id: &MemberId,
-        generation: u64,
-        now_ms: u64,
-    ) -> Vec<AutomaticReply> {
-        if self
-            .live(id)
-            .map_or(true, |(_, live)| live.generation != generation)
-        {
-            return Vec::new();
-        }
-        let owed = self.owed_replies(id, &TurnOutcome::Failed("the member has stopped".into()));
+    /// Ends a member whose handle was dropped. Returns what it still owed to others.
+    pub(super) fn deregister(&mut self, id: &MemberId, now_ms: u64) -> Vec<AutomaticReply> {
+        let owed = self.last_replies(id, &TurnOutcome::Failed("the member has stopped".into()));
         self.end(id, MemberState::Stopped, now_ms);
         owed
     }
@@ -473,7 +516,7 @@ impl BusState {
         let (_, live) = self.live(id)?;
         let outcome = TurnOutcome::Failed(format!("the member was stopped: {reason}"));
         live.killed.send_replace(Some(reason));
-        let owed = self.owed_replies(id, &outcome);
+        let owed = self.last_replies(id, &outcome);
         self.end(id, MemberState::Killed, now_ms);
         Ok(owed)
     }
@@ -487,7 +530,8 @@ impl BusState {
         self.end_hanging_waits(now_ms);
     }
 
-    /// Interrupts a member. An idle one starts a turn with the instruction.
+    /// Interrupts a member. An idle one starts a turn with the instruction, and so does one whose
+    /// turn ends before its host has taken the instruction.
     pub(super) fn steer(
         &mut self,
         id: &MemberId,
@@ -501,37 +545,31 @@ impl BusState {
                 format!("`{id}` is a person and cannot be steered"),
             ));
         }
-        let was_idle = matches!(record.state, MemberState::Idle | MemberState::Parked);
-        if was_idle && note.from.node != self.node && !self.spend_wake(&note.from.node, now_ms) {
-            return Err(MeshError::Busy(
-                "this node has started too many turns here, try again later".into(),
-            ));
+        if live.pending.len() >= MAX_PENDING_EVENTS {
+            return Err(MeshError::Busy(format!("the host of `{id}`")));
         }
-        let turn_id = if was_idle {
-            self.next_number()?
-        } else {
-            self.live(id)?
-                .1
-                .turn_id
-                .ok_or_else(|| MeshError::invalid("turn", format!("`{id}` has no active turn")))?
-        };
+        let is_idle = matches!(record.state, MemberState::Idle | MemberState::Parked);
+        // A turn starts again with each instruction, so one for a working member costs as much.
+        if note.from.node != self.node && !self.spend_wake(&note.from.node, now_ms) {
+            return Err(MeshError::LimitReached {
+                what: "turns for another node in 10 minutes",
+                limit: WAKE_BUDGET,
+            });
+        }
         let (_, live) = self.live(id)?;
-        live.events
-            .try_send(HostedEvent {
-                event: MemberEvent::Steer(note),
-                turn_id,
-            })
-            .map_err(|_| MeshError::Busy(format!("the host of `{id}`")))?;
-        if was_idle {
-            live.turn = Turn::default();
-            live.turn_id = Some(turn_id);
+        live.push_event(MemberEvent::Steer(note));
+        if is_idle {
+            live.turn = Some(Turn::new(Runner::Nobody));
             self.set_state(id, MemberState::Working, None, now_ms);
         }
         Ok(())
     }
 
-    /// Whether `ancestor` started `id`, directly or through other members of this node.
-    pub(super) fn descends_from(&self, id: &MemberId, ancestor: &MemberAddress) -> bool {
+    /// Whether `actor` may steer and end a member of this node: if it has started the member,
+    /// directly or through others. The main agent and the operator of a node may do so for all
+    /// members of their node.
+    pub(super) fn is_controlled_by(&self, id: &MemberId, actor: &MemberAddress) -> bool {
+        let leads = [MemberId::main(), MemberId::operator()].contains(&actor.member);
         let mut next = self
             .record(id)
             .ok()
@@ -539,7 +577,9 @@ impl BusState {
         // Each step moves to a member that existed earlier, but names can be used again.
         for _ in 0..self.members.len() {
             match next {
-                Some(address) if address == *ancestor => return true,
+                Some(address) if address == *actor || (leads && address.node == actor.node) => {
+                    return true;
+                }
                 Some(address) if address.node == self.node => {
                     next = self
                         .record(&address.member)

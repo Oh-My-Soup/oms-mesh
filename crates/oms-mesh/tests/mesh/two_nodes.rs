@@ -3,19 +3,58 @@
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use oms_mesh::{
+    address::{MemberAddress, MemberId, MemberRef},
     caps::MeshCap,
-    channels::{DeliveryOutcome, RemoteDelivery, SpawnRequest, TurnOutcome, WaitRequest},
+    channels::{
+        ChannelBus, DeliveryOutcome, MemberSpec, RemoteDelivery, SpawnRequest, TurnOutcome,
+        WaitRequest,
+    },
     error::MeshError,
     joined::{JoinConfig, JoinedMesh},
+    one::MeshOne,
     roster::MemberState,
 };
 
 use crate::support::{
-    SOON, agent, allow, bodies, home, invite, join_as_peer, join_config, next_turn, sees, shout,
-    soon, state_of, stays_quiet, to, to_member, until,
+    agent, allow, bodies, home, invite, join_as_peer, join_config, join_with, next_turn, sees,
+    shout, soon, state_of, stays_quiet, to, to_member, until,
 };
 
 const WAIT: Duration = Duration::from_secs(5);
+
+/// A node with the name `server` that runs workers.
+async fn join_as_server(home: &MeshOne) -> JoinedMesh {
+    let grants = [("*", MeshCap::worker())];
+    join_with(JoinConfig {
+        host: Some(shout()),
+        ..join_config(home, invite(home, "server", &grants).await)
+    })
+    .await
+}
+
+fn scout_on_the_server() -> SpawnRequest {
+    SpawnRequest {
+        member: "server/Scout".parse().unwrap(),
+        role: "scout".parse().unwrap(),
+        model: None,
+        task: "measure".parse().unwrap(),
+        channels: BTreeSet::new(),
+        capabilities: MeshCap::worker(),
+    }
+}
+
+/// Starts a worker as soon as the policy that every node has received allows it.
+async fn spawn_when_allowed(bus: &ChannelBus, by: &MemberId) -> MemberAddress {
+    let spawned = soon("the new rule", async {
+        loop {
+            match bus.spawn(by, scout_on_the_server()).await {
+                Err(MeshError::Remote { .. }) => tokio::time::sleep(Duration::from_millis(5)).await,
+                other => return other,
+            }
+        }
+    });
+    spawned.await.unwrap()
+}
 
 /// Both nodes connect to the router and accept no connections themselves, as behind a NAT.
 #[tokio::test]
@@ -269,46 +308,72 @@ async fn a_wait_ends_when_the_node_of_the_awaited_member_leaves() {
     assert!(matches!(ended, Err(MeshError::NotRunning(_))), "{ended:?}");
 }
 
+/// The user of a node can stop what an agent there has started elsewhere, also after its end.
+#[tokio::test]
+async fn an_operator_controls_the_workers_of_the_own_node_on_another_one() {
+    let home = home().await;
+    let (laptop, desk) = (
+        join_as_peer(&home, "laptop").await,
+        join_as_peer(&home, "desk").await,
+    );
+    let server = join_as_server(&home).await;
+    let anchor = agent(server.bus(), "Anchor");
+    let everybody = format!("agent://{}/*", server.node().node().to_hex());
+    for node in [&desk, &laptop] {
+        sees(node.bus(), anchor.address()).await;
+        allow(&home, Some(node), &everybody, MeshCap::SPAWN_WORKER).await;
+    }
+    let operator = |bus: &ChannelBus| bus.register(MemberSpec::operator()).unwrap();
+    let (user, stranger) = (operator(laptop.bus()), operator(desk.bus()));
+    let (lead, other) = (agent(laptop.bus(), "Lead"), agent(laptop.bus(), "Other"));
+    let spawned = spawn_when_allowed(laptop.bus(), lead.id()).await;
+    next_turn(&lead).await;
+    drop(lead);
+
+    let target: MemberRef = spawned.clone().into();
+    for (bus, by) in [(laptop.bus(), &other), (desk.bus(), &stranger)] {
+        let refused = soon("the new rule", async {
+            loop {
+                let killed = bus.kill(by.id(), &target, "mine now".parse().unwrap());
+                let error = killed.await.unwrap_err().to_string();
+                if !error.contains("no policy rule") {
+                    return error;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let error = refused.await;
+        assert!(error.contains("may not control"), "{error}");
+    }
+
+    let bus = laptop.bus();
+    bus.steer(user.id(), &target, "measure again".parse().unwrap())
+        .await
+        .unwrap();
+    bus.kill(user.id(), &target, "enough".parse().unwrap())
+        .await
+        .unwrap();
+    until("the end of the worker", || {
+        state_of(server.bus(), &spawned) == Some(MemberState::Killed)
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_worker_on_another_node_reports_to_whoever_started_it() {
     let home = home().await;
     let laptop = join_as_peer(&home, "laptop").await;
-    let config = JoinConfig {
-        host: Some(shout()),
-        ..join_config(
-            &home,
-            invite(&home, "server", &[("*", MeshCap::worker())]).await,
-        )
-    };
-    let server = JoinedMesh::start(config).await.unwrap();
-    server.node().connected(SOON).await.unwrap();
+    let server = join_as_server(&home).await;
     let anchor = agent(server.bus(), "Anchor");
     sees(laptop.bus(), anchor.address()).await;
     let lead = agent(laptop.bus(), "Lead");
 
-    let request = || SpawnRequest {
-        member: "server/Scout".parse().unwrap(),
-        role: "scout".parse().unwrap(),
-        model: None,
-        task: "measure".parse().unwrap(),
-        channels: BTreeSet::new(),
-        capabilities: MeshCap::worker(),
-    };
-    let refused = laptop.bus().spawn(lead.id(), request()).await;
+    let refused = laptop.bus().spawn(lead.id(), scout_on_the_server()).await;
     assert!(refused.unwrap_err().to_string().contains("no policy rule"));
 
     let everybody = format!("agent://{}/*", server.node().node().to_hex());
     allow(&home, Some(&laptop), &everybody, MeshCap::SPAWN_WORKER).await;
-    let spawned = soon("the new rule", async {
-        loop {
-            match laptop.bus().spawn(lead.id(), request()).await {
-                Err(MeshError::Remote { .. }) => tokio::time::sleep(Duration::from_millis(5)).await,
-                other => return other,
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let spawned = spawn_when_allowed(laptop.bus(), lead.id()).await;
     assert_eq!(spawned.node, server.node().node());
     let turn = next_turn(&lead).await;
     assert_eq!(bodies(&turn), ["MEASURE"]);

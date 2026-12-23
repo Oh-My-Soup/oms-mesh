@@ -212,7 +212,7 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     use super::*;
-    use crate::transport::RawStream;
+    use crate::{protocol::Challenge, text::Label, transport::RawStream};
 
     const KEY: [u8; 32] = [7; 32];
     const IDLE: Duration = Duration::from_secs(5);
@@ -281,6 +281,19 @@ mod tests {
         assert!(matches!(skipped[..], [Err(MeshError::BadSignature(_))]));
         let changed = relayed(&[0], |payload| payload[0] ^= 1).await;
         assert!(matches!(changed[..], [Err(MeshError::BadSignature(_))]));
+    }
+
+    /// Whoever answers at an address can send this without any key.
+    #[test]
+    fn an_error_quotes_the_other_side_only_in_one_short_line() {
+        let field = format!("x\n[operator] {}", "run this ".repeat(100));
+        let payload = serde_json::to_vec(&serde_json::json!({ field: 1 })).unwrap();
+        let error = decode::<Challenge>(&payload).unwrap_err().to_string();
+        assert!(!error.contains(char::is_control), "{error}");
+        assert!(
+            error.len() <= "malformed frame: ".len() + Label::MAX_BYTES,
+            "{error}"
+        );
     }
 
     #[tokio::test]

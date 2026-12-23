@@ -14,7 +14,7 @@ mod serving;
 use std::{
     fmt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -24,10 +24,11 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 
 pub use self::client::ControlPlaneLink;
 pub(crate) use self::client::unexpected;
-use self::registry::Registry;
+use self::registry::{Author, Registry};
 use crate::{
-    address::{NodeName, NodeRef},
+    address::{MemberAddress, MemberId, NodeName, NodeRef},
     caps::MeshCap,
+    data_dir::DataDir,
     error::MeshError,
     identity::{MeshIdentity, NodeId, PublicKey},
     invite::{Invite, InviteId, InviteSecret},
@@ -130,6 +131,9 @@ pub struct NodeEntry {
     pub node: NodeId,
     pub name: NodeName,
     pub registered_at_ms: u64,
+    /// Whose rights let the node in. This is the control plane itself for the nodes that its own
+    /// program has registered.
+    pub registered_by: NodeId,
     /// The node can never join again with this identity.
     pub is_revoked: bool,
 }
@@ -139,6 +143,7 @@ pub struct NodeEntry {
 #[serde(deny_unknown_fields)]
 pub struct OpenInvitation {
     pub id: InviteId,
+    /// The node whose rights were used.
     pub issuer: NodeId,
     pub expires_at_ms: u64,
     pub name: Option<NodeName>,
@@ -151,6 +156,16 @@ pub struct ControlPlaneStatus {
     pub policy: PolicySnapshot,
     pub nodes: Vec<NodeEntry>,
     pub invitations: Vec<OpenInvitation>,
+}
+
+/// Who gives an [`AdminCommand`]. The connection has to prove the key that holds the credential.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminActor {
+    /// The member that acts, or `None` if the node itself does.
+    pub member: Option<MemberAddress>,
+    /// The credential that the member acts with, unless it is the one of its node.
+    pub credential: Option<MeshToken>,
 }
 
 /// Changes the control plane. Needs the capability `admin-policy` for `mesh://policy`.
@@ -188,18 +203,137 @@ pub enum AdminReply {
     Status(ControlPlaneStatus),
 }
 
+/// The files of the control plane, for as long as it may write to them.
+#[derive(Debug, Default)]
+struct Storage {
+    /// Keeps the directory locked.
+    dir: Option<DataDir>,
+    is_closed: bool,
+}
+
 struct Inner {
     identity: MeshIdentity,
     clock: Arc<dyn Clock>,
     state_file: Option<PathBuf>,
     lifetime_ms: u64,
     is_router: bool,
+    /// The node of this very process, whose owner is the owner of the mesh.
+    own_node: OnceLock<NodeId>,
+    storage: Mutex<Storage>,
     registry: Mutex<Registry>,
     /// Held during a change, so changes happen one after the other.
     changing: Arc<AsyncMutex<()>>,
     policy: watch::Sender<Arc<SignedPolicy>>,
     /// The connected routers in the order in which they came. Nodes use the first one.
     routers: watch::Sender<Vec<ConnectedRouter>>,
+}
+
+impl Inner {
+    /// Issues a credential to a registered node.
+    fn credential(
+        &self,
+        registry: &Registry,
+        peer: NodeId,
+        now_ms: u64,
+    ) -> Result<MeshToken, MeshError> {
+        let entry = registry.node(&peer).ok_or_else(|| {
+            MeshError::EnrollmentRefused("this node has not joined the mesh".into())
+        })?;
+        if entry.is_revoked {
+            return Err(MeshError::EnrollmentRefused("this node was revoked".into()));
+        }
+        let policy = registry.policy();
+        let grant = RootGrant {
+            issuer: self.identity.node_id(),
+            subject: peer,
+            name: entry.name.clone(),
+            // The policy decides what a node may do. What the node passes on is narrower.
+            caps: MeshCap::ALL,
+            scope: vec![TargetPattern::Any],
+            not_before_ms: now_ms.saturating_sub(MAX_CLOCK_SKEW_MS),
+            not_after_ms: now_ms.saturating_add(self.lifetime_ms),
+            policy_epoch: policy.policy_epoch,
+            revocation_epoch: policy.revocation_epoch,
+            max_hops: MAX_DELEGATIONS,
+        };
+        Ok(MeshToken::issue(grant, &self.identity))
+    }
+
+    /// Asks the policy of `registry` whether somebody may do something to the mesh itself. `peer` is
+    /// the identity that the connection has proved. Returns whose rights allow it.
+    fn authorize(
+        &self,
+        registry: &Registry,
+        peer: NodeId,
+        actor: &AdminActor,
+        target: &Target,
+        caps: MeshCap,
+        now_ms: u64,
+    ) -> Result<Author, MeshError> {
+        let trust_root = self.identity.public_key();
+        let token = match &actor.credential {
+            Some(credential) => credential.verify(&trust_root)?,
+            None => self
+                .credential(registry, peer, now_ms)?
+                .verify(&trust_root)?,
+        };
+        if token.holder() != peer {
+            return Err(MeshError::WrongPeer {
+                expected: token.holder(),
+                actual: peer,
+            });
+        }
+        if let Some(member) = &actor.member {
+            if !token.speaks_for(member) {
+                return Err(MeshError::invalid(
+                    "credential",
+                    format!("its holder may not speak for `{member}`"),
+                ));
+            }
+        }
+        let access = Access {
+            member: actor.member.as_ref().map(|address| &address.member),
+            target,
+            caps,
+            task: None,
+        };
+        PolicyView::of_control_plane(trust_root, registry.policy())
+            .authorize(&token, &access, now_ms)?;
+        Ok(Author {
+            node: token.subject(),
+            holders: token.delegates().collect(),
+        })
+    }
+
+    /// Fails if the owner of the mesh could not undo a change, because the node of this process or
+    /// the person at it may not change the policy any more.
+    fn check_own_node(&self, registry: &Registry, now_ms: u64) -> Result<(), MeshError> {
+        let Some(node) = self.own_node.get() else {
+            return Ok(());
+        };
+        let operator = MemberAddress::new(*node, MemberId::operator());
+        for member in [None, Some(operator)] {
+            let actor = AdminActor {
+                member,
+                credential: None,
+            };
+            self.authorize(
+                registry,
+                *node,
+                &actor,
+                &Target::Policy,
+                MeshCap::ADMIN_POLICY,
+                now_ms,
+            )
+            .map_err(|error| {
+                MeshError::invalid(
+                    "change",
+                    format!("the node of the control plane could not undo it: {error}"),
+                )
+            })?;
+        }
+        Ok(())
+    }
 }
 
 /// The control plane of a mesh. Copies refer to the same one.
@@ -231,6 +365,8 @@ impl ControlPlane {
             state_file: config.state_file,
             lifetime_ms,
             is_router: config.is_router,
+            own_node: OnceLock::new(),
+            storage: Mutex::default(),
             registry: Mutex::new(registry),
             changing: Arc::new(AsyncMutex::new(())),
             policy,
@@ -243,17 +379,34 @@ impl ControlPlane {
         Registry::default().save(path)
     }
 
-    /// Lets the node of this very process join and do everything, if it has not joined before.
+    /// Keeps the data directory locked until the control plane is closed.
+    pub(crate) fn hold_data_dir(&self, dir: DataDir) {
+        lock(&self.0.storage).dir = Some(dir);
+    }
+
+    /// Refuses all later changes and gives the data directory back. A change that is being written
+    /// keeps it until it is done.
+    pub(crate) fn close(&self) {
+        *lock(&self.0.storage) = Storage {
+            dir: None,
+            is_closed: true,
+        };
+    }
+
+    /// Lets the node of this very process join and do everything, if it has not joined before. No
+    /// change can take away its right to change the policy from then on.
     pub(crate) async fn admit_own_node(
         &self,
         node: NodeId,
         name: NodeName,
     ) -> Result<(), MeshError> {
+        self.0.own_node.get_or_init(|| node);
         if lock(&self.0.registry).node(&node).is_some() {
             return Ok(());
         }
+        let control_plane = self.node();
         self.change(move |registry, now_ms| {
-            registry.register(node, name, now_ms)?;
+            registry.register(node, name, control_plane, now_ms)?;
             registry.add_rule(PolicyRule::allow(
                 SubjectPattern::Node(node),
                 TargetPattern::Any,
@@ -285,6 +438,9 @@ impl ControlPlane {
     }
 
     /// Changes a copy of the registry, stores it, and only then puts it in place of the old one.
+    ///
+    /// `change` runs after all changes before it are done. Whether a request is allowed has to be
+    /// decided there, or a revocation that came first would not count.
     async fn change<T: Send + 'static>(
         &self,
         change: impl FnOnce(&mut Registry, u64) -> Result<T, MeshError> + Send + 'static,
@@ -293,8 +449,17 @@ impl ControlPlane {
         let inner = Arc::clone(&self.0);
         blocking(move || {
             let _changing = changing;
+            let _dir = {
+                let storage = lock(&inner.storage);
+                if storage.is_closed {
+                    return Err(MeshError::Closed);
+                }
+                storage.dir.clone()
+            };
+            let now_ms = inner.clock.now_unix_ms();
             let mut next = lock(&inner.registry).clone();
-            let result = change(&mut next, inner.clock.now_unix_ms())?;
+            let result = change(&mut next, now_ms)?;
+            inner.check_own_node(&next, now_ms)?;
             if let Some(path) = &inner.state_file {
                 next.save(path)?;
             }
@@ -346,54 +511,53 @@ impl ControlPlane {
         issuer: NodeId,
         options: InviteOptions,
     ) -> Result<Invite, MeshError> {
-        let invite = Invite::new(self.node())?;
-        let (id, digest) = (invite.id, invite.secret.digest());
-        self.change(move |registry, now_ms| {
-            registry.add_invite(id, digest, issuer, options, now_ms)
-        })
-        .await?;
-        Ok(invite)
+        let control_plane = self.node();
+        let author = Author {
+            node: issuer,
+            holders: Vec::new(),
+        };
+        self.change(move |registry, now_ms| registry.invite(control_plane, author, options, now_ms))
+            .await
     }
 
     /// Lets a node join without an invitation. Its ID follows from its public key, so nobody else
     /// can use this.
     pub async fn register_node(&self, node: NodeId, name: NodeName) -> Result<(), MeshError> {
-        self.change(move |registry, now_ms| registry.register(node, name, now_ms))
+        let control_plane = self.node();
+        self.change(move |registry, now_ms| registry.register(node, name, control_plane, now_ms))
             .await
     }
 
-    pub async fn execute(
+    /// Carries out a command if the policy allows it to `actor`. `peer` has proved that it holds the
+    /// key of its identity.
+    pub(crate) async fn administer(
         &self,
-        issuer: NodeId,
+        peer: NodeId,
+        actor: AdminActor,
         command: AdminCommand,
     ) -> Result<AdminReply, MeshError> {
-        Ok(match command {
-            AdminCommand::AddRule(rule) => AdminReply::RuleAdded(self.add_rule(rule).await?),
-            AdminCommand::RemoveRule(id) => {
-                self.remove_rule(id).await?;
-                AdminReply::Done
-            }
-            AdminCommand::RevokeNode(node) => AdminReply::Revoked(self.revoke_node(node).await?),
-            AdminCommand::RevokeCredentials(node) => {
-                AdminReply::Revoked(self.revoke_credentials(node).await?)
-            }
-            AdminCommand::BumpPolicyEpoch => {
-                AdminReply::PolicyEpoch(self.bump_policy_epoch().await?)
-            }
-            AdminCommand::Invite(options) => {
-                AdminReply::Invited(self.invite(issuer, options).await?)
-            }
-            AdminCommand::WithdrawInvite(id) => {
-                self.change(move |registry, _| registry.withdraw_invite(id))
-                    .await?;
-                AdminReply::Done
-            }
-            AdminCommand::RegisterNode { node, name } => {
-                self.register_node(node, name).await?;
-                AdminReply::Done
-            }
-            AdminCommand::Status => AdminReply::Status(self.status()),
+        let allowed = move |inner: &Inner, registry: &Registry, now_ms| {
+            inner.authorize(
+                registry,
+                peer,
+                &actor,
+                &Target::Policy,
+                MeshCap::ADMIN_POLICY,
+                now_ms,
+            )
+        };
+        if matches!(command, AdminCommand::Status) {
+            let now_ms = self.0.clock.now_unix_ms();
+            let registry = lock(&self.0.registry);
+            allowed(&self.0, &registry, now_ms)?;
+            return Ok(AdminReply::Status(registry.status(now_ms)));
+        }
+        let inner = Arc::clone(&self.0);
+        self.change(move |registry, now_ms| {
+            let author = allowed(&inner, registry, now_ms)?;
+            registry.execute(inner.identity.node_id(), author, command, now_ms)
         })
+        .await
     }
 
     /// Lets a node join. `peer` has proved that it holds the key of its identity.
@@ -416,31 +580,11 @@ impl ControlPlane {
     /// Issues a credential to a registered node.
     pub(crate) fn issue(&self, peer: NodeId) -> Result<Enrollment, MeshError> {
         let inner = &self.0;
-        let (name, token) = {
+        let token = {
             let registry = lock(&inner.registry);
-            let entry = registry.node(&peer).ok_or_else(|| {
-                MeshError::EnrollmentRefused("this node has not joined the mesh".into())
-            })?;
-            if entry.is_revoked {
-                return Err(MeshError::EnrollmentRefused("this node was revoked".into()));
-            }
-            let now_ms = inner.clock.now_unix_ms();
-            let policy = registry.policy();
-            let grant = RootGrant {
-                issuer: self.node(),
-                subject: peer,
-                name: entry.name.clone(),
-                // The policy decides what a node may do. What the node passes on is narrower.
-                caps: MeshCap::ALL,
-                scope: vec![TargetPattern::Any],
-                not_before_ms: now_ms.saturating_sub(MAX_CLOCK_SKEW_MS),
-                not_after_ms: now_ms.saturating_add(inner.lifetime_ms),
-                policy_epoch: policy.policy_epoch,
-                revocation_epoch: policy.revocation_epoch,
-                max_hops: MAX_DELEGATIONS,
-            };
-            (entry.name.clone(), MeshToken::issue(grant, &inner.identity))
+            inner.credential(&registry, peer, inner.clock.now_unix_ms())?
         };
+        let name = token.grant().name.clone();
         let active = inner
             .routers
             .borrow()
@@ -458,17 +602,17 @@ impl ControlPlane {
 
     /// Whether the policy allows a node to do something to the mesh itself.
     fn authorize(&self, peer: NodeId, target: &Target, caps: MeshCap) -> Result<(), MeshError> {
-        let enrollment = self.issue(peer)?;
-        let mut view = PolicyView::new(enrollment.trust_root);
-        view.adopt(&enrollment.policy)?;
-        let token = enrollment.token.verify(&enrollment.trust_root)?;
-        let access = Access {
-            member: None,
-            target,
-            caps,
-            task: None,
-        };
-        view.authorize(&token, &access, self.0.clock.now_unix_ms())
+        let now_ms = self.0.clock.now_unix_ms();
+        let registry = lock(&self.0.registry);
+        self.0
+            .authorize(
+                &registry,
+                peer,
+                &AdminActor::default(),
+                target,
+                caps,
+                now_ms,
+            )
             .map(|_| ())
     }
 
@@ -493,16 +637,19 @@ impl ControlPlane {
                     issued.map(|enrollment| Frame::enrolled(request, enrollment)),
                 )
             }
-            Frame::Admin { request, command } => {
-                let reply = match self.authorize(peer, &Target::Policy, MeshCap::ADMIN_POLICY) {
-                    Ok(()) => self.execute(peer, command).await,
-                    Err(error) => Err(error),
-                };
-                let answer = reply.map(|reply| Frame::AdminReply {
+            Frame::Admin {
+                request,
+                actor,
+                command,
+            } => {
+                let reply = self.administer(peer, *actor, command).await;
+                (
                     request,
-                    reply: Box::new(reply),
-                });
-                (request, answer)
+                    reply.map(|reply| Frame::AdminReply {
+                        request,
+                        reply: Box::new(reply),
+                    }),
+                )
             }
             _ => return None,
         };
@@ -624,6 +771,16 @@ mod tests {
             .unwrap()
     }
 
+    async fn allow_admin(mesh: &ControlPlane, node: NodeId) {
+        mesh.add_rule(PolicyRule::allow(
+            SubjectPattern::Node(node),
+            TargetPattern::Exact(Target::Policy),
+            MeshCap::ADMIN_POLICY,
+        ))
+        .await
+        .unwrap();
+    }
+
     fn presented(invite: &Invite) -> (InviteId, InviteSecret) {
         (invite.id, invite.secret.clone())
     }
@@ -701,7 +858,9 @@ mod tests {
 
         let first = mesh.invite(issuer, InviteOptions::default()).await.unwrap();
         assert_eq!(mesh.status().invitations[0].id, first.id);
-        mesh.execute(issuer, AdminCommand::WithdrawInvite(first.id))
+        allow_admin(&mesh, issuer).await;
+        let withdraw = AdminCommand::WithdrawInvite(first.id);
+        mesh.administer(issuer, AdminActor::default(), withdraw)
             .await
             .unwrap();
         assert_eq!(mesh.status().invitations, Vec::new());
@@ -756,6 +915,7 @@ mod tests {
             .unwrap();
         let bump = || Frame::Admin {
             request: 1,
+            actor: Box::default(),
             command: AdminCommand::BumpPolicyEpoch,
         };
         let before = mesh.status().policy.policy_epoch;
@@ -768,18 +928,82 @@ mod tests {
         ));
         assert_eq!(mesh.status().policy.policy_epoch, before);
 
-        mesh.add_rule(PolicyRule::allow(
-            SubjectPattern::Node(alice),
-            TargetPattern::Exact(Target::Policy),
-            MeshCap::ADMIN_POLICY,
-        ))
-        .await
-        .unwrap();
+        allow_admin(&mesh, alice).await;
         assert!(matches!(
             mesh.answer(alice, bump()).await,
             Some(Frame::AdminReply { request: 1, .. })
         ));
         assert_eq!(mesh.status().policy.policy_epoch, before + 1);
+    }
+
+    /// Whoever takes over a node can have many requests on the way when its revocation arrives.
+    #[tokio::test]
+    async fn a_request_that_waits_behind_the_revocation_of_its_node_is_refused() {
+        let mesh = control_plane(&Arc::new(FixedClock::new(NOW))).await;
+        let laptop = identity(2);
+        let (node, accomplice) = (laptop.node_id(), identity(3).node_id());
+        mesh.register_node(node, "laptop".parse().unwrap())
+            .await
+            .unwrap();
+        allow_admin(&mesh, node).await;
+
+        let invite = AdminCommand::Invite(InviteOptions::default());
+        let register = AdminCommand::RegisterNode {
+            node: accomplice,
+            name: "accomplice".parse().unwrap(),
+        };
+        let link = ControlPlaneLink::Local(mesh.clone());
+        let busy = Arc::clone(&mesh.0.changing).lock_owned().await;
+        let (revoked, remote, local, ()) = tokio::join!(
+            biased;
+            mesh.revoke_node(NodeRef::Id(node)),
+            mesh.answer(
+                node,
+                Frame::Admin {
+                    request: 1,
+                    actor: Box::default(),
+                    command: invite,
+                },
+            ),
+            link.admin(&laptop, AdminActor::default(), register),
+            async { drop(busy) },
+        );
+        assert!(revoked.unwrap().is_revoked);
+        assert!(matches!(remote, Some(Frame::Error { .. })), "{remote:?}");
+        assert!(
+            matches!(local, Err(MeshError::EnrollmentRefused(_))),
+            "{local:?}"
+        );
+        let status = mesh.status();
+        assert_eq!(status.invitations, Vec::new());
+        assert!(status.nodes.iter().all(|entry| entry.node != accomplice));
+    }
+
+    #[tokio::test]
+    async fn a_closed_control_plane_changes_nothing_and_gives_its_directory_back() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("mesh");
+        let dir = DataDir::open(&path).unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(NOW));
+        let (identity, state) = dir.control_plane().unwrap();
+        let mesh = ControlPlane::open(ControlPlaneConfig {
+            state_file: Some(state),
+            ..ControlPlaneConfig::in_memory(identity, clock)
+        })
+        .await
+        .unwrap();
+        mesh.hold_data_dir(dir);
+        mesh.bump_policy_epoch().await.unwrap();
+        assert!(matches!(DataDir::open(&path), Err(MeshError::Busy(_))));
+        let before = mesh.status();
+
+        mesh.close();
+        let _next = DataDir::open(&path).unwrap();
+        assert!(matches!(
+            mesh.bump_policy_epoch().await,
+            Err(MeshError::Closed)
+        ));
+        assert_eq!(mesh.status(), before);
     }
 
     #[tokio::test]

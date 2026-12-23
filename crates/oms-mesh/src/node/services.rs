@@ -270,7 +270,7 @@ impl MeshNode {
         let ticket = self
             .inner
             .bus
-            .relay(by, to, EnvelopeBody::InvokeService(call))?;
+            .relay_for(by, to, EnvelopeBody::InvokeService(call))?;
         match ticket.outcome().await? {
             Some(ReplyBody::ServiceResponse(response)) => Ok(response),
             _ => Err(MeshError::malformed("reply", "it does not fit the request")),
@@ -331,5 +331,253 @@ impl State {
             })?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_mesh_kernel::MeshKernelError;
+    use oms_sdk::SystemClock;
+    use tokio::time::Duration;
+
+    use super::*;
+    use crate::{
+        channels::MemberSpec,
+        error::ErrorCode,
+        identity::{MeshIdentity, NodeId},
+        node::{
+            RouterChoice,
+            test_mesh::{TestMesh, identity},
+        },
+        policy::{PolicyRule, SubjectPattern},
+        protocol::{
+            Attached, Connection, EnvelopeHeader, IDLE_DEADLINE, RelayReply, RouterAddress, accept,
+        },
+        token::MeshToken,
+        transport::{Endpoint, MeshListener},
+    };
+
+    const NAME: &str = "svc://files";
+    const SOON: Duration = Duration::from_secs(30);
+
+    /// A router that may relay, but answers as each test likes.
+    struct BadRouter {
+        mesh: TestMesh,
+        identity: MeshIdentity,
+        client: MeshIdentity,
+        /// The only node that may expose the service.
+        server: MeshIdentity,
+        bystander: MeshIdentity,
+        listener: MeshListener,
+        endpoint: Endpoint,
+    }
+
+    impl BadRouter {
+        async fn start() -> Self {
+            let [router, client, server, bystander] = [2, 3, 4, 5].map(identity);
+            let rule = |node: &MeshIdentity, target: &str, caps| {
+                let subject = SubjectPattern::Node(node.node_id());
+                PolicyRule::allow(subject, target.parse().unwrap(), caps)
+            };
+            let mesh = TestMesh::start(
+                Arc::new(SystemClock),
+                &[
+                    (&router, "router"),
+                    (&client, "client"),
+                    (&server, "server"),
+                    (&bystander, "bystander"),
+                ],
+                vec![
+                    rule(&router, "mesh://relay", MeshCap::ROUTE_RELAY),
+                    rule(&client, "*", MeshCap::DISCOVER | MeshCap::INVOKE_TOOL),
+                    rule(&server, NAME, MeshCap::EXPOSE_SERVICE),
+                ],
+            )
+            .await;
+            let listener = MeshListener::bind(&Endpoint::Tcp("127.0.0.1:0".into()))
+                .await
+                .unwrap();
+            Self {
+                mesh,
+                identity: router,
+                client,
+                server,
+                bystander,
+                endpoint: listener.endpoint().unwrap(),
+                listener,
+            }
+        }
+
+        /// Takes the next node in that stays connected.
+        async fn take_in(&mut self) -> Connection {
+            loop {
+                let stream = self.listener.accept().await.unwrap();
+                let Ok(mut connection) = accept(stream, &self.identity).await else {
+                    continue;
+                };
+                let Ok(Some(Frame::Attach { request, .. })) =
+                    connection.reader.receive(IDLE_DEADLINE).await
+                else {
+                    continue;
+                };
+                let attached = Attached {
+                    credential: Some(self.mesh.token_of(&self.identity)),
+                    channels: Vec::new(),
+                };
+                let answer = Frame::Attached {
+                    request,
+                    attached: Box::new(attached),
+                };
+                connection.writer.send(&answer).await.unwrap();
+                return connection;
+            }
+        }
+
+        /// Lets the client call a service. This router says that `provider` offers it, and gives
+        /// `answer` to each call. Also returns how many calls came.
+        async fn call(
+            &mut self,
+            provider: NodeId,
+            answer: impl Fn(&EnvelopeHeader) -> Frame,
+        ) -> (Result<ServiceResponse, MeshError>, usize) {
+            let choice = RouterChoice::Fixed(RouterAddress {
+                node: self.identity.node_id(),
+                endpoint: self.endpoint.clone(),
+            });
+            let node = self.mesh.node(&self.client, choice).await;
+            let user = node
+                .bus()
+                .register(MemberSpec {
+                    capabilities: MeshCap::ALL,
+                    ..MemberSpec::worker("User".parse().unwrap(), Label::default())
+                })
+                .unwrap();
+            let mut connection = timeout(SOON, self.take_in()).await.unwrap();
+            node.connected(SOON).await.unwrap();
+
+            let name: ServiceName = NAME.parse().unwrap();
+            let mut calls = 0_usize;
+            let routing = async {
+                while let Ok(Some(frame)) = connection.reader.receive(IDLE_DEADLINE).await {
+                    let answer = match frame {
+                        Frame::DiscoverServices { request, .. } => Frame::Services {
+                            request,
+                            services: vec![ServiceRecord {
+                                name: name.clone(),
+                                node: provider,
+                                description: Label::default(),
+                            }],
+                            is_complete: true,
+                        },
+                        Frame::RelayEnvelope(envelope)
+                            if matches!(envelope.header.to, EnvelopeTarget::Service { .. }) =>
+                        {
+                            calls = calls.saturating_add(1);
+                            answer(&envelope.header)
+                        }
+                        _ => continue,
+                    };
+                    if connection.writer.send(&answer).await.is_err() {
+                        break;
+                    }
+                }
+                // The node has ended the connection, and the call ends with it.
+                std::future::pending::<Result<ServiceResponse, MeshError>>().await
+            };
+            let calling = node.call(user.id(), None, &name, "list".parse().unwrap(), Value::Null);
+            let result = timeout(SOON, async {
+                tokio::select! {
+                    result = calling => result,
+                    result = routing => result,
+                }
+            })
+            .await
+            .unwrap();
+            (result, calls)
+        }
+    }
+
+    fn signed(
+        header: &EnvelopeHeader,
+        token: &MeshToken,
+        body: &ReplyBody,
+        signer: &MeshIdentity,
+    ) -> Frame {
+        let reply = RelayReply::seal(header.id(), token.clone(), body, signer).unwrap();
+        Frame::RelayReply(Box::new(reply))
+    }
+
+    #[tokio::test]
+    async fn a_router_cannot_invent_a_service_and_answer_for_it() {
+        let mut router = BadRouter::start().await;
+        let (server, bystander) = (router.server.clone(), router.bystander.clone());
+        let token = router.mesh.token_of(&server);
+        let answer = ReplyBody::ServiceResponse(ServiceResponse::Result("a letter".into()));
+
+        // Without a credential of its own, the best that a new key can show is a stolen one.
+        let made_up = identity(9);
+        let (result, calls) = router
+            .call(made_up.node_id(), |header| {
+                signed(header, &token, &answer, &made_up)
+            })
+            .await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(calls, 1);
+
+        // This one is part of the mesh, but it may not offer the service.
+        let foreign = router.mesh.token_of(&bystander);
+        let (result, _) = router
+            .call(bystander.node_id(), |header| {
+                signed(header, &foreign, &answer, &bystander)
+            })
+            .await;
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("not allowed to expose-service"), "{error}");
+
+        let good = |header: &EnvelopeHeader| signed(header, &token, &answer, &server);
+        let (result, _) = router.call(server.node_id(), good).await;
+        assert_eq!(result.unwrap(), ServiceResponse::Result("a letter".into()));
+
+        router
+            .mesh
+            .control_plane
+            .revoke_node(NodeRef::Id(server.node_id()))
+            .await
+            .unwrap();
+        let (result, _) = router.call(server.node_id(), good).await;
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("revoked"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_call_is_not_repeated_if_it_may_have_been_carried_out() {
+        let mut router = BadRouter::start().await;
+        let server = router.server.clone();
+        // The server can have the call already when the router says this, and nobody signs it.
+        let outdated = MeshError::Credential(MeshKernelError::StalePolicyEpoch);
+        let (result, calls) = router
+            .call(server.node_id(), |header| {
+                Frame::error(Some(header.seq), &outdated)
+            })
+            .await;
+        assert_eq!(result.unwrap_err().code(), ErrorCode::StaleCredential);
+        assert_eq!(calls, 1);
+
+        // Nobody accepts the first attempt, which names no run of the server. The second one can
+        // have arrived before the server started again.
+        let token = router.mesh.token_of(&server);
+        let (result, calls) = router
+            .call(server.node_id(), |header| {
+                let session = header.to_session.map_or(1, |session| session + 1);
+                signed(
+                    header,
+                    &token,
+                    &ReplyBody::WrongSession { session },
+                    &server,
+                )
+            })
+            .await;
+        assert_eq!(result.unwrap_err().code(), ErrorCode::Unavailable);
+        assert_eq!(calls, 2);
     }
 }

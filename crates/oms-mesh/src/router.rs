@@ -5,7 +5,8 @@
 //! passes anything on or tells anybody about it, it asks the policy.
 //!
 //! A router is not trusted with the content of messages in one respect: it can read them and lose
-//! them, but the receiving node notices if it changes, invents or repeats one.
+//! them, but the receiving node notices if it changes, invents or repeats one. The same holds for
+//! the answers.
 //!
 //! Nodes at different routers do not see each other, so all nodes of a mesh use the same one. Other
 //! routers stand by, and the control plane lets one of them take over when it is gone.
@@ -220,7 +221,12 @@ impl Router {
                 let mut directory = lock(&self.0.directory);
                 directory.relay(peer, generation, envelope, opened, now_ms)
             }
-            Frame::RelayReply(reply) => lock(&self.0.directory).pass_reply(peer, generation, reply),
+            Frame::RelayReply(reply) => {
+                // A bad answer ends the connection of the node that sent it. Whoever asked stays
+                // connected and goes on waiting for a good one.
+                reply.open(&self.0.trust_root, peer)?;
+                lock(&self.0.directory).pass_reply(peer, generation, reply)
+            }
             Frame::RosterSync(sync) => {
                 lock(&self.0.directory).update_roster(peer, generation, *sync, now_ms)
             }
@@ -251,5 +257,65 @@ struct Admission<'a> {
 impl Drop for Admission<'_> {
     fn drop(&mut self) {
         lock(&self.router.0.directory).detach(self.peer, self.generation);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, thread};
+
+    use oms_sdk::SystemClock;
+
+    use super::*;
+    use crate::{
+        caps::MeshCap,
+        protocol::{EnvelopeId, RelayReply, ReplyBody},
+        token::RootGrant,
+    };
+
+    /// A node can send as many answers as it likes, and each one takes some time to check.
+    #[test]
+    fn answers_are_checked_while_somebody_else_uses_the_directory() {
+        let [root, node] = [1, 2].map(|byte| MeshIdentity::from_secret_bytes(&[byte; 32]));
+        let trust_root = root.public_key();
+        let router = Router::new(root, trust_root, Arc::new(SystemClock));
+        let foreign = MeshToken::issue(
+            RootGrant {
+                issuer: node.node_id(),
+                subject: node.node_id(),
+                name: "stranger".parse().unwrap(),
+                caps: MeshCap::ALL,
+                scope: Vec::new(),
+                not_before_ms: 0,
+                not_after_ms: u64::MAX,
+                policy_epoch: 1,
+                revocation_epoch: 1,
+                max_hops: 0,
+            },
+            &node,
+        );
+        let request = EnvelopeId {
+            node: trust_root.node_id(),
+            session: 1,
+            seq: 1,
+        };
+        let reply = RelayReply::seal(request, foreign, &ReplyBody::Done, &node).unwrap();
+
+        let in_use = lock(&router.0.directory);
+        let (sender, checked) = mpsc::channel();
+        let checking = {
+            let router = router.clone();
+            thread::spawn(move || {
+                let frame = Frame::RelayReply(Box::new(reply));
+                sender.send(router.receive(node.node_id(), 1, frame))
+            })
+        };
+        let refused = checked.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(
+            matches!(refused, Err(MeshError::WrongPeer { .. })),
+            "{refused:?}"
+        );
+        drop(in_use);
+        checking.join().unwrap().unwrap();
     }
 }
