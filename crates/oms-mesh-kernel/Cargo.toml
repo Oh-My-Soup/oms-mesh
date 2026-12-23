@@ -1,0 +1,22 @@
+[package]
+name = "oms-mesh-kernel"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "MIT"
+repository = "https://github.com/Oh-My-Soup/oms-mesh"
+description = "Verified access, delegation and messaging decisions of the OMS mesh"
+
+[dependencies]
+vstd = "=0.0.0-2026-12-13-1030"
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
+
+[lints.clippy]
+all = { level = "allow", priority = -1 }
+allow_attributes_without_reason = "warn"
+mod_module_files = "warn"

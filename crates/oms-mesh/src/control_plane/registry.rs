@@ -1,0 +1,344 @@
+//! What the control plane remembers: nodes, invitations and the policy.
+
+use std::{collections::BTreeMap, fs, io::ErrorKind, path::Path};
+
+use oms_mesh_kernel::{FenceState, MeshKernelError, next_sequence};
+use oms_platform_user::private;
+use serde::{Deserialize, Serialize};
+
+use super::{ControlPlaneStatus, Grant, InviteOptions, NodeEntry};
+use crate::{
+    address::{NodeName, NodeRef, serde_as_text},
+    error::MeshError,
+    identity::{NodeId, decode_hex},
+    invite::InviteId,
+    policy::{
+        MAX_NODES, MAX_POLICY_RULES, NumberedRule, PolicyRule, PolicySnapshot, Revocation,
+        SubjectPattern,
+    },
+};
+
+/// The version of the file format.
+const FORMAT: u32 = 1;
+/// Most invitations that nobody has used yet.
+const MAX_INVITES: usize = 256;
+/// Most grants in one invitation.
+const MAX_GRANTS: usize = 32;
+
+/// The digest of the secret of an invitation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SecretDigest([u8; 32]);
+
+impl std::fmt::Display for SecretDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&hex::encode(self.0))
+    }
+}
+
+impl std::str::FromStr for SecretDigest {
+    type Err = MeshError;
+
+    fn from_str(text: &str) -> Result<Self, MeshError> {
+        decode_hex("digest", text).map(Self)
+    }
+}
+
+serde_as_text!(SecretDigest);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingInvite {
+    digest: SecretDigest,
+    expires_at_ms: u64,
+    name: Option<NodeName>,
+    grants: Vec<Grant>,
+}
+
+/// The state of the control plane. Each method either succeeds or leaves a value that has to be
+/// thrown away.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Registry {
+    format: u32,
+    policy: PolicySnapshot,
+    last_rule: u64,
+    nodes: BTreeMap<NodeId, NodeEntry>,
+    invites: BTreeMap<InviteId, PendingInvite>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        let fence = FenceState::new();
+        Self {
+            format: FORMAT,
+            policy: PolicySnapshot {
+                revision: 1,
+                policy_epoch: fence.policy_epoch,
+                revocation_epoch: fence.issue_epoch,
+                rules: Vec::new(),
+                revocations: Vec::new(),
+            },
+            last_rule: 0,
+            nodes: BTreeMap::new(),
+            invites: BTreeMap::new(),
+        }
+    }
+}
+
+impl Registry {
+    /// Reads the file, or starts empty if there is none.
+    pub(super) fn load(path: &Path) -> Result<Self, MeshError> {
+        let json = match fs::read(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            read => read?,
+        };
+        private::check_owner_only(path)?;
+        let registry: Self = serde_json::from_slice(&json)
+            .map_err(|error| MeshError::malformed("control plane state", &error))?;
+        if registry.format != FORMAT {
+            return Err(MeshError::invalid(
+                "control plane state",
+                format!("version {} of its format is not supported", registry.format),
+            ));
+        }
+        Ok(registry)
+    }
+
+    pub(super) fn save(&self, path: &Path) -> Result<(), MeshError> {
+        let json = serde_json::to_vec_pretty(self)
+            .map_err(|error| MeshError::malformed("control plane state", &error))?;
+        private::replace_file(path, &json)?;
+        Ok(())
+    }
+
+    pub(super) fn policy(&self) -> &PolicySnapshot {
+        &self.policy
+    }
+
+    pub(super) fn node(&self, node: &NodeId) -> Option<&NodeEntry> {
+        self.nodes.get(node)
+    }
+
+    pub(super) fn status(&self) -> ControlPlaneStatus {
+        ControlPlaneStatus {
+            policy: self.policy.clone(),
+            nodes: self.nodes.values().cloned().collect(),
+        }
+    }
+
+    fn next_revision(&mut self) -> Result<(), MeshError> {
+        self.policy.revision =
+            next_sequence(self.policy.revision).map_err(MeshError::Credential)?;
+        Ok(())
+    }
+
+    pub(super) fn add_rule(&mut self, rule: PolicyRule) -> Result<u64, MeshError> {
+        if rule.caps.is_empty() {
+            return Err(MeshError::invalid("rule", "it names no capability"));
+        }
+        if self.policy.rules.len() >= MAX_POLICY_RULES {
+            return Err(MeshError::LimitReached {
+                what: "policy rules",
+                limit: MAX_POLICY_RULES,
+            });
+        }
+        self.last_rule = next_sequence(self.last_rule).map_err(MeshError::Credential)?;
+        self.policy.rules.push(NumberedRule {
+            id: self.last_rule,
+            rule,
+        });
+        self.next_revision()?;
+        Ok(self.last_rule)
+    }
+
+    pub(super) fn remove_rule(&mut self, id: u64) -> Result<(), MeshError> {
+        let index = self
+            .policy
+            .rules
+            .iter()
+            .position(|entry| entry.id == id)
+            .ok_or_else(|| MeshError::not_found("rule", &id))?;
+        self.policy.rules.remove(index);
+        self.next_revision()
+    }
+
+    /// Changes the epochs and revocations with the verified rules, which never take one back.
+    fn change_fence<T>(
+        &mut self,
+        change: impl FnOnce(&mut FenceState) -> Result<T, MeshKernelError>,
+    ) -> Result<T, MeshError> {
+        let mut fence = self.policy.kernel_fence();
+        let result = change(&mut fence).map_err(MeshError::Credential)?;
+        self.policy.policy_epoch = fence.policy_epoch;
+        self.policy.revocation_epoch = fence.issue_epoch;
+        self.policy.revocations = fence
+            .fences
+            .iter()
+            .map(|entry| Revocation {
+                node: NodeId::from_principal(entry.principal),
+                revoked_through: entry.revoked_through,
+            })
+            .collect();
+        self.next_revision()?;
+        Ok(result)
+    }
+
+    pub(super) fn bump_policy_epoch(&mut self) -> Result<u64, MeshError> {
+        self.change_fence(FenceState::raise_policy_epoch)
+    }
+
+    fn find(&mut self, node: &NodeRef) -> Result<&mut NodeEntry, MeshError> {
+        let found = match node {
+            NodeRef::Id(id) => self.nodes.get_mut(id),
+            // The name of a revoked node can belong to a new one.
+            NodeRef::Name(name) => self
+                .nodes
+                .values_mut()
+                .filter(|entry| entry.name == *name)
+                .min_by_key(|entry| entry.is_revoked),
+        };
+        found.ok_or_else(|| MeshError::not_found("node", node))
+    }
+
+    pub(super) fn revoke_node(&mut self, node: &NodeRef) -> Result<NodeEntry, MeshError> {
+        let entry = self.find(node)?;
+        entry.is_revoked = true;
+        let entry = entry.clone();
+        let principal = entry.node.principal();
+        self.change_fence(|fence| {
+            fence.revoke_forever(principal);
+            Ok(())
+        })?;
+        Ok(entry)
+    }
+
+    pub(super) fn revoke_credentials(&mut self, node: &NodeRef) -> Result<NodeEntry, MeshError> {
+        let entry = self.find(node)?.clone();
+        let principal = entry.node.principal();
+        self.change_fence(|fence| fence.revoke_issued(principal))?;
+        Ok(entry)
+    }
+
+    pub(super) fn add_invite(
+        &mut self,
+        id: InviteId,
+        digest: [u8; 32],
+        options: InviteOptions,
+        now_ms: u64,
+    ) -> Result<(), MeshError> {
+        self.invites
+            .retain(|_, invite| invite.expires_at_ms > now_ms);
+        if self.invites.len() >= MAX_INVITES {
+            return Err(MeshError::LimitReached {
+                what: "open invitations",
+                limit: MAX_INVITES,
+            });
+        }
+        if options.grants.len() > MAX_GRANTS {
+            return Err(MeshError::LimitReached {
+                what: "grants of an invitation",
+                limit: MAX_GRANTS,
+            });
+        }
+        if options.grants.iter().any(|grant| grant.caps.is_empty()) {
+            return Err(MeshError::invalid("grant", "it names no capability"));
+        }
+        if let Some(name) = &options.name {
+            self.check_free(name)?;
+        }
+        let expires_at_ms = now_ms
+            .checked_add(options.lifetime_ms)
+            .ok_or_else(|| MeshError::invalid("lifetime", "it is too long"))?;
+        self.invites.insert(
+            id,
+            PendingInvite {
+                digest: SecretDigest(digest),
+                expires_at_ms,
+                name: options.name,
+                grants: options.grants,
+            },
+        );
+        Ok(())
+    }
+
+    fn check_free(&self, name: &NodeName) -> Result<(), MeshError> {
+        let is_taken = self
+            .nodes
+            .values()
+            .any(|entry| entry.name == *name && !entry.is_revoked);
+        if is_taken {
+            return Err(MeshError::AlreadyExists {
+                what: "node",
+                name: name.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn register(
+        &mut self,
+        node: NodeId,
+        name: NodeName,
+        now_ms: u64,
+    ) -> Result<(), MeshError> {
+        if self.nodes.contains_key(&node) {
+            return Err(MeshError::AlreadyExists {
+                what: "node",
+                name: node.to_string(),
+            });
+        }
+        self.check_free(&name)?;
+        if self.nodes.len() >= MAX_NODES {
+            return Err(MeshError::LimitReached {
+                what: "nodes",
+                limit: MAX_NODES,
+            });
+        }
+        self.nodes.insert(
+            node,
+            NodeEntry {
+                node,
+                name,
+                registered_at_ms: now_ms,
+                is_revoked: false,
+            },
+        );
+        Ok(())
+    }
+
+    /// Lets a node in that is not registered yet, and uses up its invitation.
+    pub(super) fn join(
+        &mut self,
+        node: NodeId,
+        name: Option<NodeName>,
+        invite: Option<(InviteId, [u8; 32])>,
+        now_ms: u64,
+    ) -> Result<(), MeshError> {
+        if self.nodes.contains_key(&node) {
+            return Ok(());
+        }
+        let refused = |reason: &str| MeshError::EnrollmentRefused(reason.to_owned());
+        let (id, digest) =
+            invite.ok_or_else(|| refused("this node is not registered and has no invitation"))?;
+        let pending = self
+            .invites
+            .get(&id)
+            .filter(|pending| pending.digest == SecretDigest(digest))
+            .ok_or_else(|| refused("the invitation is unknown or was used already"))?;
+        if pending.expires_at_ms <= now_ms {
+            return Err(refused("the invitation has expired"));
+        }
+        let name = match pending.name.clone().or(name) {
+            Some(name) => name,
+            None => format!("node-{}", node.short()).parse()?,
+        };
+        let grants = pending.grants.clone();
+        self.register(node, name, now_ms)?;
+        self.invites.remove(&id);
+        for grant in grants {
+            let subject = SubjectPattern::Node(node);
+            self.add_rule(PolicyRule::allow(subject, grant.target, grant.caps))?;
+        }
+        Ok(())
+    }
+}

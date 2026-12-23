@@ -1,0 +1,48 @@
+[package]
+name = "oms-mesh"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "MIT"
+repository = "https://github.com/Oh-My-Soup/oms-mesh"
+description = "One network for OMS agents, inside a process and across machines"
+
+[[bin]]
+name = "oms-mesh"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+clap = { version = "4", features = ["derive", "env"] }
+ed25519-dalek = "3"
+getrandom = "0.4"
+hex = "0.4"
+oms-mesh-kernel = { path = "../oms-mesh-kernel" }
+oms-platform-ipc = { path = "../../../oms-platform/crates/oms-platform-ipc" }
+oms-platform-user = { path = "../../../oms-platform/crates/oms-platform-user" }
+oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = [
+    "io-std",
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["process", "test-util"] }
+
+[lints]
+workspace = true
