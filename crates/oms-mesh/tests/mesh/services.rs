@@ -1,9 +1,13 @@
 //! Services that nodes offer to each other.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use async_trait::async_trait;
 use oms_mesh::{
+    access::MeshAccess,
     address::NodeRef,
     caps::MeshCap,
     error::{ErrorCode, MeshError},
@@ -14,6 +18,7 @@ use oms_mesh::{
 };
 use oms_sdk::FixedClock;
 use serde_json::{Value, json};
+use tempfile::TempDir;
 
 use crate::support::{
     agent, allow, home, home_with, invite, join, join_config, join_with, pattern, soon, to_member,
@@ -232,4 +237,64 @@ async fn a_call_waits_for_a_new_credential_if_the_old_one_has_expired() {
         ServiceResponse::Result(result) => assert_eq!(result["sum"], 3),
         ServiceResponse::Failed(reason) => panic!("expected a sum, got {reason:?}"),
     }
+}
+
+/// Counts its calls.
+struct Counter(Arc<AtomicUsize>);
+
+#[async_trait]
+impl ServiceHandler for Counter {
+    async fn call(&self, _call: ServiceCall) -> ServiceResponse {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        ServiceResponse::Result(Value::Null)
+    }
+}
+
+/// Nobody tells the client that the server has started again, because it sees no member there.
+#[tokio::test]
+async fn a_service_can_be_called_after_its_node_has_started_again() {
+    let dir = TempDir::new().unwrap();
+    let home = home().await;
+    let caps = MeshCap::DISCOVER | MeshCap::INVOKE_TOOL;
+    let client = join(&home, "client", &[("svc://*", caps)]).await;
+    let user = agent(client.bus(), "User");
+    let data_dir = Some(dir.path().join("server"));
+    let grants = [(NAME, MeshCap::EXPOSE_SERVICE)];
+    let mut config = join_config(&home, invite(&home, "server", &grants).await);
+    config.mesh.data_dir.clone_from(&data_dir);
+    let service = NAME.parse().unwrap();
+    for _ in 0..2 {
+        let server = join_with(config).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        server
+            .node()
+            .provide(
+                NAME.parse().unwrap(),
+                "counts".parse().unwrap(),
+                Arc::new(Counter(Arc::clone(&calls))),
+            )
+            .unwrap();
+        let owner = agent(server.bus(), "Owner");
+        server.node().expose(owner.id(), &service).await.unwrap();
+        let node = NodeRef::Id(server.node().node());
+        for expected in 1..=2 {
+            client
+                .node()
+                .call(
+                    user.id(),
+                    Some(&node),
+                    &service,
+                    "count".parse().unwrap(),
+                    Value::Null,
+                )
+                .await
+                .unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), expected);
+        }
+        config = JoinConfig::new(MeshAccess {
+            data_dir: data_dir.clone(),
+            ..MeshAccess::default()
+        });
+    }
+    assert_eq!(client.bus().nodes().len(), 0);
 }

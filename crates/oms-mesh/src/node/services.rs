@@ -262,6 +262,9 @@ impl MeshNode {
             };
             return run(&*handler, call).await;
         }
+        if self.inner.bus.credential(by).is_none() {
+            self.inner.await_credential().await?;
+        }
         let call = InvokeService { operation, payload };
         let to = EnvelopeTarget::Service {
             node,

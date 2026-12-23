@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, Weak},
 };
 
+use async_trait::async_trait;
 use tokio::{
     sync::oneshot,
     time::{Instant, timeout},
@@ -53,6 +54,9 @@ pub(super) struct Letter {
     /// The run of the receiving node that the last attempt was made out to. No run accepts an
     /// envelope that names none.
     to_session: Option<u64>,
+    /// The run that the receiving node has named in its answer. It counts for this letter only: if
+    /// the policy hides the node, nobody says when that run has ended.
+    named_session: Option<u64>,
     written_at: Instant,
 }
 
@@ -63,6 +67,7 @@ impl Letter {
             interest,
             attempts: 0,
             to_session: None,
+            named_session: None,
             written_at: Instant::now(),
         })
     }
@@ -103,23 +108,21 @@ impl NodeUplink {
     }
 }
 
+#[async_trait]
 impl Uplink for NodeUplink {
     fn relay(&self, outgoing: Outgoing) -> Result<RelayTicket, MeshError> {
         let node = self.0.upgrade().ok_or(MeshError::NotConnected)?;
         let deadline = outgoing.body.deadline();
         let (caller, answer) = oneshot::channel();
         let letter = Letter::new(outgoing, Interest::Caller(caller));
-        let mut state = lock(&node.state);
-        // Work is not asked for again after an error of the router, so the credential has to be
-        // good before. The member has made sure of that if it has one of its own.
-        if letter.outgoing.body.is_work() && letter.outgoing.credential.is_none() {
-            if let Err(error) = node.check_own_credential(&state) {
-                node.fail(&mut state, *letter, error);
-                return Ok(RelayTicket { answer, deadline });
-            }
-        }
-        node.post(&mut state, letter).map_err(|(_, error)| error)?;
+        node.post(&mut lock(&node.state), letter)
+            .map_err(|(_, error)| error)?;
         Ok(RelayTicket { answer, deadline })
+    }
+
+    async fn await_credential(&self) -> Result<(), MeshError> {
+        let node = self.0.upgrade().ok_or(MeshError::NotConnected)?;
+        node.await_credential().await
     }
 
     fn delegate(
@@ -203,7 +206,9 @@ impl Inner {
         mut letter: Box<Letter>,
     ) -> Result<(), (Box<Letter>, MeshError)> {
         let receiver = letter.outgoing.to.node();
-        letter.to_session = receiver.and_then(|node| state.sessions.get(&node).copied());
+        letter.to_session = letter
+            .named_session
+            .or_else(|| receiver.and_then(|node| state.sessions.get(&node).copied()));
         let sent = self.send_envelope(state, &letter.outgoing, letter.to_session);
         match sent {
             Ok(seq) => {
@@ -323,7 +328,7 @@ impl Inner {
             matches!(target, EnvelopeTarget::Service { .. }).then(|| target.policy_target());
         let checked = lock(&self.policy).check_answer(&token, service.as_ref());
         let mut state = lock(&self.state);
-        let Some(Pending::Letter(letter)) = state.pending.remove(&request.seq) else {
+        let Some(Pending::Letter(mut letter)) = state.pending.remove(&request.seq) else {
             return Ok(());
         };
         if let Err(error) = checked {
@@ -332,8 +337,8 @@ impl Inner {
         }
         match body {
             ReplyBody::WrongSession { session } => {
-                state.sessions.insert(asked, session);
                 if letter.can_go_to_next_run() {
+                    letter.named_session = Some(session);
                     self.repeat(&mut state, letter);
                 } else {
                     let error = MeshError::Remote {

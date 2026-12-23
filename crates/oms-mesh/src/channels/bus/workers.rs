@@ -32,6 +32,9 @@ impl ChannelBus {
         let own = self.with_state(|state, _| state.credential_of(by));
         if node != self.0.node {
             let uplink = self.uplink().ok_or(MeshError::NotConnected)?;
+            if own.is_none() {
+                uplink.await_credential().await?;
+            }
             let rights = WorkerRights {
                 giver: own.map(|_| by.id.clone()),
                 caps: request.capabilities,

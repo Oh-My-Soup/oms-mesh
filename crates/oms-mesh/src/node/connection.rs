@@ -372,7 +372,27 @@ impl Inner {
         }
     }
 
-    pub(super) fn check_own_credential(&self, state: &State) -> Result<(), MeshError> {
+    /// Waits until the credential of this node is good. Work is not asked for again after an error of
+    /// the router, and what a worker gets is only as good as this credential.
+    pub(super) async fn await_credential(&self) -> Result<(), MeshError> {
+        let mut too_late = pin!(sleep(REPLY_DEADLINE));
+        loop {
+            let renewed = self.renewed.notified();
+            let checked = self.check_own_credential(&lock(&self.state));
+            match checked {
+                Err(error) if error.code() == ErrorCode::StaleCredential => {
+                    self.refresh_wanted.notify_one();
+                    tokio::select! {
+                        () = renewed => {}
+                        () = too_late.as_mut() => return Err(error),
+                    }
+                }
+                checked => return checked,
+            }
+        }
+    }
+
+    fn check_own_credential(&self, state: &State) -> Result<(), MeshError> {
         let token = state.token.verify(&self.trust_root)?;
         lock(&self.policy).check_credential(&token, self.bus.now_ms())
     }
@@ -427,6 +447,7 @@ impl Inner {
         let mut state = lock(&self.state);
         lock(&self.policy).adopt(&enrollment.policy)?;
         state.token = enrollment.token;
+        self.renewed.notify_waiters();
         state.router = router;
         self.check_link(&mut state);
         if state.link.is_some() {

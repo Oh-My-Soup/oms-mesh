@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use async_trait::async_trait;
 use tokio::{
     sync::oneshot,
     time::{sleep, timeout},
@@ -33,9 +34,13 @@ use crate::{
 };
 
 /// The connection of this node to others.
+#[async_trait]
 pub(crate) trait Uplink: Send + Sync {
     /// Signs an envelope and puts it in line. Envelopes are sent in the order of these calls.
     fn relay(&self, outgoing: Outgoing) -> Result<RelayTicket, MeshError>;
+
+    /// Waits until the credential of this node is good.
+    async fn await_credential(&self) -> Result<(), MeshError>;
 
     /// Passes rights on to a worker on another node.
     fn delegate(

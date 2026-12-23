@@ -132,6 +132,8 @@ struct Inner {
     policy: SharedPolicy,
     state: Mutex<State>,
     refresh_wanted: Notify,
+    /// Tells whoever waits for it that the credential was renewed.
+    renewed: Notify,
     connected: watch::Sender<Option<NodeId>>,
     jobs: Arc<Semaphore>,
     /// Set when the node leaves on purpose, so nobody reports that as an interruption.
@@ -202,6 +204,7 @@ impl MeshNode {
                 workers: BTreeMap::new(),
             }),
             refresh_wanted: Notify::new(),
+            renewed: Notify::new(),
             connected: watch::Sender::new(None),
             jobs: Arc::new(Semaphore::new(MAX_JOBS)),
             has_left: AtomicBool::new(false),

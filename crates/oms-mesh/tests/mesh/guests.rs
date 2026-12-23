@@ -16,19 +16,21 @@ use oms_mesh::{
     identity::MeshIdentity,
     joined::{JoinConfig, JoinedMesh},
     node::{ServiceCall, ServiceHandler},
-    one::MeshOne,
+    one::{MeshOne, MeshOneConfig},
     policy::TargetPattern,
     protocol::ServiceResponse,
     token::{Attenuation, MeshToken},
 };
+use oms_sdk::FixedClock;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::{
     separate_router::{RELAY, Relay, all_use, without_router},
     support::{
-        Reports, agent, allow, bodies, control_plane, home, id, invite, join_as_peer, join_config,
-        join_with, knows_channel, next_turn, sees, send_when_allowed, soon, to, to_member, until,
+        Reports, agent, allow, bodies, control_plane, home, home_with, id, invite, join_as_peer,
+        join_config, join_with, knows_channel, next_turn, sees, send_when_allowed, soon, to,
+        to_member, until,
     },
 };
 
@@ -486,4 +488,39 @@ async fn a_worker_of_an_agent_with_its_own_key_gets_no_more_than_that() {
         let refused = run(&desktop, &runner, command).await.unwrap_err();
         assert_eq!(refused.code(), ErrorCode::Denied, "{command}: {refused}");
     }
+}
+
+/// The worker gets a part of the credential of its node, so that one has to be renewed before.
+#[tokio::test]
+async fn a_worker_can_be_started_elsewhere_after_the_credential_of_its_node_has_expired() {
+    let clock = Arc::new(FixedClock::new(1_800_000_000_000));
+    let home = home_with(MeshOneConfig {
+        clock: Arc::<FixedClock>::clone(&clock),
+        ..MeshOneConfig::in_memory()
+    })
+    .await;
+    let (sender, mut workers) = mpsc::unbounded_channel();
+    let mut nodes = Vec::new();
+    for name in ["lab", "desktop"] {
+        let invitation = invite(&home, name, &[("*", MeshCap::ALL)]).await;
+        nodes.push(
+            join_with(JoinConfig {
+                clock: Arc::<FixedClock>::clone(&clock),
+                host: Some(Arc::new(Stage(sender.clone()))),
+                ..join_config(&home, invitation)
+            })
+            .await,
+        );
+    }
+    let (lab, desktop) = (&nodes[0], &nodes[1]);
+    let lead = agent(lab.bus(), "Lead");
+    clock.advance_ms(2 * 60 * 60 * 1000);
+    let visitor = format!("{}Visitor", members_of(desktop));
+    let request = SpawnRequest {
+        channels: BTreeSet::new(),
+        ..request(&visitor)
+    };
+    lab.bus().spawn(lead.id(), request).await.unwrap();
+    let guest = soon("the guest", workers.recv()).await.unwrap();
+    assert_eq!(bodies(&next_turn(&guest).await), ["look around"]);
 }
