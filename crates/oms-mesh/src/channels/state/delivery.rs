@@ -5,13 +5,13 @@ use std::sync::Arc;
 use oms_mesh_kernel::automatic_reply;
 
 use super::{BusState, LocalMember, Origin, Unseen};
-use crate::channels::handle::HostedEvent;
 use crate::{
     address::{ChannelName, MemberAddress, MemberId, Recipient},
     caps::MeshCap,
     channels::{
         BusEvent, BusMessage, DeliveryOutcome, DeliveryReceipt, Destination, MAX_MENTIONS,
         MemberEvent, Mention, MessageId, OutgoingMessage, TurnOutcome, WakeTurn,
+        handle::HostedEvent,
         mentions::{self, WrittenMention},
         message::same_name,
     },
@@ -553,6 +553,7 @@ impl BusState {
         replies.reverse();
         replies
     }
+
     pub(in crate::channels) fn finish_turn(
         &mut self,
         id: &MemberId,

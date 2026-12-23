@@ -271,6 +271,7 @@ impl MeshIdentity {
 #[cfg(test)]
 mod tests {
     use std::fs;
+
     use tempfile::TempDir;
 
     use super::*;
