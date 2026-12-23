@@ -39,6 +39,8 @@ pub struct RootGrant {
 pub struct DelegationHop {
     pub signer: PrincipalId,
     pub delegate: PrincipalId,
+    /// The member of `signer` whose key the delegate is, if it is one.
+    pub agent: Option<Vec<u8>>,
     pub caps: CapSet,
     pub scope: Vec<Pattern>,
     pub not_after_ms: u64,
@@ -189,8 +191,20 @@ pub open spec fn participant_denied_spec(
     denied_spec(rules, holder_after_spec(root, hops, count), member, target, requested)
 }
 
+/// The delegate of this hop is the key of a member, and a deny rule covers that member, whoever
+/// acts now.
+pub open spec fn agent_denied_spec(
+    rules: Seq<PolicyRule>,
+    hop: DelegationHop,
+    target: Seq<u8>,
+    requested: CapSet,
+) -> bool {
+    hop.agent matches Some(name) && denied_spec(rules, hop.signer, name@, target, requested)
+}
+
 /// The complete decision: the chain is valid and covers the request, the policy allows it to the
-/// root subject, and no rule denies it to anybody who ever held the credential.
+/// root subject, and no rule denies it to anybody who ever held the credential, also not under the
+/// name of the member that a hop was made out to.
 pub open spec fn request_allowed_spec(
     rules: Seq<PolicyRule>,
     root: RootGrant,
@@ -223,6 +237,8 @@ pub open spec fn request_allowed_spec(
             target,
             requested,
         ))
+    &&& forall|k: int|
+        0 <= k < hops.len() ==> !agent_denied_spec(rules, #[trigger] hops[k], target, requested)
 }
 
 /// Between any two points of a chain, capabilities, lifetime and scope only shrink, and a task that
@@ -325,8 +341,9 @@ pub open spec fn refusal_is_true_spec(
 
 /// Walks a chain from its root and returns what is left at its end.
 ///
-/// The chain is refused as a whole if one hop claims more than its parent has. The revocation
-/// state is checked first, so no other property of a credential can make up for it.
+/// The chain is refused as a whole if one hop claims more than its parent has. Revocations are
+/// checked first, so a revoked credential is never refused only because it is out of date, which its
+/// holder could mend by renewing it.
 pub fn evaluate_chain(
     root: &RootGrant,
     hops: &[DelegationHop],
@@ -345,26 +362,22 @@ pub fn evaluate_chain(
             &&& grant.hops <= root.max_hops
             &&& now_ms < grant.not_after_ms
         },
-        root.policy_epoch < fence.policy_epoch ==> res == Err::<EffectiveGrant, MeshKernelError>(
+        participant_fenced_spec(*root, hops@, fence.fences@) ==> res == Err::<
+            EffectiveGrant,
+            MeshKernelError,
+        >(MeshKernelError::Revoked),
+        !participant_fenced_spec(*root, hops@, fence.fences@) && root.policy_epoch
+            < fence.policy_epoch ==> res == Err::<EffectiveGrant, MeshKernelError>(
             MeshKernelError::StalePolicyEpoch,
         ),
-        root.policy_epoch >= fence.policy_epoch && participant_fenced_spec(
-            *root,
-            hops@,
-            fence.fences@,
-        ) ==> res == Err::<EffectiveGrant, MeshKernelError>(MeshKernelError::Revoked),
         res matches Err(reason) ==> refusal_is_true_spec(*root, hops@, *fence, now_ms, reason),
 {
-    if root.policy_epoch < fence.policy_epoch {
-        return Err(MeshKernelError::StalePolicyEpoch);
-    }
     if fence.is_fenced(&root.subject, root.revocation_epoch) {
         return Err(MeshKernelError::Revoked);
     }
     let mut idx: usize = 0;
     while idx < hops.len()
         invariant
-            fence.policy_epoch <= root.policy_epoch,
             0 <= idx <= hops@.len(),
             forall|k: int|
                 0 <= k < idx ==> !fenced_spec(
@@ -383,6 +396,9 @@ pub fn evaluate_chain(
             return Err(MeshKernelError::Revoked);
         }
         idx = idx + 1;
+    }
+    if root.policy_epoch < fence.policy_epoch {
+        return Err(MeshKernelError::StalePolicyEpoch);
     }
     if hops.len() > root.max_hops {
         return Err(MeshKernelError::TooManyHops);
@@ -541,6 +557,13 @@ pub fn authorize_request(
                     access.target@,
                     access.requested,
                 )),
+            forall|k: int|
+                0 <= k < hop ==> !agent_denied_spec(
+                    rules@,
+                    #[trigger] hops@[k],
+                    access.target@,
+                    access.requested,
+                ),
         decreases hops.len() - hop,
     {
         let delegate = &hops[hop].delegate;
@@ -555,6 +578,18 @@ pub fn authorize_request(
                 access.requested,
             ));
             return Err(MeshKernelError::ExplicitDeny);
+        }
+        if let Some(name) = &hops[hop].agent {
+            let signer = &hops[hop].signer;
+            if is_denied(rules, signer, name.as_slice(), access.target, access.requested) {
+                assert(agent_denied_spec(
+                    rules@,
+                    hops@[hop as int],
+                    access.target@,
+                    access.requested,
+                ));
+                return Err(MeshKernelError::ExplicitDeny);
+            }
         }
         hop = hop + 1;
     }

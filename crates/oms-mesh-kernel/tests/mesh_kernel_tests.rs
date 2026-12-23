@@ -53,6 +53,7 @@ fn hop(signer: PrincipalId, delegate: PrincipalId) -> DelegationHop {
     DelegationHop {
         signer,
         delegate,
+        agent: None,
         caps: CapSet(READ),
         scope: vec![prefix("agent://laptop/")],
         not_after_ms: 500,
@@ -308,6 +309,73 @@ fn a_rule_against_a_participant_ends_requests_with_the_whole_chain() {
         decide(&[allow, against_bob], access),
         Some(MeshKernelError::ExplicitDeny)
     );
+}
+
+/// A member that must not do something cannot start another one to do it.
+#[test]
+fn a_rule_against_a_member_with_its_own_key_also_binds_whom_it_starts() {
+    // Alice gives her member Courier a key, and Courier passes its rights on to Runner, which has no
+    // key and uses that of Alice.
+    let (alice, courier_key) = (ALICE, BOB);
+    let chain = |agent: Option<&str>| {
+        [
+            DelegationHop {
+                agent: agent.map(|name| name.as_bytes().to_vec()),
+                ..hop(alice, courier_key)
+            },
+            hop(courier_key, alice),
+        ]
+    };
+    let against = |principal: PrincipalId, name: &str| {
+        let member = SubjectPattern::Member {
+            principal,
+            member: name.as_bytes().to_vec(),
+        };
+        [
+            rule(
+                RuleEffect::Allow,
+                SubjectPattern::Principal(ALICE),
+                Pattern::Any,
+                READ,
+            ),
+            rule(RuleEffect::Deny, member, prefix("agent://laptop/"), READ),
+        ]
+    };
+    let decide = |rules: &[PolicyRule], hops: &[DelegationHop]| {
+        let access = Access {
+            member: b"runner",
+            target: b"agent://laptop/Scout",
+            requested: CapSet(READ),
+            task: None,
+        };
+        authorize_request(rules, &root(), hops, &FenceState::new(), NOW, access).err()
+    };
+    let courier = chain(Some("courier"));
+    let denied = Some(MeshKernelError::ExplicitDeny);
+    assert_eq!(decide(&against(ALICE, "courier"), &courier), denied);
+    assert_eq!(decide(&against(ALICE, "runner"), &courier), denied);
+    // The rule is about this one member of this one node.
+    assert_eq!(decide(&against(ALICE, "other"), &courier), None);
+    assert_eq!(decide(&against(CAROL, "courier"), &courier), None);
+    assert_eq!(decide(&against(ALICE, "courier"), &chain(None)), None);
+}
+
+/// A holder can renew a credential that is out of date, but not one that is revoked.
+#[test]
+fn a_revocation_is_the_reason_also_if_the_credential_is_out_of_date() {
+    let revoked = Some(MeshKernelError::Revoked);
+    for (gone, hops) in [
+        (ALICE, vec![]),
+        (ALICE, vec![hop(ALICE, BOB)]),
+        (BOB, vec![hop(ALICE, BOB)]),
+    ] {
+        let mut fence = FenceState::new();
+        assert_eq!(fence.raise_policy_epoch(), Ok(2));
+        let reason = |fence: &FenceState| evaluate_chain(&root(), &hops, fence, NOW).err();
+        assert_eq!(reason(&fence), Some(MeshKernelError::StalePolicyEpoch));
+        fence.revoke_forever(gone);
+        assert_eq!(reason(&fence), revoked);
+    }
 }
 
 #[test]

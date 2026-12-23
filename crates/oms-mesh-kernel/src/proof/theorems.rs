@@ -4,10 +4,10 @@ use vstd::prelude::*;
 use crate::{
     caps::{CapSet, lemma_subset_holds_only_bits_of_the_larger_set, lemma_subset_transitive},
     chain::{
-        DelegationHop, RootGrant, caps_after_spec, chain_valid_spec, expiry_after_spec,
-        holder_after_spec, hop_attenuates_spec, keeps_task_spec, lemma_chain_only_narrows,
-        participant_denied_spec, participant_fenced_spec, request_allowed_spec, scope_after_spec,
-        task_after_spec,
+        DelegationHop, RootGrant, agent_denied_spec, caps_after_spec, chain_valid_spec,
+        expiry_after_spec, holder_after_spec, hop_attenuates_spec, keeps_task_spec,
+        lemma_chain_only_narrows, participant_denied_spec, participant_fenced_spec,
+        request_allowed_spec, scope_after_spec, task_after_spec,
     },
     fence::{FenceState, fenced_spec},
     pattern::scope_admits_spec,
@@ -188,8 +188,8 @@ pub proof fn theorem_revoked_delegate_ends_the_chain(
     assert(participant_fenced_spec(root, hops, fence.fences@));
 }
 
-/// Whoever is denied something cannot do it with a credential that somebody else passed on, and a
-/// member cannot do it by getting a key and a credential of its own from its node.
+/// Whoever is denied something cannot do it with a credential that somebody else passed on, and the
+/// acting member cannot do it by getting a key and a credential of its own from its node.
 pub proof fn theorem_denied_participant_ends_the_request(
     rules: Seq<PolicyRule>,
     root: RootGrant,
@@ -209,6 +209,35 @@ pub proof fn theorem_denied_participant_ends_the_request(
         !request_allowed_spec(rules, root, hops, fence, now_ms, member, target, requested, task),
 {
     assert(participant_denied_spec(rules, root, hops, count, member, target, requested));
+}
+
+/// A member with a key of its own that is denied something cannot let another member do it: a
+/// credential that ever went through its key is refused for that, whoever acts with it.
+pub proof fn theorem_denied_agent_ends_the_request(
+    rules: Seq<PolicyRule>,
+    root: RootGrant,
+    hops: Seq<DelegationHop>,
+    fence: FenceState,
+    now_ms: u64,
+    member: Seq<u8>,
+    target: Seq<u8>,
+    requested: CapSet,
+    task: Option<Seq<u8>>,
+    k: int,
+)
+    requires
+        0 <= k < hops.len(),
+        hops[k].agent matches Some(name) && denied_spec(
+            rules,
+            hops[k].signer,
+            name@,
+            target,
+            requested,
+        ),
+    ensures
+        !request_allowed_spec(rules, root, hops, fence, now_ms, member, target, requested, task),
+{
+    assert(agent_denied_spec(rules, hops[k], target, requested));
 }
 
 /// The holder of a chain cannot turn it into one for somebody else without signing for it: each hop

@@ -151,6 +151,7 @@ fn pass_on(from: PrincipalId, to: PrincipalId, caps: CapSet) -> (hops: Vec<Deleg
         hops@.len() == 1,
         hops@[0].signer == from,
         hops@[0].delegate == to,
+        hops@[0].agent is None,
         hops@[0].caps == caps,
         hops@[0].scope@.len() == 1,
         hops@[0].scope@[0] matches Pattern::Exact(text) && text@ == seq![35u8],
@@ -164,7 +165,15 @@ fn pass_on(from: PrincipalId, to: PrincipalId, caps: CapSet) -> (hops: Vec<Deleg
     scope.push(Pattern::Exact(exact));
     let mut hops: Vec<DelegationHop> = Vec::new();
     hops.push(
-        DelegationHop { signer: from, delegate: to, caps, scope, not_after_ms: 500, task: None },
+        DelegationHop {
+            signer: from,
+            delegate: to,
+            agent: None,
+            caps,
+            scope,
+            not_after_ms: 500,
+            task: None,
+        },
     );
     hops
 }
