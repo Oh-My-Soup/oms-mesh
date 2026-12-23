@@ -704,11 +704,11 @@ mod tests {
         mesh.execute(issuer, AdminCommand::WithdrawInvite(first.id))
             .await
             .unwrap();
-        assert!(mesh.status().invitations.is_empty());
+        assert_eq!(mesh.status().invitations, Vec::new());
 
         let second = mesh.invite(issuer, InviteOptions::default()).await.unwrap();
         mesh.revoke_node(NodeRef::Id(issuer)).await.unwrap();
-        assert!(mesh.status().invitations.is_empty());
+        assert_eq!(mesh.status().invitations, Vec::new());
         let guest = identity(8).node_id();
         assert!(
             refusal(mesh.enroll(guest, None, Some(presented(&second))).await).contains("unknown")
