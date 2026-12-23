@@ -76,29 +76,70 @@ impl BusState {
             .collect()
     }
 
-    /// Creates a channel. `by` joins it.
-    pub(in crate::channels) fn create_channel(
-        &mut self,
+    /// Checks a channel creation without changing memory, so it can be stored first.
+    pub(in crate::channels) fn plan_channel(
+        &self,
         by: &MemberId,
         name: ChannelName,
         topic: Label,
         now_ms: u64,
-    ) -> Result<ChannelRecord, MeshError> {
+    ) -> Result<(ChannelRecord, Vec<ChannelName>), MeshError> {
         if self.channels.contains_key(&name) {
             return Err(MeshError::AlreadyExists {
                 what: "channel",
                 name: name.to_string(),
             });
         }
-        self.may_join_another(by)?;
-        self.make_room_for_channel()?;
-        let creator = MemberAddress::new(self.node, by.clone());
-        let channel = Channel::new(name.clone(), topic, creator, now_ms);
-        let record = channel.record.clone();
-        self.channels.insert(name, channel);
+        let member = self
+            .members
+            .get(by)
+            .filter(|member| member.live.is_some())
+            .ok_or_else(|| MeshError::NotRunning(by.to_string()))?;
+        if member.record.channels.len() >= MAX_CHANNELS_PER_MEMBER {
+            return Err(MeshError::LimitReached {
+                what: "channels of one member",
+                limit: MAX_CHANNELS_PER_MEMBER,
+            });
+        }
+        let forgotten = if self.channels.len() >= MAX_CHANNELS {
+            let records = self.channels.values().map(|channel| &channel.record);
+            vec![
+                ChannelRecord::oldest_archived(records).ok_or(MeshError::LimitReached {
+                    what: "channels",
+                    limit: MAX_CHANNELS,
+                })?,
+            ]
+        } else {
+            Vec::new()
+        };
+        let created_by = MemberAddress::new(self.node, by.clone());
+        let record = Channel::new(name, topic, created_by, now_ms).record;
+        Ok((record, forgotten))
+    }
+
+    /// Applies a channel creation that has already been stored. Nothing here can fail.
+    pub(in crate::channels) fn apply_channel(
+        &mut self,
+        by: &MemberId,
+        record: ChannelRecord,
+        forgotten: &[ChannelName],
+        now_ms: u64,
+    ) {
+        for name in forgotten {
+            self.channels.remove(name);
+            self.emit(BusEvent::ChannelGone(name.clone()));
+        }
+        self.restore_channel(record.clone(), 0, Vec::new());
         self.emit(BusEvent::Channel(record.clone()));
-        self.join(by, &record.name, now_ms)?;
-        Ok(record)
+        if let Some(member) = self
+            .members
+            .get_mut(by)
+            .filter(|member| member.live.is_some())
+        {
+            member.record.channels.insert(record.name);
+            member.record.updated_at_ms = now_ms;
+            self.note_change(by);
+        }
     }
 
     /// Forgets archived channels until there is room for one more.

@@ -45,6 +45,8 @@ use crate::{
 const MAX_DELEGATIONS: usize = 4;
 /// Most routers that are connected at the same time. Nodes use one, and the others stand by.
 const MAX_ROUTERS: usize = 16;
+/// Invitations are short-lived bearer secrets.
+pub const MAX_INVITE_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Settings of a [`ControlPlane`].
 #[derive(Clone)]
@@ -132,12 +134,23 @@ pub struct NodeEntry {
     pub is_revoked: bool,
 }
 
-/// The policy and the nodes.
+/// An invitation that has not been used or withdrawn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenInvitation {
+    pub id: InviteId,
+    pub issuer: NodeId,
+    pub expires_at_ms: u64,
+    pub name: Option<NodeName>,
+}
+
+/// The policy, nodes and open invitations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlPlaneStatus {
     pub policy: PolicySnapshot,
     pub nodes: Vec<NodeEntry>,
+    pub invitations: Vec<OpenInvitation>,
 }
 
 /// Changes the control plane. Needs the capability `admin-policy` for `mesh://policy`.
@@ -154,6 +167,7 @@ pub enum AdminCommand {
     /// Refuses all present credentials of all nodes. They have to fetch new ones.
     BumpPolicyEpoch,
     Invite(InviteOptions),
+    WithdrawInvite(InviteId),
     /// Lets a node join without an invitation.
     RegisterNode {
         node: NodeId,
@@ -266,7 +280,8 @@ impl ControlPlane {
     }
 
     pub fn status(&self) -> ControlPlaneStatus {
-        lock(&self.0.registry).status()
+        let now_ms = self.0.clock.now_unix_ms();
+        lock(&self.0.registry).status(now_ms)
     }
 
     /// Changes a copy of the registry, stores it, and only then puts it in place of the old one.
@@ -326,11 +341,17 @@ impl ControlPlane {
     }
 
     /// Creates an invitation that one new node can use once.
-    pub async fn invite(&self, options: InviteOptions) -> Result<Invite, MeshError> {
+    pub async fn invite(
+        &self,
+        issuer: NodeId,
+        options: InviteOptions,
+    ) -> Result<Invite, MeshError> {
         let invite = Invite::new(self.node())?;
         let (id, digest) = (invite.id, invite.secret.digest());
-        self.change(move |registry, now_ms| registry.add_invite(id, digest, options, now_ms))
-            .await?;
+        self.change(move |registry, now_ms| {
+            registry.add_invite(id, digest, issuer, options, now_ms)
+        })
+        .await?;
         Ok(invite)
     }
 
@@ -341,7 +362,11 @@ impl ControlPlane {
             .await
     }
 
-    pub async fn execute(&self, command: AdminCommand) -> Result<AdminReply, MeshError> {
+    pub async fn execute(
+        &self,
+        issuer: NodeId,
+        command: AdminCommand,
+    ) -> Result<AdminReply, MeshError> {
         Ok(match command {
             AdminCommand::AddRule(rule) => AdminReply::RuleAdded(self.add_rule(rule).await?),
             AdminCommand::RemoveRule(id) => {
@@ -355,7 +380,14 @@ impl ControlPlane {
             AdminCommand::BumpPolicyEpoch => {
                 AdminReply::PolicyEpoch(self.bump_policy_epoch().await?)
             }
-            AdminCommand::Invite(options) => AdminReply::Invited(self.invite(options).await?),
+            AdminCommand::Invite(options) => {
+                AdminReply::Invited(self.invite(issuer, options).await?)
+            }
+            AdminCommand::WithdrawInvite(id) => {
+                self.change(move |registry, _| registry.withdraw_invite(id))
+                    .await?;
+                AdminReply::Done
+            }
             AdminCommand::RegisterNode { node, name } => {
                 self.register_node(node, name).await?;
                 AdminReply::Done
@@ -463,7 +495,7 @@ impl ControlPlane {
             }
             Frame::Admin { request, command } => {
                 let reply = match self.authorize(peer, &Target::Policy, MeshCap::ADMIN_POLICY) {
-                    Ok(()) => self.execute(command).await,
+                    Ok(()) => self.execute(peer, command).await,
                     Err(error) => Err(error),
                 };
                 let answer = reply.map(|reply| Frame::AdminReply {
@@ -610,7 +642,12 @@ mod tests {
         let (alice, bob) = (identity(2).node_id(), identity(3).node_id());
         assert!(refusal(mesh.enroll(alice, None, None).await).contains("no invitation"));
 
-        let invite = presented(&mesh.invite(InviteOptions::default()).await.unwrap());
+        let invite = presented(
+            &mesh
+                .invite(identity(9).node_id(), InviteOptions::default())
+                .await
+                .unwrap(),
+        );
         let joined = mesh
             .enroll(alice, None, Some(invite.clone()))
             .await
@@ -622,7 +659,12 @@ mod tests {
             .unwrap();
         assert!(refusal(mesh.enroll(bob, None, Some(invite)).await).contains("used"));
 
-        let invite = presented(&mesh.invite(InviteOptions::default()).await.unwrap());
+        let invite = presented(
+            &mesh
+                .invite(identity(9).node_id(), InviteOptions::default())
+                .await
+                .unwrap(),
+        );
         clock.advance_ms(InviteOptions::DEFAULT_LIFETIME_MS);
         assert!(refusal(mesh.enroll(bob, None, Some(invite)).await).contains("expired"));
     }
@@ -630,7 +672,10 @@ mod tests {
     #[tokio::test]
     async fn knowing_the_number_of_an_invitation_is_not_enough() {
         let mesh = control_plane(&Arc::new(FixedClock::new(NOW))).await;
-        let invite = mesh.invite(InviteOptions::default()).await.unwrap();
+        let invite = mesh
+            .invite(identity(9).node_id(), InviteOptions::default())
+            .await
+            .unwrap();
         let other = Invite::new(mesh.node()).unwrap();
         let guessed = Some((invite.id, other.secret));
         let bob = identity(3).node_id();
@@ -638,6 +683,36 @@ mod tests {
         mesh.enroll(bob, None, Some(presented(&invite)))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn invitations_are_bounded_visible_withdrawable_and_revoked_with_their_issuer() {
+        let mesh = control_plane(&Arc::new(FixedClock::new(NOW))).await;
+        let issuer = identity(9).node_id();
+        mesh.register_node(issuer, "issuer".parse().unwrap())
+            .await
+            .unwrap();
+
+        let too_long = InviteOptions {
+            lifetime_ms: MAX_INVITE_LIFETIME_MS + 1,
+            ..InviteOptions::default()
+        };
+        assert!(mesh.invite(issuer, too_long).await.is_err());
+
+        let first = mesh.invite(issuer, InviteOptions::default()).await.unwrap();
+        assert_eq!(mesh.status().invitations[0].id, first.id);
+        mesh.execute(issuer, AdminCommand::WithdrawInvite(first.id))
+            .await
+            .unwrap();
+        assert!(mesh.status().invitations.is_empty());
+
+        let second = mesh.invite(issuer, InviteOptions::default()).await.unwrap();
+        mesh.revoke_node(NodeRef::Id(issuer)).await.unwrap();
+        assert!(mesh.status().invitations.is_empty());
+        let guest = identity(8).node_id();
+        assert!(
+            refusal(mesh.enroll(guest, None, Some(presented(&second))).await).contains("unknown")
+        );
     }
 
     #[tokio::test]
@@ -656,7 +731,10 @@ mod tests {
 
         mesh.revoke_node(NodeRef::Name(name)).await.unwrap();
         assert!(refusal(mesh.enroll(alice, None, None).await).contains("revoked"));
-        let invite = mesh.invite(InviteOptions::default()).await.unwrap();
+        let invite = mesh
+            .invite(identity(9).node_id(), InviteOptions::default())
+            .await
+            .unwrap();
         let again = mesh.enroll(alice, None, Some(presented(&invite))).await;
         assert!(refusal(again).contains("revoked"));
 

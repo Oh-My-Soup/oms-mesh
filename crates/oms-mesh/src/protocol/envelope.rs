@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::{MAX_CLOCK_SKEW_MS, MAX_ENVELOPE_AGE_MS, REPLY_DEADLINE, WORK_DEADLINE};
 use crate::{
-    address::{ChannelName, MemberAddress, MemberId, ServiceName, TaskId},
+    address::{ChannelName, MemberAddress, MemberId, ServiceName},
     canonical::Canonical,
     caps::MeshCap,
     channels::{DeliveryOutcome, Mention, MessageId},
@@ -232,7 +232,6 @@ pub struct EnvelopeHeader {
     /// for a channel, and as long as the sender does not know it.
     pub to_session: Option<u64>,
     pub sent_at_ms: u64,
-    pub task: Option<TaskId>,
 }
 
 impl EnvelopeHeader {
@@ -305,7 +304,6 @@ impl RelayEnvelope {
                     .as_deref(),
             )
             .number(header.sent_at_ms)
-            .optional(header.task.as_ref().map(TaskId::as_str))
             .bytes(&token.digest())
             .text(body)
     }
@@ -423,7 +421,20 @@ impl RelayReply {
             &Self::canonical(self.request, &self.body),
             &self.signature,
         )?;
-        from_json("reply", &self.body)
+        let mut reply: ReplyBody = from_json("reply", &self.body)?;
+        match &mut reply {
+            ReplyBody::Delivered(DeliveryOutcome::Failed { reason })
+            | ReplyBody::ServiceResponse(ServiceResponse::Failed(reason))
+            | ReplyBody::Refused {
+                message: reason, ..
+            } => *reason = Label::shortened(reason).to_string(),
+            ReplyBody::Delivered(_)
+            | ReplyBody::ServiceResponse(ServiceResponse::Result(_))
+            | ReplyBody::Spawned(_)
+            | ReplyBody::Done
+            | ReplyBody::WrongSession { .. } => {}
+        }
+        Ok(reply)
     }
 }
 
@@ -472,7 +483,6 @@ mod tests {
             seq: 1,
             to_session: Some(7),
             sent_at_ms: NOW,
-            task: None,
         }
     }
 
@@ -500,7 +510,6 @@ mod tests {
                     caps: MeshCap::SPAWN_WORKER,
                     scope: wide.scope().to_vec(),
                     not_after_ms: u64::MAX,
-                    task: None,
                 },
             )
             .unwrap();

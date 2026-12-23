@@ -163,7 +163,10 @@ pub(crate) async fn invite(home: &MeshOne, name: &str, grants: &[(&str, MeshCap)
         grants,
         ..InviteOptions::default()
     };
-    control_plane(home).invite(options).await.unwrap()
+    control_plane(home)
+        .invite(home.node().node(), options)
+        .await
+        .unwrap()
 }
 
 pub(crate) fn join_config(home: &MeshOne, invite: Invite) -> JoinConfig {

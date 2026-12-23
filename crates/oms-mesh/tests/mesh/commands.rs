@@ -176,8 +176,7 @@ async fn a_delegated_credential_can_be_shown_and_explained() {
     let node = home.node();
     let delegate = home.server().node();
     let command = format!(
-        "token delegate {delegate} --caps send-a2a --scope #ops --scope agent://home/* \
-         --for-task t-1 --minutes 5"
+        "token delegate {delegate} --caps send-a2a --scope #ops --scope agent://home/* --minutes 5"
     );
     let token = text(node, &main, &command).await;
     let shown = text(node, &main, &format!("token inspect {token}")).await;
@@ -185,7 +184,6 @@ async fn a_delegated_credential_can_be_shown_and_explained() {
         shown.contains("the signatures are valid in this mesh"),
         "{shown}"
     );
-    assert!(shown.contains("only for task t-1"), "{shown}");
     let scope = format!("send-a2a on #ops agent://{}/*", node.node().to_hex());
     assert!(shown.contains(&scope), "{shown}");
 

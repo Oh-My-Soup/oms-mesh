@@ -6,7 +6,9 @@ use oms_mesh_kernel::{FenceState, MeshKernelError, next_sequence};
 use oms_platform_user::private;
 use serde::{Deserialize, Serialize};
 
-use super::{ControlPlaneStatus, Grant, InviteOptions, NodeEntry};
+use super::{
+    ControlPlaneStatus, Grant, InviteOptions, MAX_INVITE_LIFETIME_MS, NodeEntry, OpenInvitation,
+};
 use crate::{
     address::{NodeName, NodeRef, serde_as_text},
     error::MeshError,
@@ -49,6 +51,7 @@ serde_as_text!(SecretDigest);
 #[serde(deny_unknown_fields)]
 struct PendingInvite {
     digest: SecretDigest,
+    issuer: NodeId,
     expires_at_ms: u64,
     name: Option<NodeName>,
     grants: Vec<Grant>,
@@ -119,10 +122,22 @@ impl Registry {
         self.nodes.get(node)
     }
 
-    pub(super) fn status(&self) -> ControlPlaneStatus {
+    pub(super) fn status(&self, now_ms: u64) -> ControlPlaneStatus {
+        let invitations = self
+            .invites
+            .iter()
+            .filter(|(_, invite)| invite.expires_at_ms > now_ms)
+            .map(|(id, invite)| OpenInvitation {
+                id: *id,
+                issuer: invite.issuer,
+                expires_at_ms: invite.expires_at_ms,
+                name: invite.name.clone(),
+            })
+            .collect();
         ControlPlaneStatus {
             policy: self.policy.clone(),
             nodes: self.nodes.values().cloned().collect(),
+            invitations,
         }
     }
 
@@ -209,6 +224,7 @@ impl Registry {
             fence.revoke_forever(principal);
             Ok(())
         })?;
+        self.invites.retain(|_, invite| invite.issuer != entry.node);
         Ok(entry)
     }
 
@@ -216,6 +232,7 @@ impl Registry {
         let entry = self.find(node)?.clone();
         let principal = entry.node.principal();
         self.change_fence(|fence| fence.revoke_issued(principal))?;
+        self.invites.retain(|_, invite| invite.issuer != entry.node);
         Ok(entry)
     }
 
@@ -223,6 +240,7 @@ impl Registry {
         &mut self,
         id: InviteId,
         digest: [u8; 32],
+        issuer: NodeId,
         options: InviteOptions,
         now_ms: u64,
     ) -> Result<(), MeshError> {
@@ -243,6 +261,13 @@ impl Registry {
         if options.grants.iter().any(|grant| grant.caps.is_empty()) {
             return Err(MeshError::invalid("grant", "it names no capability"));
         }
+        if options.lifetime_ms > MAX_INVITE_LIFETIME_MS {
+            return Err(MeshError::TooLarge {
+                what: "invitation lifetime",
+                size: usize::try_from(options.lifetime_ms).unwrap_or(usize::MAX),
+                limit: usize::try_from(MAX_INVITE_LIFETIME_MS).unwrap_or(usize::MAX),
+            });
+        }
         if let Some(name) = &options.name {
             self.check_free(name)?;
         }
@@ -253,12 +278,20 @@ impl Registry {
             id,
             PendingInvite {
                 digest: SecretDigest(digest),
+                issuer,
                 expires_at_ms,
                 name: options.name,
                 grants: options.grants,
             },
         );
         Ok(())
+    }
+
+    pub(super) fn withdraw_invite(&mut self, id: InviteId) -> Result<(), MeshError> {
+        self.invites
+            .remove(&id)
+            .map(|_| ())
+            .ok_or_else(|| MeshError::not_found("invitation", &id))
     }
 
     fn check_free(&self, name: &NodeName) -> Result<(), MeshError> {

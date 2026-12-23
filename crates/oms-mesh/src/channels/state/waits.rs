@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tokio::sync::oneshot;
 
-use super::BusState;
+use super::{BusState, Origin};
 use crate::{
     address::{MemberAddress, MemberId},
     channels::{BusMessage, WaitRequest},
@@ -116,7 +116,12 @@ impl BusState {
 
     /// Puts a message back that ended a wait whose caller was gone already.
     pub(in crate::channels) fn return_message(&mut self, id: &MemberId, message: &Arc<BusMessage>) {
-        self.enqueue(id, message, true, false);
+        let origin = if message.from.node == self.node {
+            Origin::Local
+        } else {
+            Origin::Remote
+        };
+        self.enqueue(id, message, true, false, origin);
     }
 
     /// Ends each wait on this node that nobody can end any more. Has to be called whenever a member

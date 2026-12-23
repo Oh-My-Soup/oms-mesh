@@ -93,7 +93,7 @@ impl Directory {
                 member: Some(&header.from.member),
                 target: &header.to.policy_target(),
                 caps: opened.body.capability(),
-                task: header.task.as_ref(),
+                task: None,
             },
             now_ms,
         )?;
@@ -209,7 +209,7 @@ impl Directory {
                             member: Some(&opened.header.from.member),
                             target: &Target::Policy,
                             caps: MeshCap::ADMIN_POLICY,
-                            task: opened.header.task.as_ref(),
+                            task: None,
                         },
                         now_ms,
                     )?;
@@ -279,6 +279,9 @@ impl Directory {
         reply: Box<RelayReply>,
     ) -> Result<(), MeshError> {
         self.peer(node, generation)?;
+        // Refuse a forged or malformed reply at the peer that sent it. The origin must stay
+        // connected and keep waiting for a valid answer from this node.
+        reply.open(node)?;
         let request = reply.request;
         let is_awaited = self.peers.get_mut(&request.node).is_some_and(|origin| {
             let is_asked = origin.session == request.session

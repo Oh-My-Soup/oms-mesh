@@ -130,7 +130,7 @@ impl Frame {
         Self::Error {
             request,
             code: error.code(),
-            message: error.to_string(),
+            message: crate::text::Label::shortened(&error.to_string()).to_string(),
         }
     }
 

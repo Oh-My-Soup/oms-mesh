@@ -63,7 +63,6 @@ impl OwnCredential {
                     caps: self.token.caps(),
                     scope: self.token.scope().to_vec(),
                     not_after_ms: self.token.not_after_ms(),
-                    task: self.token.task().cloned(),
                 },
             )?,
         };
@@ -185,7 +184,7 @@ impl BusState {
             member: Some(id),
             target,
             caps,
-            task: own.token.task(),
+            task: None,
         };
         lock(policy)
             .authorize(&own.verified, &access, now_ms)

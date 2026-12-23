@@ -98,12 +98,9 @@ impl ControlPlaneLink {
     ) -> Result<AdminReply, MeshError> {
         match self {
             Self::Local(control_plane) => {
-                control_plane.authorize(
-                    identity.node_id(),
-                    &Target::Policy,
-                    MeshCap::ADMIN_POLICY,
-                )?;
-                control_plane.execute(command).await
+                let issuer = identity.node_id();
+                control_plane.authorize(issuer, &Target::Policy, MeshCap::ADMIN_POLICY)?;
+                control_plane.execute(issuer, command).await
             }
             Self::Remote { .. } => {
                 let frame = Frame::Admin {
@@ -163,7 +160,10 @@ fn enrollment(answer: Frame) -> Result<Enrollment, MeshError> {
 
 pub(crate) fn unexpected(answer: Frame) -> MeshError {
     match answer {
-        Frame::Error { code, message, .. } => MeshError::Remote { code, message },
+        Frame::Error { code, message, .. } => MeshError::Remote {
+            code,
+            message: crate::text::Label::shortened(&message).to_string(),
+        },
         _ => MeshError::malformed("answer", "it does not fit the request"),
     }
 }

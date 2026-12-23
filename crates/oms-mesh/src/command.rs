@@ -32,13 +32,12 @@ pub use self::{
     render::{message_text, policy_text},
 };
 use crate::{
-    address::{
-        ChannelName, MemberId, MemberRef, NodeName, NodeRef, Recipient, ServiceName, TaskId,
-    },
+    address::{ChannelName, MemberId, MemberRef, NodeName, NodeRef, Recipient, ServiceName},
     caps::MeshCap,
     channels::{MAX_PAGE, MessageId},
     error::MeshError,
     identity::NodeId,
+    invite::InviteId,
     policy::RuleEffect,
     text::{Body, Label},
     token::MeshToken,
@@ -134,6 +133,7 @@ pub enum MeshCommand {
         scope: Vec<String>,
         lifetime: Duration,
     },
+    WithdrawInvite(InviteId),
     RegisterNode {
         node: NodeId,
         name: NodeName,
@@ -143,7 +143,6 @@ pub enum MeshCommand {
         agent: Option<MemberId>,
         caps: MeshCap,
         scope: Vec<String>,
-        task: Option<TaskId>,
         lifetime: Duration,
     },
 }
@@ -200,7 +199,7 @@ impl TryFrom<Arguments> for MeshCommand {
                 to: args.required("to")?,
                 text: args.required("text")?,
                 reply_to: args.optional("reply-to")?,
-                progress: args.flag("progress"),
+                progress: args.flag("progress")?,
             },
             "read" => Self::Read {
                 channel: args.optional("channel")?,
@@ -226,7 +225,7 @@ impl TryFrom<Arguments> for MeshCommand {
                 reason: args.optional("reason")?.unwrap_or_default(),
             },
             "peers" => Self::Peers,
-            "expose" => match (args.optional("service")?, args.flag("withdraw")) {
+            "expose" => match (args.optional("service")?, args.flag("withdraw")?) {
                 (Some(service), true) => Self::Withdraw(service),
                 (None, true) => return Err(args.missing("service")),
                 (service, false) => Self::Expose(service),
@@ -244,7 +243,7 @@ impl TryFrom<Arguments> for MeshCommand {
             "policy remove" => Self::RemoveRule(args.required("rule")?),
             "policy revoke" => Self::Revoke {
                 node: args.required("node")?,
-                only_credentials: args.flag("credentials"),
+                only_credentials: args.flag("credentials")?,
             },
             "policy bump" => Self::BumpPolicyEpoch,
             "token show" => Self::ShowToken,
@@ -255,6 +254,7 @@ impl TryFrom<Arguments> for MeshCommand {
                 scope: args.list("scope")?,
                 lifetime: args.minutes()?,
             },
+            "token withdraw" => Self::WithdrawInvite(args.required("invitation")?),
             "token register" => Self::RegisterNode {
                 node: args.required("node")?,
                 name: args.required("name")?,
@@ -264,7 +264,6 @@ impl TryFrom<Arguments> for MeshCommand {
                 agent: args.optional("agent")?,
                 caps: args.required("caps")?,
                 scope: args.list("scope")?,
-                task: args.optional("for-task")?,
                 lifetime: args.minutes()?,
             },
             other => return Err(MeshError::not_found("command", other)),
@@ -395,6 +394,14 @@ mod tests {
             let error = MeshCommand::from_tool(&call).unwrap_err().to_string();
             assert!(error.contains(expected), "{call}: {error}");
         }
+        let error = MeshCommand::from_tool(&json!({
+            "op": "policy revoke",
+            "node": "laptop",
+            "credentials": "yes",
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("credentials"), "{error}");
     }
 
     /// A model only knows what the schema says, so everything in it has to be accepted.

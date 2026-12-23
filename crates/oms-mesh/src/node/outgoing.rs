@@ -215,7 +215,6 @@ impl Inner {
                 .node()
                 .and_then(|node| state.sessions.get(&node).copied()),
             sent_at_ms: self.bus.now_ms(),
-            task: token.task().cloned(),
         };
         let envelope = RelayEnvelope::seal(header, token, &outgoing.body, signer)?;
         let link = state.link.as_ref().ok_or(MeshError::NotConnected)?;
@@ -252,7 +251,7 @@ impl Inner {
         let error = match &answer {
             Frame::Error { code, message, .. } => Some(MeshError::Remote {
                 code: *code,
-                message: message.clone(),
+                message: crate::text::Label::shortened(message).to_string(),
             }),
             _ => None,
         };
@@ -440,7 +439,6 @@ impl Inner {
                 caps: rights.caps,
                 scope,
                 not_after_ms: token.not_after_ms(),
-                task: token.task().cloned(),
             },
         )
     }

@@ -28,7 +28,6 @@ fn rights(delegate: NodeId, parent: &MeshToken, scope: Vec<TargetPattern>) -> At
         caps: MeshCap::SEND_A2A,
         scope,
         not_after_ms: parent.not_after_ms() - 1_000,
-        task: None,
     }
 }
 
@@ -64,7 +63,6 @@ async fn an_agent_with_its_own_key_can_do_only_what_its_node_has_passed_on() {
             lead.id(),
             Attenuation {
                 agent: Some(id("Courier")),
-                task: Some("parcel-7".parse().unwrap()),
                 ..rights(key.node_id(), &own, vec![members_of(&server)])
             },
         )

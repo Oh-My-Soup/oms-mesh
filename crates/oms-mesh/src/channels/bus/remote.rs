@@ -345,13 +345,34 @@ impl ChannelBus {
         member: &MemberId,
         note: SteerNote,
     ) -> Result<(), MeshError> {
-        self.with_state(|state, now_ms| state.steer(member, note, now_ms))
+        self.with_state(|state, now_ms| {
+            if !state.descends_from(member, &note.from) {
+                return Err(MeshError::NotItsWorker {
+                    member: note.from.to_string(),
+                    target: member.to_string(),
+                });
+            }
+            state.steer(member, note, now_ms)
+        })
     }
 
     /// Ends a member. Does not wait for its last answers to arrive, because their way back can lead
     /// through the caller.
-    pub(crate) fn receive_stop(&self, member: &MemberId, reason: Label) -> Result<(), MeshError> {
-        let owed = self.with_state(|state, now_ms| state.kill(member, reason, now_ms))?;
+    pub(crate) fn receive_stop(
+        &self,
+        from: &MemberAddress,
+        member: &MemberId,
+        reason: Label,
+    ) -> Result<(), MeshError> {
+        let owed = self.with_state(|state, now_ms| {
+            if !state.descends_from(member, from) {
+                return Err(MeshError::NotItsWorker {
+                    member: from.to_string(),
+                    target: member.to_string(),
+                });
+            }
+            state.kill(member, reason, now_ms)
+        })?;
         self.send_replies_later(member, owed);
         Ok(())
     }

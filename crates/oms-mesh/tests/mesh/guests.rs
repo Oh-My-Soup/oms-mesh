@@ -441,7 +441,6 @@ async fn a_worker_of_an_agent_with_its_own_key_gets_no_more_than_that() {
                 caps: MeshCap::worker() | MeshCap::SPAWN_WORKER,
                 scope: vec![TargetPattern::members_of(desktop.node().node())],
                 not_after_ms: own.not_after_ms(),
-                task: None,
             },
         )
         .unwrap();

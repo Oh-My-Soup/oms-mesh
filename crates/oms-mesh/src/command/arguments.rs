@@ -206,8 +206,11 @@ impl Arguments {
             .collect()
     }
 
-    pub(super) fn flag(&self, name: &str) -> bool {
-        self.first(name) == Some("true")
+    pub(super) fn flag(&self, name: &str) -> Result<bool, MeshError> {
+        self.first(name)
+            .map(|text| parse(name, text))
+            .transpose()
+            .map(|value| value.unwrap_or(false))
     }
 
     /// A parameter that is written as JSON. It is null if it is missing.

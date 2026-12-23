@@ -128,6 +128,7 @@ impl MeshNode {
             | MeshCommand::AddRule { .. }
             | MeshCommand::RemoveRule(_)
             | MeshCommand::Revoke { .. }
+            | MeshCommand::WithdrawInvite(_)
             | MeshCommand::BumpPolicyEpoch) => self.change_policy(by, command).await,
             command @ (MeshCommand::ShowToken
             | MeshCommand::InspectToken(_)
@@ -378,6 +379,7 @@ impl MeshNode {
                 only_credentials: true,
             } => AdminCommand::RevokeCredentials(node),
             MeshCommand::Revoke { node, .. } => AdminCommand::RevokeNode(node),
+            MeshCommand::WithdrawInvite(id) => AdminCommand::WithdrawInvite(id),
             MeshCommand::BumpPolicyEpoch => AdminCommand::BumpPolicyEpoch,
             _ => return Err(unexpected()),
         };
@@ -403,7 +405,6 @@ impl MeshNode {
                 agent,
                 caps,
                 scope,
-                task,
                 lifetime,
             } => {
                 let names = Names {
@@ -418,7 +419,6 @@ impl MeshNode {
                     caps,
                     scope: names.scope(&scope)?,
                     not_after_ms: own_end.min(self.bus().now_ms().saturating_add(lifetime_ms)),
-                    task,
                 };
                 let token = self.delegate(by, rights)?.encode()?;
                 return output(token.clone(), &json!({"token": token}));

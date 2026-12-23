@@ -252,7 +252,7 @@ pub(super) fn services(bus: &ChannelBus, services: &[ServiceRecord]) -> String {
     or(table(&rows), "no service matches")
 }
 
-/// The rules and nodes that a control plane knows.
+/// The rules, nodes and invitations that a control plane knows.
 pub fn policy_text(status: &ControlPlaneStatus) -> String {
     let policy = &status.policy;
     let rules: Vec<_> = policy
@@ -268,13 +268,29 @@ pub fn policy_text(status: &ControlPlaneStatus) -> String {
             [entry.name.to_string(), entry.node.to_string(), state.into()]
         })
         .collect();
+    let invitations: Vec<_> = status
+        .invitations
+        .iter()
+        .map(|invite| {
+            [
+                invite.id.to_string(),
+                invite
+                    .name
+                    .as_ref()
+                    .map_or_else(|| "(any name)".to_owned(), ToString::to_string),
+                invite.issuer.to_string(),
+                invite.expires_at_ms.to_string(),
+            ]
+        })
+        .collect();
     format!(
-        "policy {}, epoch {}, revocation epoch {}\n\nrules\n{}\n\nnodes\n{}",
+        "policy {}, epoch {}, revocation epoch {}\n\nrules\n{}\n\nnodes\n{}\n\nopen invitations (expiry in Unix milliseconds)\n{}",
         policy.revision,
         policy.policy_epoch,
         policy.revocation_epoch,
         or(table(&rules), "  none, so nothing is allowed"),
-        or(table(&nodes), "  none")
+        or(table(&nodes), "  none"),
+        or(table(&invitations), "  none"),
     )
 }
 

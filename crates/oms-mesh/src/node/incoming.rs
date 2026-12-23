@@ -16,13 +16,14 @@ use crate::{
     },
     roster::MAX_MEMBERS_PER_NODE,
     runtime::lock,
+    text::Label,
     token::MeshToken,
 };
 
 pub(super) fn refused(error: &MeshError) -> ReplyBody {
     ReplyBody::Refused {
         code: error.code(),
-        message: error.to_string(),
+        message: Label::shortened(&error.to_string()).to_string(),
     }
 }
 
@@ -70,7 +71,10 @@ impl Inner {
                 request: None,
                 code,
                 message,
-            } => Err(MeshError::Remote { code, message }),
+            } => Err(MeshError::Remote {
+                code,
+                message: Label::shortened(&message).to_string(),
+            }),
             Frame::Ack { request }
             | Frame::Services { request, .. }
             | Frame::Error {
@@ -131,7 +135,7 @@ impl Inner {
                 member: Some(&header.from.member),
                 target: &header.to.policy_target(),
                 caps: opened.body.capability(),
-                task: header.task.as_ref(),
+                task: None,
             },
             now_ms,
         )?;
@@ -194,7 +198,7 @@ impl Inner {
                     member: Some(&from.member),
                     target: &Target::Policy,
                     caps: MeshCap::ADMIN_POLICY,
-                    task: header.task.as_ref(),
+                    task: None,
                 };
                 let now_ms = self.bus.now_ms();
                 let is_admin = lock(&self.policy)
@@ -221,7 +225,7 @@ impl Inner {
                 done(self.bus.receive_steer(&to.member, note))
             }
             (EnvelopeBody::StopMember(stop), EnvelopeTarget::Member(to)) => {
-                done(self.bus.receive_stop(&to.member, stop.reason))
+                done(self.bus.receive_stop(&from, &to.member, stop.reason))
             }
             (EnvelopeBody::RenewCredential(credential), EnvelopeTarget::Member(to)) => {
                 let renewed = self
@@ -412,7 +416,6 @@ mod tests {
             caps: MeshCap::SEND_A2A,
             scope: vec![TargetPattern::Any],
             not_after_ms: own.not_after_ms(),
-            task: None,
         };
         let passed_on = own.attenuate(&laptop, rights).unwrap();
         let envelope = |from: &str, token: &MeshToken, signer: &MeshIdentity, number: u64| {
@@ -426,7 +429,6 @@ mod tests {
                 seq: number,
                 to_session: Some(7),
                 sent_at_ms: node.bus().now_ms(),
-                task: None,
             };
             let body = EnvelopeBody::DirectMessage(DirectMessage {
                 id: MessageId::new(&laptop.node_id(), 1, number),

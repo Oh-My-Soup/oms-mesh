@@ -14,7 +14,7 @@ use oms_mesh_kernel as kernel;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    address::{MemberAddress, MemberId, NodeName, TaskId, printable},
+    address::{MemberAddress, MemberId, NodeName, printable},
     canonical::Canonical,
     caps::MeshCap,
     error::MeshError,
@@ -79,8 +79,6 @@ pub struct Attenuation {
     pub caps: MeshCap,
     pub scope: Vec<TargetPattern>,
     pub not_after_ms: u64,
-    /// Binds the credential to one task. A credential that is bound stays bound.
-    pub task: Option<TaskId>,
 }
 
 impl Attenuation {
@@ -92,7 +90,6 @@ impl Attenuation {
             .display(&self.caps)
             .list(&self.scope)
             .number(self.not_after_ms)
-            .optional(self.task.as_ref().map(TaskId::as_str))
     }
 }
 
@@ -171,11 +168,6 @@ impl MeshToken {
             .map_or(self.grant.not_after_ms, |rights| rights.not_after_ms)
     }
 
-    /// The task that the credential is bound to.
-    pub fn task(&self) -> Option<&TaskId> {
-        self.last_rights().and_then(|rights| rights.task.as_ref())
-    }
-
     /// Passes the credential on, signed by its holder. This needs no connection.
     ///
     /// Fails if `holder` does not hold it, or if the result would be wider than this one in any
@@ -250,7 +242,7 @@ impl MeshToken {
                     caps: block.rights.caps.kernel(),
                     scope: kernel_scope(&block.rights.scope),
                     not_after_ms: block.rights.not_after_ms,
-                    task: block.rights.task.as_ref().map(|task| task.as_str().into()),
+                    task: None,
                 })
                 .collect(),
         }
@@ -447,9 +439,6 @@ impl fmt::Display for MeshToken {
             if let Some(agent) = &rights.agent {
                 write!(f, ", as its member {agent}")?;
             }
-            if let Some(task) = &rights.task {
-                write!(f, ", only for task {task}")?;
-            }
         }
         Ok(())
     }
@@ -494,7 +483,6 @@ mod tests {
             caps: MeshCap::SEND_A2A,
             scope: patterns(&["#build-*"]),
             not_after_ms: 5_000,
-            task: Some("t-1".parse().unwrap()),
         }
     }
 
@@ -511,7 +499,6 @@ mod tests {
         assert_eq!(verified.holder(), bob.node_id());
         assert_eq!(read.caps(), MeshCap::SEND_A2A);
         assert_eq!(read.not_after_ms(), 5_000);
-        assert_eq!(read.task().unwrap().as_str(), "t-1");
     }
 
     #[test]
@@ -549,15 +536,6 @@ mod tests {
             }),
             MeshKernelError::ScopeWidened { hop: 1 }
         );
-        for task in [Some("t-2".parse().unwrap()), None] {
-            assert_eq!(
-                refused(Attenuation {
-                    task,
-                    ..good.clone()
-                }),
-                MeshKernelError::TaskChanged { hop: 1 }
-            );
-        }
     }
 
     #[test]

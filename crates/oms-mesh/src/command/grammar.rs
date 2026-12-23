@@ -343,18 +343,21 @@ pub(super) const OPERATIONS: &[Operation] = &[
         ],
     ),
     operation(
+        "token withdraw",
+        "Withdraws an unused invitation.",
+        &[param(
+            "invitation",
+            Shape::Word,
+            "the non-secret invitation ID shown by `policy show`",
+        )],
+    ),
+    operation(
         "token delegate",
         "Passes a part of your rights on.",
         &[
             NODE_ID,
             param("caps", Shape::Value, "what may be done with it"),
             SCOPE,
-            param(
-                "agent",
-                Shape::Value,
-                "the ID is the key of this member of this node",
-            ),
-            param("for-task", Shape::Value, "binds the credential to a task"),
             MINUTES,
         ],
     ),

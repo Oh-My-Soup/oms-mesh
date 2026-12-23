@@ -5,6 +5,7 @@ use std::sync::Arc;
 use oms_mesh_kernel::automatic_reply;
 
 use super::{BusState, LocalMember, Origin, Unseen};
+use crate::channels::handle::HostedEvent;
 use crate::{
     address::{ChannelName, MemberAddress, MemberId, Recipient},
     caps::MeshCap,
@@ -377,20 +378,12 @@ impl BusState {
                 return DeliveryOutcome::Injected;
             }
             // The caller of the wait gave up just now, so the message goes to the mailbox.
-            return self.enqueue(id, message, wakes, false);
+            return self.enqueue(id, message, wakes, false, origin);
         }
         if idle && wakes && live.takes_turns {
-            if origin == Origin::Remote && !self.spend_wake(&message.from.node, now_ms) {
-                return match message.to {
-                    Destination::Channel(_) => self.enqueue(id, message, false, true),
-                    Destination::Member(_) => {
-                        failed("your node has started too many turns here, try again later")
-                    }
-                };
-            }
-            return self.start_turn(id, Some(message), now_ms);
+            return self.start_turn(id, Some((message, origin)), now_ms);
         }
-        self.enqueue(id, message, wakes, idle)
+        self.enqueue(id, message, wakes, idle, origin)
     }
 
     pub(super) fn enqueue(
@@ -399,6 +392,7 @@ impl BusState {
         message: &Arc<BusMessage>,
         wakes: bool,
         idle: bool,
+        origin: Origin,
     ) -> DeliveryOutcome {
         let Ok((_, live)) = self.live(id) else {
             return failed("it has ended");
@@ -406,6 +400,7 @@ impl BusState {
         let unseen = Unseen {
             message: Arc::clone(message),
             wakes,
+            wake_source: (wakes && origin == Origin::Remote).then_some(message.from.node),
         };
         match live.mailbox.push(unseen) {
             Ok(_) if idle => DeliveryOutcome::Queued,
@@ -426,9 +421,35 @@ impl BusState {
     fn start_turn(
         &mut self,
         id: &MemberId,
-        message: Option<&Arc<BusMessage>>,
+        message: Option<(&Arc<BusMessage>, Origin)>,
         now_ms: u64,
     ) -> DeliveryOutcome {
+        let queued_source = self
+            .members
+            .get(id)
+            .and_then(|member| member.live.as_ref())
+            .and_then(|live| {
+                live.mailbox
+                    .entries()
+                    .iter()
+                    .find_map(|entry| entry.item.wake_source)
+            });
+        let direct_source = message
+            .and_then(|(message, origin)| (origin == Origin::Remote).then_some(message.from.node));
+        if let Some(node) = queued_source.or(direct_source) {
+            if !self.spend_wake(&node, now_ms) {
+                return match message {
+                    Some((message, origin)) if matches!(message.to, Destination::Channel(_)) => {
+                        self.enqueue(id, message, false, true, origin)
+                    }
+                    _ => failed("your node has started too many turns here, try again later"),
+                };
+            }
+        }
+        let turn_id = match self.next_number() {
+            Ok(turn_id) => turn_id,
+            Err(error) => return failed(&error.to_string()),
+        };
         let address = MemberAddress::new(self.node, id.clone());
         let Ok((record, live)) = self.live(id) else {
             return failed("it has ended");
@@ -440,7 +461,7 @@ impl BusState {
         let unseen = live.mailbox.take_all().into_iter();
         let messages: Vec<_> = unseen
             .map(|entry| entry.item.message)
-            .chain(message.cloned())
+            .chain(message.map(|(message, _)| Arc::clone(message)))
             .collect();
         live.turn = Turn {
             asked: messages
@@ -455,11 +476,15 @@ impl BusState {
                 .collect(),
             answered: Vec::new(),
         };
-        permit.send(MemberEvent::Wake(WakeTurn {
-            messages,
-            missed: std::mem::take(&mut live.missed),
-            revived,
-        }));
+        live.turn_id = Some(turn_id);
+        permit.send(HostedEvent {
+            event: MemberEvent::Wake(WakeTurn {
+                messages,
+                missed: std::mem::take(&mut live.missed),
+                revived,
+            }),
+            turn_id,
+        });
         self.set_state(id, MemberState::Working, None, now_ms);
         if revived {
             DeliveryOutcome::Revived
@@ -468,20 +493,26 @@ impl BusState {
         }
     }
 
-    /// Notes that the host starts a turn by itself, for example for the input of a person. Returns
-    /// `false` if there was a turn already.
+    /// Notes that the host starts a turn by itself, for example for the input of a person.
     pub(in crate::channels) fn begin_turn(
         &mut self,
         id: &MemberId,
         now_ms: u64,
-    ) -> Result<bool, MeshError> {
+    ) -> Result<(bool, u64), MeshError> {
         let (record, live) = self.live(id)?;
         let was_idle = matches!(record.state, MemberState::Idle | MemberState::Parked);
-        if was_idle {
-            live.turn = Turn::default();
-            self.set_state(id, MemberState::Working, None, now_ms);
+        if !was_idle {
+            let turn_id = live
+                .turn_id
+                .ok_or_else(|| MeshError::invalid("turn", format!("`{id}` has no active turn")))?;
+            return Ok((false, turn_id));
         }
-        Ok(was_idle)
+        let turn_id = self.next_number()?;
+        let (_, live) = self.live(id)?;
+        live.turn = Turn::default();
+        live.turn_id = Some(turn_id);
+        self.set_state(id, MemberState::Working, None, now_ms);
+        Ok((true, turn_id))
     }
 
     /// The answers that a turn owes at its end: one to everybody who started it with a question and
@@ -522,6 +553,43 @@ impl BusState {
         replies.reverse();
         replies
     }
+    pub(in crate::channels) fn finish_turn(
+        &mut self,
+        id: &MemberId,
+        generation: u64,
+        turn_id: u64,
+        outcome: &TurnOutcome,
+    ) -> Vec<AutomaticReply> {
+        let is_current = self
+            .members
+            .get(id)
+            .and_then(|member| member.live.as_ref())
+            .is_some_and(|live| live.generation == generation && live.turn_id == Some(turn_id));
+        if !is_current {
+            return Vec::new();
+        }
+        let owed = self.owed_replies(id, outcome);
+        if let Ok((_, live)) = self.live(id) {
+            live.turn_id = None;
+        }
+        owed
+    }
+
+    pub(in crate::channels) fn complete_turn(
+        &mut self,
+        id: &MemberId,
+        generation: u64,
+        now_ms: u64,
+    ) {
+        let is_finishing = self
+            .members
+            .get(id)
+            .and_then(|member| member.live.as_ref())
+            .is_some_and(|live| live.generation == generation && live.turn_id.is_none());
+        if is_finishing {
+            self.end_turn(id, now_ms);
+        }
+    }
 
     /// Ends a turn. A new one starts at once if a message that asks for it arrived in between.
     pub(in crate::channels) fn end_turn(&mut self, id: &MemberId, now_ms: u64) {
@@ -534,6 +602,7 @@ impl BusState {
         let asks_again =
             live.takes_turns && live.mailbox.entries().iter().any(|entry| entry.item.wakes);
         live.wait = None;
+        live.turn_id = None;
         self.set_state(id, MemberState::Idle, None, now_ms);
         if asks_again {
             self.start_turn(id, None, now_ms);

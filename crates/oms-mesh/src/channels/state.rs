@@ -22,7 +22,7 @@ pub(super) use self::{
 };
 use super::{
     BusEvent, BusMessage, MAILBOX_CAPACITY, MemberEvent, MessageId, SteerNote, TurnOutcome, Unread,
-    message::same_name,
+    handle::HostedEvent, message::same_name,
 };
 use crate::{
     address::{ChannelName, MemberAddress, MemberId, MemberRef, NodeName, NodeRef},
@@ -121,6 +121,8 @@ struct Unseen {
     message: Arc<BusMessage>,
     /// It asks for a turn. If the member ends its turn without having seen it, a new one starts.
     wakes: bool,
+    /// The remote node whose wake budget the next turn spends.
+    wake_source: Option<NodeId>,
 }
 
 /// The parts of a member that exist only until it ends.
@@ -131,10 +133,11 @@ struct Live {
     /// Messages of channels that the member did not get, because its mailbox was full or its
     /// credential was out of date.
     missed: u64,
-    events: mpsc::Sender<MemberEvent>,
+    events: mpsc::Sender<HostedEvent>,
     killed: watch::Sender<Option<Label>>,
     wait: Option<ActiveWait>,
     turn: Turn,
+    turn_id: Option<u64>,
     takes_turns: bool,
     answers_automatically: bool,
     credential: Option<Arc<OwnCredential>>,
@@ -259,7 +262,7 @@ impl BusState {
         &mut self,
         spec: MemberSpec,
         credential: Option<Arc<OwnCredential>>,
-        events: mpsc::Sender<MemberEvent>,
+        events: mpsc::Sender<HostedEvent>,
         killed: watch::Sender<Option<Label>>,
         now_ms: u64,
     ) -> Result<u64, MeshError> {
@@ -329,6 +332,7 @@ impl BusState {
             killed,
             wait: None,
             turn: Turn::default(),
+            turn_id: None,
             takes_turns: spec.takes_turns,
             answers_automatically: spec.answers_automatically,
             credential,
@@ -377,6 +381,29 @@ impl BusState {
             .get(id)
             .map(|member| &member.record)
             .ok_or_else(|| MeshError::not_found("member", id))
+    }
+
+    pub(super) fn is_current(&self, id: &MemberId, generation: u64) -> bool {
+        self.members
+            .get(id)
+            .and_then(|member| member.live.as_ref())
+            .is_some_and(|live| live.generation == generation)
+    }
+
+    pub(super) fn close(&mut self, now_ms: u64) {
+        let members: Vec<_> = self.members.keys().cloned().collect();
+        for id in members {
+            if let Some(member) = self.members.get_mut(&id) {
+                member.live = None;
+                member.record.state = MemberState::Stopped;
+                member.record.waiting_for = None;
+                member.record.updated_at_ms = now_ms;
+            }
+            self.note_change(&id);
+        }
+        self.remote.clear();
+        self.is_connected = false;
+        self.changed.clear();
     }
 
     fn set_state(
@@ -475,11 +502,29 @@ impl BusState {
             ));
         }
         let was_idle = matches!(record.state, MemberState::Idle | MemberState::Parked);
+        if was_idle && note.from.node != self.node && !self.spend_wake(&note.from.node, now_ms) {
+            return Err(MeshError::Busy(
+                "this node has started too many turns here, try again later".into(),
+            ));
+        }
+        let turn_id = if was_idle {
+            self.next_number()?
+        } else {
+            self.live(id)?
+                .1
+                .turn_id
+                .ok_or_else(|| MeshError::invalid("turn", format!("`{id}` has no active turn")))?
+        };
+        let (_, live) = self.live(id)?;
         live.events
-            .try_send(MemberEvent::Steer(note))
+            .try_send(HostedEvent {
+                event: MemberEvent::Steer(note),
+                turn_id,
+            })
             .map_err(|_| MeshError::Busy(format!("the host of `{id}`")))?;
         if was_idle {
             live.turn = Turn::default();
+            live.turn_id = Some(turn_id);
             self.set_state(id, MemberState::Working, None, now_ms);
         }
         Ok(())

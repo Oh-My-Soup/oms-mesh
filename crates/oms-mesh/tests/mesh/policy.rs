@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use oms_mesh::{
     address::{ChannelName, MemberAddress, NodeRef},
     caps::MeshCap,
-    channels::{RemoteDelivery, TurnOutcome, WaitRequest},
+    channels::{MemberEvent, RemoteDelivery, TurnOutcome, WaitRequest},
     error::MeshError,
     joined::{JoinConfig, JoinedMesh},
     one::MeshOneConfig,
@@ -383,6 +383,44 @@ async fn a_node_can_start_only_so_many_turns_elsewhere_until_a_person_is_there()
     let receipt = eager.send(to_member(scout.address(), "hey")).await.unwrap();
     assert_eq!(receipt.undelivered(), None);
     soon("a turn", next_turn(&scout)).await;
+}
+
+/// A remote message that arrives during a turn must spend the budget when it starts the next turn.
+#[tokio::test]
+async fn queued_remote_messages_also_spend_the_wake_budget() {
+    let home = home().await;
+    let (laptop, server) = (
+        join_as_peer(&home, "laptop").await,
+        join_as_peer(&home, "server").await,
+    );
+    let (eager, scout) = (agent(laptop.bus(), "Eager"), agent(server.bus(), "Scout"));
+    sees(laptop.bus(), scout.address()).await;
+    eager.begin_turn().unwrap();
+    eager
+        .send(to_member(scout.address(), "first"))
+        .await
+        .unwrap();
+    next_turn(&scout).await;
+
+    let mut turns = 1;
+    loop {
+        let receipt = eager
+            .send(to_member(scout.address(), "while you work"))
+            .await
+            .unwrap();
+        assert_eq!(receipt.undelivered(), None);
+        scout
+            .finish_turn(TurnOutcome::Finished("done".into()))
+            .await;
+        match tokio::time::timeout(SOON, scout.next_event()).await {
+            Err(_) => break,
+            Ok(Some(MemberEvent::Wake(_))) => {}
+            other => panic!("unexpected event after a queued wake: {other:?}"),
+        }
+        turns += 1;
+        assert!(turns < 100, "queued messages bypassed the wake budget");
+    }
+    assert!(turns >= 10, "{turns} turns are too few to work together");
 }
 
 /// Asks for something that only a node with the right to it may do.

@@ -81,7 +81,6 @@ pub struct MeshOne {
     server: OwnServer,
     endpoints: Vec<Endpoint>,
     _listeners: Vec<Background>,
-    _dir: Option<DataDir>,
 }
 
 /// Ends the connections of a server when it is dropped.
@@ -91,6 +90,12 @@ struct OwnServer(MeshServer);
 impl Drop for OwnServer {
     fn drop(&mut self) {
         self.0.close();
+    }
+}
+
+impl Drop for MeshOne {
+    fn drop(&mut self) {
+        self.node.bus().close();
     }
 }
 
@@ -192,13 +197,14 @@ impl MeshOne {
                 server.listen(listener).await;
             }));
         }
-        Ok(Self {
+        let mesh = Self {
             node,
             server,
             endpoints,
             _listeners: listeners,
-            _dir: parts.dir,
-        })
+        };
+        mesh.node.bus().hold_data_dir(parts.dir);
+        Ok(mesh)
     }
 
     /// The local node. Its [`execute`](MeshNode::execute) carries out `/swarm` and `/mesh`.
@@ -218,5 +224,31 @@ impl MeshOne {
     /// The addresses at which this process listens, with the ports that the system chose.
     pub fn endpoints(&self) -> &[Endpoint] {
         &self.endpoints
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::channels::{MemberSpec, OutgoingMessage};
+
+    #[tokio::test]
+    async fn dropping_the_mesh_closes_old_handles_and_keeps_the_directory_locked() {
+        let root = TempDir::new().unwrap();
+        let mut config = MeshOneConfig::in_memory();
+        config.data_dir = Some(root.path().join("mesh"));
+        let mesh = MeshOne::start(config.clone()).await.unwrap();
+        let member = mesh.bus().register(MemberSpec::main()).unwrap();
+
+        drop(mesh);
+        assert!(member.next_event().await.is_none());
+        let message = OutgoingMessage::new("all".parse().unwrap(), "late".parse().unwrap());
+        assert!(member.send(message).await.is_err());
+        MeshOne::start(config.clone()).await.unwrap();
+
+        drop(member);
+        drop(MeshOne::start(config).await.unwrap());
     }
 }

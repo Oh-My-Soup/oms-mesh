@@ -5,8 +5,8 @@
 
 use std::{
     fmt,
-    fs::{self, File},
-    io::{self, ErrorKind, Read, Write},
+    fs::File,
+    io::{ErrorKind, Read, Write},
     path::Path,
     str::FromStr,
 };
@@ -232,8 +232,7 @@ impl MeshIdentity {
 
     /// Reads a key that [`Self::save_new`] wrote. Fails if other users can read or change it.
     pub fn load(path: &Path) -> Result<Self, MeshError> {
-        private::check_owner_only(path)?;
-        check_hidden_from_others(path)?;
+        private::check_private(path)?;
         let mut text = Zeroizing::new(String::new());
         File::open(path)?
             .take(MAX_KEY_FILE_BYTES)
@@ -269,33 +268,9 @@ impl MeshIdentity {
     }
 }
 
-/// On Windows the access rules that [`private::check_owner_only`] looks at cover reading too.
-#[cfg_attr(
-    windows,
-    expect(
-        clippy::unnecessary_wraps,
-        reason = "only the Unix version has something to refuse"
-    )
-)]
-fn check_hidden_from_others(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        const FOR_OTHERS: u32 = 0o077;
-        let mode = fs::symlink_metadata(path)?.permissions().mode();
-        if mode & FOR_OTHERS != 0 {
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                format!("other users can read `{}`", path.display()),
-            ));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use tempfile::TempDir;
 
     use super::*;
@@ -383,7 +358,7 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
         let error = MeshIdentity::load(&path).unwrap_err();
         assert!(
-            error.to_string().contains("other users can read"),
+            error.to_string().contains("other users can access"),
             "{error}"
         );
     }
