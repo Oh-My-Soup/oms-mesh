@@ -168,7 +168,7 @@ impl ChannelBus {
             }
             let leads = [MemberId::main(), MemberId::operator()].contains(&by.id);
             let is_other = address != actor && address.member != MemberId::operator();
-            if !(is_other && (leads || state.is_controlled_by(&address.member, &actor))) {
+            if !(is_other && (leads || state.is_controlled_by_local(&address.member, by))) {
                 return Err(MeshError::NotItsWorker {
                     member: by.id.to_string(),
                     target: address.member.to_string(),

@@ -166,10 +166,20 @@ impl Live {
     }
 }
 
+/// One link in a worker's immutable ownership ancestry captured at registration time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Controller {
+    /// A specific live generation of a member on this node.
+    Local(MemberKey),
+    /// A member of another node.
+    Remote(MemberAddress),
+}
+
 #[derive(Debug)]
 struct LocalMember {
     record: MemberRecord,
     live: Option<Live>,
+    controllers: Vec<Controller>,
 }
 
 /// What this node knows about another one.
@@ -338,6 +348,7 @@ impl BusState {
             self.open_channel(channel)?;
         }
         let generation = self.next_number()?;
+        let controllers = self.controllers_for(spec.spawned_by.as_ref());
         let record = MemberRecord {
             member_id: spec.id.clone(),
             node_id: self.node,
@@ -369,10 +380,43 @@ impl BusState {
             LocalMember {
                 record,
                 live: Some(live),
+                controllers,
             },
         );
         self.note_change(&id);
         Ok(MemberKey { id, generation })
+    }
+
+    /// Captures the immutable ownership ancestry of a newly registered member while its local
+    /// spawner is live, so later name reuse or eviction cannot hijack or break control.
+    fn controllers_for(&self, spawned_by: Option<&MemberAddress>) -> Vec<Controller> {
+        let Some(spawner) = spawned_by else {
+            return Vec::new();
+        };
+        if spawner.node != self.node {
+            return vec![Controller::Remote(spawner.clone())];
+        }
+        let Some(parent) = self.members.get(&spawner.member) else {
+            return Vec::new();
+        };
+        let Some(live) = &parent.live else {
+            return Vec::new();
+        };
+        let mut controllers = Vec::with_capacity(parent.controllers.len().saturating_add(1));
+        controllers.push(Controller::Local(MemberKey {
+            id: spawner.member.clone(),
+            generation: live.generation,
+        }));
+        let limit = MAX_MEMBERS_PER_NODE.saturating_add(1);
+        for ancestor in &parent.controllers {
+            if controllers.len() >= limit {
+                break;
+            }
+            if !controllers.contains(ancestor) {
+                controllers.push(ancestor.clone());
+            }
+        }
+        controllers
     }
 
     fn forget_oldest_ended(&mut self) -> bool {
@@ -565,31 +609,35 @@ impl BusState {
         Ok(())
     }
 
-    /// Whether `actor` may steer and end a member of this node: if it has started the member,
+    /// Whether a live member of this node may steer and end `id`, because this exact generation
+    /// started `id` directly or through other workers here.
+    pub(super) fn is_controlled_by_local(&self, id: &MemberId, actor: &MemberKey) -> bool {
+        let Some(member) = self.members.get(id) else {
+            return false;
+        };
+        member
+            .controllers
+            .iter()
+            .any(|controller| matches!(controller, Controller::Local(key) if key == actor))
+    }
+
+    /// Whether a member of another node may steer and end `id`: if it has started the member,
     /// directly or through others. The main agent and the operator of a node may do so for all
-    /// members of their node.
+    /// workers that their node started here.
     pub(super) fn is_controlled_by(&self, id: &MemberId, actor: &MemberAddress) -> bool {
         let leads = [MemberId::main(), MemberId::operator()].contains(&actor.member);
-        let mut next = self
-            .record(id)
-            .ok()
-            .and_then(|record| record.spawned_by.clone());
-        // Each step moves to a member that existed earlier, but names can be used again.
-        for _ in 0..self.members.len() {
-            match next {
-                Some(address) if address == *actor || (leads && address.node == actor.node) => {
-                    return true;
+        let Some(member) = self.members.get(id) else {
+            return false;
+        };
+        member
+            .controllers
+            .iter()
+            .any(|controller| match controller {
+                Controller::Remote(address) => {
+                    address == actor || (leads && address.node == actor.node)
                 }
-                Some(address) if address.node == self.node => {
-                    next = self
-                        .record(&address.member)
-                        .ok()
-                        .and_then(|record| record.spawned_by.clone());
-                }
-                _ => return false,
-            }
-        }
-        false
+                Controller::Local(_) => false,
+            })
     }
 
     pub(super) fn take_unread(&mut self, id: &MemberId) -> Result<Unread, MeshError> {

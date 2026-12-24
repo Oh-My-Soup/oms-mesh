@@ -221,3 +221,95 @@ async fn each_instruction_from_another_node_counts_as_a_turn() {
     bus.operator_active();
     steer().unwrap();
 }
+
+#[tokio::test]
+async fn reusing_a_stopped_worker_name_does_not_transfer_control_of_its_children() {
+    let bus = open(None).await;
+    let main = bus.register(MemberSpec::main()).unwrap();
+    let laptop_lead = MemberAddress::new(node(2), "Lead".parse().unwrap());
+    let desk_lead = MemberAddress::new(node(3), "Lead".parse().unwrap());
+
+    // Local hierarchy: home/main -> home/Parent -> home/Child.
+    let parent = bus
+        .register(MemberSpec {
+            spawned_by: Some(main.address().clone()),
+            ..spec("Parent")
+        })
+        .unwrap();
+    let child = bus
+        .register(MemberSpec {
+            spawned_by: Some(parent.address().clone()),
+            ..spec("Child")
+        })
+        .unwrap();
+    child.begin_turn().unwrap();
+
+    // Parent stops; remote laptop/Lead reuses the name `Parent`.
+    drop(parent);
+    let imposter = bus
+        .register(MemberSpec {
+            spawned_by: Some(laptop_lead.clone()),
+            ..spec("Parent")
+        })
+        .unwrap();
+
+    // Neither laptop/Lead nor the new Parent generation may steer or kill Child.
+    let note = SteerNote {
+        from: laptop_lead.clone(),
+        note: "hijacked".parse().unwrap(),
+    };
+    assert!(matches!(
+        bus.receive_steer(child.id(), note),
+        Err(MeshError::NotItsWorker { .. })
+    ));
+    assert!(matches!(
+        bus.receive_stop(&laptop_lead, child.id(), "hijacked".parse().unwrap()),
+        Err(MeshError::NotItsWorker { .. })
+    ));
+    let target: MemberRef = "Child".parse().unwrap();
+    assert!(matches!(
+        bus.steer(imposter.id(), &target, "hijacked".parse().unwrap())
+            .await,
+        Err(MeshError::NotItsWorker { .. })
+    ));
+    assert!(matches!(
+        bus.kill(imposter.id(), &target, "hijacked".parse().unwrap())
+            .await,
+        Err(MeshError::NotItsWorker { .. })
+    ));
+
+    // Legitimate remote ancestry survives reuse of an intermediate stopped worker's name.
+    let guest_parent = bus
+        .register(MemberSpec {
+            spawned_by: Some(laptop_lead.clone()),
+            ..spec("GuestParent")
+        })
+        .unwrap();
+    let guest_child = bus
+        .register(MemberSpec {
+            spawned_by: Some(guest_parent.address().clone()),
+            ..spec("GuestChild")
+        })
+        .unwrap();
+    guest_child.begin_turn().unwrap();
+    drop(guest_parent);
+    let _desk_parent = bus
+        .register(MemberSpec {
+            spawned_by: Some(desk_lead.clone()),
+            ..spec("GuestParent")
+        })
+        .unwrap();
+    let desk_note = SteerNote {
+        from: desk_lead.clone(),
+        note: "not yours".parse().unwrap(),
+    };
+    assert!(matches!(
+        bus.receive_steer(guest_child.id(), desk_note),
+        Err(MeshError::NotItsWorker { .. })
+    ));
+    let laptop_note = SteerNote {
+        from: laptop_lead.clone(),
+        note: "still yours".parse().unwrap(),
+    };
+    bus.receive_steer(guest_child.id(), laptop_note).unwrap();
+}
