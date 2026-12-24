@@ -93,9 +93,18 @@ impl ChannelBus {
         self.0.clock.now_unix_ms()
     }
 
-    /// Fails unless a member of this node has all of these capabilities.
+    /// Fails unless a member of this node runs and has all of these capabilities.
     pub(crate) fn require(&self, member: &MemberId, caps: MeshCap) -> Result<(), MeshError> {
         self.with_state(|state, _| state.require(member, caps))
+    }
+
+    /// Atomically checks capabilities of a live member and captures its own credential, if any.
+    pub(crate) fn require_credential(
+        &self,
+        member: &MemberId,
+        caps: MeshCap,
+    ) -> Result<Option<Arc<OwnCredential>>, MeshError> {
+        self.with_state(|state, _| state.require_credential(member, caps))
     }
 
     pub(crate) fn resolve_node(&self, node: &NodeRef) -> Result<NodeId, MeshError> {
@@ -380,6 +389,7 @@ impl ChannelBus {
             let owed = state.kill(member, reason, now_ms)?;
             Ok((key, owed))
         })?;
+        self.0.credential_renewed.notify_waiters();
         self.send_replies_later(&member, owed);
         Ok(())
     }

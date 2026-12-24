@@ -89,11 +89,29 @@ impl BusState {
         self.members.get(id)?.live.as_ref()?.credential.clone()
     }
 
-    /// Like [`Self::credential`], but never that of a later member with the same name.
-    pub(in crate::channels) fn credential_of(&self, key: &MemberKey) -> Option<Arc<OwnCredential>> {
-        self.is_current(key)
-            .then(|| self.credential(&key.id))
-            .flatten()
+    /// Like [`Self::credential`], but fails with [`MeshError::NotRunning`] if the member has
+    /// ended rather than conflating an ended member with one that uses this node's credential.
+    pub(in crate::channels) fn credential_of(
+        &self,
+        key: &MemberKey,
+    ) -> Result<Option<Arc<OwnCredential>>, MeshError> {
+        self.ensure_current(key)?;
+        Ok(self.credential(&key.id))
+    }
+
+    /// The credential to use when sending an automatic reply: the member's live credential (so a
+    /// renewal is picked up) while it still runs, or the credential captured when the reply was
+    /// created once it has ended.
+    pub(in crate::channels) fn credential_for_reply(
+        &self,
+        key: &MemberKey,
+        captured: &Option<Arc<OwnCredential>>,
+    ) -> Option<Arc<OwnCredential>> {
+        if self.is_current(key) {
+            self.credential(&key.id)
+        } else {
+            captured.clone()
+        }
     }
 
     /// Replaces the credential of a member that another node has started, and that of the workers
@@ -135,6 +153,16 @@ impl BusState {
         caps: MeshCap,
     ) -> Result<(), MeshError> {
         self.capable(id, caps).map(|_| ())
+    }
+
+    /// Atomically checks that a live member has all of `caps` and returns its own credential, if
+    /// any, avoiding a TOCTOU fallback to the node credential if the member ends immediately after.
+    pub(in crate::channels) fn require_credential(
+        &self,
+        id: &MemberId,
+        caps: MeshCap,
+    ) -> Result<Option<Arc<OwnCredential>>, MeshError> {
+        self.capable(id, caps).map(|own| own.cloned())
     }
 
     fn capable(
@@ -236,14 +264,16 @@ impl BusState {
     }
 
     /// Fails if a member must not give an automatic answer. Its capabilities do not matter, because
-    /// whoever started it wants its result. After its end, only this node says that it has ended.
+    /// whoever started it wants its result. Once the member has ended, the credential captured when
+    /// the reply was produced still governs whether it may answer.
     pub(in crate::channels) fn may_answer(
         &self,
         key: &MemberKey,
+        captured: &Option<Arc<OwnCredential>>,
         target: &Target,
         now_ms: u64,
     ) -> Result<(), MeshError> {
-        match self.credential_of(key) {
+        match self.credential_for_reply(key, captured) {
             Some(own) => self.authorize(&key.id, &own, target, MeshCap::SEND_A2A, now_ms),
             None => Ok(()),
         }

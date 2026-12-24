@@ -269,8 +269,7 @@ impl MeshNode {
     /// Passes a part of the rights of `by` on, for example to an agent with a key of its own. `by`
     /// needs all capabilities that it passes on.
     pub fn delegate(&self, by: &MemberId, rights: Attenuation) -> Result<MeshToken, MeshError> {
-        self.inner.bus.require(by, rights.caps)?;
-        match self.inner.bus.credential(by) {
+        match self.inner.bus.require_credential(by, rights.caps)? {
             Some(own) => {
                 let holder = own.identity.as_ref().unwrap_or(&self.inner.identity);
                 own.token.attenuate(holder, rights)
@@ -291,12 +290,11 @@ impl MeshNode {
         by: &MemberId,
         command: AdminCommand,
     ) -> Result<AdminReply, MeshError> {
-        let bus = &self.inner.bus;
-        // A member can end during the check. It must not get the rights of its node by that.
-        let before = bus.credential(by);
-        bus.check(by, &Target::Policy, MeshCap::ADMIN_POLICY)
+        let own = self
+            .inner
+            .bus
+            .check_credential_of(by, &Target::Policy, MeshCap::ADMIN_POLICY)
             .await?;
-        let own = bus.credential(by).or(before);
         let actor = AdminActor {
             member: Some(MemberAddress::new(self.node(), by.clone())),
             credential: own.as_ref().map(|own| own.token.clone()),

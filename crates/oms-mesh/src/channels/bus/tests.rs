@@ -6,7 +6,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::{
-    channels::{MemberEvent, SteerNote},
+    channels::{MemberEvent, MessageId, SteerNote},
     identity::MeshIdentity,
     roster::MemberState,
 };
@@ -312,4 +312,215 @@ async fn reusing_a_stopped_worker_name_does_not_transfer_control_of_its_children
         note: "still yours".parse().unwrap(),
     };
     bus.receive_steer(guest_child.id(), laptop_note).unwrap();
+}
+
+struct RecordingUplink(Arc<Mutex<Vec<(MemberId, bool)>>>);
+
+#[async_trait]
+impl Uplink for RecordingUplink {
+    fn relay(&self, outgoing: Outgoing) -> Result<RelayTicket, MeshError> {
+        lock(&self.0).push((outgoing.from, outgoing.credential.is_some()));
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Ok(Some(ReplyBody::Delivered(DeliveryOutcome::Queued))));
+        Ok(RelayTicket {
+            answer: rx,
+            deadline: Duration::from_secs(5),
+        })
+    }
+
+    async fn await_credential(&self) -> Result<(), MeshError> {
+        Ok(())
+    }
+
+    fn delegate(
+        &self,
+        _worker: &MemberAddress,
+        _rights: WorkerRights,
+    ) -> Result<crate::token::MeshToken, MeshError> {
+        Err(MeshError::NotConnected)
+    }
+}
+
+#[tokio::test]
+async fn an_ended_guest_never_relays_with_host_credential_during_finish_turn_or_send() {
+    use crate::{
+        channels::MemberCredential,
+        policy::{
+            NumberedRule, PolicyRule, PolicySnapshot, PolicyView, SignedPolicy, SubjectPattern,
+            TargetPattern,
+        },
+        protocol::{DirectMessage, MessageFlags},
+        token::{Attenuation, MeshToken, RootGrant},
+    };
+
+    let control_plane = MeshIdentity::from_secret_bytes(&[10; 32]);
+    let desktop = MeshIdentity::from_secret_bytes(&[1; 32]);
+    let lab = MeshIdentity::from_secret_bytes(&[2; 32]);
+    let server = MeshIdentity::from_secret_bytes(&[3; 32]);
+
+    let bus = open(None).await;
+    let mut policy = PolicyView::new(control_plane.public_key());
+    let snapshot = PolicySnapshot {
+        revision: 1,
+        policy_epoch: 1,
+        revocation_epoch: 1,
+        rules: vec![
+            NumberedRule {
+                id: 1,
+                rule: PolicyRule::allow(
+                    SubjectPattern::Node(desktop.node_id()),
+                    TargetPattern::Any,
+                    MeshCap::ALL,
+                ),
+            },
+            NumberedRule {
+                id: 2,
+                rule: PolicyRule::allow(
+                    SubjectPattern::Node(lab.node_id()),
+                    "#lab".parse().unwrap(),
+                    MeshCap::SEND_A2A,
+                ),
+            },
+        ],
+        revocations: Vec::new(),
+    };
+    policy
+        .adopt(&SignedPolicy::sign(snapshot, &control_plane))
+        .unwrap();
+    bus.set_policy(Arc::new(Mutex::new(policy)));
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    bus.connect(Arc::new(RecordingUplink(Arc::clone(&recorded))));
+
+    let lab_root = MeshToken::issue(
+        RootGrant {
+            issuer: control_plane.node_id(),
+            subject: lab.node_id(),
+            name: "lab".parse().unwrap(),
+            caps: MeshCap::ALL,
+            scope: vec![TargetPattern::Any],
+            not_before_ms: 0,
+            not_after_ms: u64::MAX,
+            policy_epoch: 1,
+            revocation_epoch: 1,
+            max_hops: 4,
+        },
+        &control_plane,
+    );
+    let guest_token = lab_root
+        .attenuate(
+            &lab,
+            Attenuation {
+                delegate: desktop.node_id(),
+                agent: None,
+                caps: MeshCap::SEND_A2A,
+                scope: vec!["#lab".parse().unwrap()],
+                not_after_ms: u64::MAX,
+            },
+        )
+        .unwrap();
+
+    let lab_channel: ChannelName = "#lab".parse().unwrap();
+    bus.adopt_channel(remote_channel("#lab")).await.unwrap();
+    let visitor = bus
+        .register(MemberSpec {
+            channels: BTreeSet::from([lab_channel.clone()]),
+            credential: Some(MemberCredential {
+                token: guest_token,
+                identity: None,
+            }),
+            ..spec("Visitor")
+        })
+        .unwrap();
+
+    // Wake Visitor with a message in #lab (which may_answer permits), then drop Visitor while
+    // finish_turn is blocked on the publishing mutex.
+    let anchor = MemberAddress::new(server.node_id(), "Anchor".parse().unwrap());
+    bus.receive_channel_event(
+        anchor.clone(),
+        lab_channel.clone(),
+        1_800_000_000_000,
+        ChannelEvent::Post(PostMessage {
+            id: MessageId::new(&server.node_id(), 1, 1),
+            body: "@Visitor report".parse().unwrap(),
+            reply_to: None,
+            flags: MessageFlags::default(),
+            mentions: vec![crate::channels::Mention::Name("Visitor".parse().unwrap())],
+        }),
+        MeshCap::NONE,
+    )
+    .await
+    .unwrap();
+    next_event(&visitor).await;
+
+    let guard = bus.publishing().await.unwrap();
+    let finishing_bus = bus.clone();
+    let visitor_key = visitor.key().clone();
+    let mut finishing = Box::pin(async move {
+        finishing_bus
+            .finish_turn(&visitor_key, &TurnOutcome::Finished("payload".into()))
+            .await;
+    });
+    tokio::select! {
+        biased;
+        () = &mut finishing => panic!("expected finish_turn to wait on publishing"),
+        () = ready(()) => {}
+    }
+    // Drop Visitor before publishing resumes: relay MUST still use Visitor's own credential.
+    drop(visitor);
+    drop(guard);
+    finishing.await;
+
+    let entries = lock(&recorded).clone();
+    assert!(
+        !entries.is_empty() && entries.iter().all(|(_, has_own)| *has_own),
+        "ended guest relayed with host node credential (credential = None): {entries:?}"
+    );
+
+    // Also ensure a waking direct message from forbidden server/Anchor cannot be answered by
+    // dropping the guest right after finish_turn starts.
+    lock(&recorded).clear();
+    let guest_token2 = lab_root
+        .attenuate(
+            &lab,
+            Attenuation {
+                delegate: desktop.node_id(),
+                agent: None,
+                caps: MeshCap::SEND_A2A,
+                scope: vec!["#lab".parse().unwrap()],
+                not_after_ms: u64::MAX,
+            },
+        )
+        .unwrap();
+    let visitor2 = bus
+        .register(MemberSpec {
+            channels: BTreeSet::from([lab_channel]),
+            credential: Some(MemberCredential {
+                token: guest_token2,
+                identity: None,
+            }),
+            ..spec("Visitor")
+        })
+        .unwrap();
+    bus.receive_direct(
+        anchor,
+        visitor2.address().clone(),
+        1_800_000_000_000,
+        DirectMessage {
+            id: MessageId::new(&server.node_id(), 1, 2),
+            body: "ping".parse().unwrap(),
+            reply_to: None,
+            flags: MessageFlags::default(),
+        },
+    )
+    .await;
+    next_event(&visitor2).await;
+    // Dropping visitor2 emits last_replies to forbidden server/Anchor; it must not relay!
+    drop(visitor2);
+    sleep(Duration::from_millis(50)).await;
+    let entries = lock(&recorded).clone();
+    assert!(
+        entries.is_empty(),
+        "dropped guest relayed reply to forbidden server/Anchor: {entries:?}"
+    );
 }

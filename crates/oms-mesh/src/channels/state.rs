@@ -17,7 +17,7 @@ use tokio::sync::{broadcast, watch};
 pub(crate) use self::rights::OwnCredential;
 use self::{delivery::Turn, rooms::Channel, waits::ActiveWait};
 pub(super) use self::{
-    delivery::{AutomaticReply, Composed, Incoming, Route, Runner},
+    delivery::{AutomaticReply, Composed, Incoming, Route, Runner, Sender},
     rooms::ChannelPlan,
     waits::WaitStart,
 };

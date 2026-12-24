@@ -524,3 +524,49 @@ async fn a_worker_can_be_started_elsewhere_after_the_credential_of_its_node_has_
     let guest = soon("the guest", workers.recv()).await.unwrap();
     assert_eq!(bodies(&next_turn(&guest).await), ["look around"]);
 }
+
+/// Stopping or dropping a guest must never escalate its replies to the host node's credential.
+#[tokio::test]
+async fn an_ended_guest_never_answers_forbidden_targets_with_host_rights() {
+    let visit = Visit::begin().await;
+    let Visit {
+        home,
+        lab,
+        desktop,
+        lead,
+        guest,
+        ..
+    } = visit;
+    let server = join_as_peer(&home, "server").await;
+    let anchor = agent(server.bus(), "Anchor");
+    sees(server.bus(), guest.address()).await;
+    // Finish the initial task turn so the guest is idle when Anchor wakes it.
+    guest
+        .finish_turn(TurnOutcome::Finished("ready".into()))
+        .await;
+    next_turn(&lead).await;
+
+    // Anchor wakes the guest directly; the guest is not permitted to message server/Anchor.
+    anchor.begin_turn().unwrap();
+    let receipt = anchor
+        .send(to_member(guest.address(), "status?"))
+        .await
+        .unwrap();
+    assert_eq!(receipt.undelivered(), None);
+    next_turn(&guest).await;
+
+    // Killing the guest with an attacker-chosen reason must not send that reason to Anchor
+    // under desktop's unrestricted host credential.
+    let target = guest.address().clone().into();
+    lab.bus()
+        .kill(lead.id(), &target, "exfiltrated secret".parse().unwrap())
+        .await
+        .unwrap();
+    tokio::time::sleep(crate::support::QUIET).await;
+    assert_eq!(
+        server.bus().unread_count(anchor.id()),
+        0,
+        "ended guest escalated to desktop's credential and reached server/Anchor"
+    );
+    drop((desktop, guest, anchor, server, lab, home));
+}

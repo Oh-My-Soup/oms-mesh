@@ -29,7 +29,7 @@ use super::{
     OutgoingMessage, PostReceipt, RemoteDelivery, TurnOutcome, Unread, WaitRequest,
     state::{
         AutomaticReply, BusState, ChannelPlan, Composed, MemberKey, OwnCredential, Route, Runner,
-        WaitStart,
+        Sender, WaitStart,
     },
     transcript::Transcript,
 };
@@ -351,6 +351,7 @@ impl ChannelBus {
         let end = |state: &mut BusState, now_ms| Ok(state.deregister(&member.id, now_ms));
         // Somebody has ended the member already if this fails.
         if let Ok(owed) = self.with_member(member, end) {
+            self.0.credential_renewed.notify_waiters();
             self.send_replies_later(member, owed);
         }
     }
@@ -432,7 +433,10 @@ impl ChannelBus {
         for reply in owed {
             let target = reply.target();
             let allowed = self
-                .when_renewed(|state, now_ms| state.may_answer(member, &target, now_ms))
+                .when_renewed_while(
+                    |state, now_ms| state.may_answer(member, &reply.credential, &target, now_ms),
+                    |state| state.is_current(member),
+                )
                 .await;
             if let Err(error) = allowed {
                 published.push(Err(error));
@@ -526,7 +530,9 @@ impl ChannelBus {
             transcript.append(channel, seq, &message)?;
         }
         let sender = composed.sender.as_ref();
-        let deliveries = self.with_state(|state, now_ms| state.commit(&message, sender, now_ms));
+        let deliveries = self.with_state(|state, now_ms| {
+            state.commit(&message, sender.map(|sender| &sender.key), now_ms)
+        });
         self.0.news.notify_waiters();
         let relayed =
             sender.and_then(|sender| self.relay_message(sender, &message, composed.route));
@@ -543,7 +549,7 @@ impl ChannelBus {
 
     fn relay_message(
         &self,
-        sender: &MemberKey,
+        sender: &Sender,
         message: &BusMessage,
         route: Route,
     ) -> Option<(Route, Result<RelayTicket, MeshError>)> {
@@ -569,33 +575,37 @@ impl ChannelBus {
                 }),
             ),
         };
-        match (self.relay(sender, to, body), &route) {
+        match (
+            self.relay(&sender.key.id, sender.credential.clone(), to, body),
+            &route,
+        ) {
             // Without a connection, a channel has members on this node only.
             (Err(MeshError::NotConnected), Route::Channel(_)) => None,
             (relayed, _) => Some((route, relayed)),
         }
     }
 
-    /// Sends a request of the member that has this name now.
-    pub(crate) fn relay_for(
+    /// Sends a request using a credential already captured for `from`.
+    pub(crate) fn relay_with(
         &self,
         from: &MemberId,
+        credential: Option<Arc<OwnCredential>>,
         to: EnvelopeTarget,
         body: EnvelopeBody,
     ) -> Result<RelayTicket, MeshError> {
-        self.relay(&self.key(from)?, to, body)
+        self.relay(from, credential, to, body)
     }
 
     fn relay(
         &self,
-        from: &MemberKey,
+        from: &MemberId,
+        credential: Option<Arc<OwnCredential>>,
         to: EnvelopeTarget,
         body: EnvelopeBody,
     ) -> Result<RelayTicket, MeshError> {
         let uplink = self.uplink().ok_or(MeshError::NotConnected)?;
-        let credential = self.with_state(|state, _| state.credential_of(from));
         uplink.relay(Outgoing {
-            from: from.id.clone(),
+            from: from.clone(),
             credential,
             to,
             body,
@@ -641,22 +651,43 @@ impl ChannelBus {
         .await
     }
 
+    /// Like [`Self::check`], and atomically returns the live member's own credential so callers
+    /// cannot fall back to the node's credential if the member ends immediately afterward.
+    pub(crate) async fn check_credential_of(
+        &self,
+        member: &MemberId,
+        target: &Target,
+        caps: MeshCap,
+    ) -> Result<Option<Arc<OwnCredential>>, MeshError> {
+        let key = self.key(member)?;
+        self.check_as(&key, target, caps).await?;
+        self.with_state(|state, _| state.credential_of(&key))
+    }
+
     /// Repeats a check that fails because a credential is out of date, until a new one is there.
     async fn when_renewed(
         &self,
         check: impl Fn(&BusState, u64) -> Result<(), MeshError>,
     ) -> Result<(), MeshError> {
+        self.when_renewed_while(check, |_| true).await
+    }
+
+    async fn when_renewed_while(
+        &self,
+        check: impl Fn(&BusState, u64) -> Result<(), MeshError>,
+        may_wait: impl Fn(&BusState) -> bool,
+    ) -> Result<(), MeshError> {
         let mut too_late = pin!(sleep(RENEWAL_TIME));
         loop {
             let renewed = self.0.credential_renewed.notified();
-            match self.with_state(|state, now_ms| check(state, now_ms)) {
-                Err(error) if error.code() == ErrorCode::StaleCredential => {
+            match self.with_state(|state, now_ms| (check(state, now_ms), may_wait(state))) {
+                (Err(error), true) if error.code() == ErrorCode::StaleCredential => {
                     tokio::select! {
                         () = renewed => {}
                         () = too_late.as_mut() => return Err(error),
                     }
                 }
-                checked => return checked,
+                (checked, _) => return checked,
             }
         }
     }
@@ -760,11 +791,11 @@ impl ChannelBus {
         name: &ChannelName,
     ) -> Result<ChannelChange, MeshError> {
         let address = self.address(by);
-        let caps = match self.allows(by, &Target::Policy, MeshCap::ADMIN_POLICY) {
-            Ok(()) => MeshCap::ADMIN_POLICY,
-            Err(_) => MeshCap::NONE,
-        };
-        self.change_own_channel(by, name, ChannelEvent::Archive, |state, _, _| {
+        self.change_own_channel(by, name, ChannelEvent::Archive, |state, by, now_ms| {
+            let caps = match state.check(&by.id, &Target::Policy, MeshCap::ADMIN_POLICY, now_ms) {
+                Ok(()) => MeshCap::ADMIN_POLICY,
+                Err(_) => MeshCap::NONE,
+            };
             state.plan_archive(name, &address, caps)
         })
         .await
@@ -782,8 +813,12 @@ impl ChannelBus {
         self.check_as(&by, &Target::Channel(name.clone()), MeshCap::SEND_A2A)
             .await?;
         let publishing = self.publishing().await?;
-        let plan = self.with_member(&by, |state, now_ms| plan(state, &by, now_ms))?;
-        let changed = self.change_channel(publishing, plan, Some((by, event)));
+        let (plan, credential) = self.with_member(&by, |state, now_ms| {
+            let credential = state.credential_of(&by)?;
+            let plan = plan(state, &by, now_ms)?;
+            Ok((plan, credential))
+        })?;
+        let changed = self.change_channel(publishing, plan, Some((by.id, credential, event)));
         let Changed { channel, relayed } = changed.await?;
         let remote = match relayed {
             None | Some(Err(MeshError::NotConnected)) => RemoteDelivery::None,
@@ -805,7 +840,7 @@ impl ChannelBus {
         &self,
         publishing: Publishing,
         plan: ChannelPlan,
-        news: Option<(MemberKey, ChannelEvent)>,
+        news: Option<(MemberId, Option<Arc<OwnCredential>>, ChannelEvent)>,
     ) -> Result<Changed, MeshError> {
         let is_stored = publishing.transcript.is_some();
         let bus = self.clone();
@@ -821,16 +856,16 @@ impl ChannelBus {
         &self,
         mut publishing: Publishing,
         plan: ChannelPlan,
-        news: Option<(MemberKey, ChannelEvent)>,
+        news: Option<(MemberId, Option<Arc<OwnCredential>>, ChannelEvent)>,
     ) -> Result<Changed, MeshError> {
         if let Some(transcript) = publishing.transcript.as_mut() {
             transcript.save_channel(&plan.record, &plan.forgotten)?;
         }
         let channel = plan.record.clone();
         self.with_state(|state, now_ms| state.apply_channel(plan, now_ms));
-        let relayed = news.map(|(from, event)| {
+        let relayed = news.map(|(from, credential, event)| {
             let target = EnvelopeTarget::Channel(channel.name.clone());
-            self.relay(&from, target, EnvelopeBody::ChannelEvent(event))
+            self.relay(&from, credential, target, EnvelopeBody::ChannelEvent(event))
         });
         Ok(Changed { channel, relayed })
     }

@@ -14,7 +14,7 @@ use tokio::{
 use super::{Inner, State};
 use crate::{
     address::{ChannelName, MemberAddress, MemberId},
-    channels::{Outgoing, RelayTicket, Uplink, WorkerRights},
+    channels::{Outgoing, OwnCredential, RelayTicket, Uplink, WorkerRights},
     error::{ErrorCode, MeshError},
     policy::{Target, TargetPattern},
     protocol::{
@@ -148,7 +148,7 @@ impl Uplink for NodeUplink {
                 limit: MAX_WORKERS,
             });
         }
-        let token = node.narrow(&state, worker, &rights)?;
+        let (token, _) = node.narrow(&state, worker, &rights)?;
         // If somebody has this name already, the other node refuses the new worker, and the old one
         // keeps its rights.
         if !running.contains(worker) {
@@ -441,13 +441,13 @@ impl Inner {
 
     /// The part of a credential that a worker on another node gets. It is good for the channels of
     /// the worker, and as far as the credential itself is, for `#main` and the members of both
-    /// nodes.
+    /// nodes. Also returns the giver's own credential (if any) captured atomically.
     fn narrow(
         &self,
         state: &State,
         worker: &MemberAddress,
         rights: &WorkerRights,
-    ) -> Result<MeshToken, MeshError> {
+    ) -> Result<(MeshToken, Option<Arc<OwnCredential>>), MeshError> {
         let own = match &rights.giver {
             Some(giver) => Some(
                 self.bus
@@ -480,7 +480,7 @@ impl Inner {
                 }
             }
         }
-        token.attenuate(
+        let delegated = token.attenuate(
             holder,
             Attenuation {
                 delegate: worker.node,
@@ -489,7 +489,8 @@ impl Inner {
                 scope,
                 not_after_ms: token.not_after_ms(),
             },
-        )
+        )?;
+        Ok((delegated, own))
     }
 
     /// Gives workers on other nodes new credentials. `is_affected` gets the worker, and the member
@@ -503,8 +504,8 @@ impl Inner {
             if !is_affected(&worker, rights.giver.as_ref()) {
                 continue;
             }
-            let token = match self.narrow(state, &worker, &rights) {
-                Ok(token) => token,
+            let (token, credential) = match self.narrow(state, &worker, &rights) {
+                Ok(narrowed) => narrowed,
                 // Nobody can renew the rights of a member that has ended.
                 Err(MeshError::NotRunning(_)) => {
                     state.workers.remove(&worker);
@@ -516,10 +517,6 @@ impl Inner {
                     continue;
                 }
             };
-            let credential = rights
-                .giver
-                .as_ref()
-                .and_then(|giver| self.bus.credential(giver));
             let outgoing = Outgoing {
                 from: rights.giver.unwrap_or_else(MemberId::main),
                 credential,
