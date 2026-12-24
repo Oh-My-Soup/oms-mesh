@@ -7,7 +7,7 @@ use std::{
 };
 
 use oms_contracts::ModelRole;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::discovery::discover_profiles_with_baselines;
 use crate::profiles::{
@@ -18,8 +18,8 @@ use crate::profiles::{
 };
 
 /// Operator-supplied model selection override for a named agent profile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ModelSelectionOverride {
     /// Route the profile to a logical OMS [`ModelRole`].
     Role(ModelRole),
@@ -44,8 +44,8 @@ impl ModelSelectionOverride {
 }
 
 /// Effective model resolution result for a profile after applying registry overrides.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum EffectiveModel {
     /// Concrete model selector (from operator `agent_model_overrides` or profile `model_override`).
     Override(ModelOverride),

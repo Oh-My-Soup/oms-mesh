@@ -1,23 +1,26 @@
-//! Bounded, fail-closed [`serde::Deserialize`] implementations for profile policy types and
-//! [`AgentProfile`] (`CS-34`, `CS-37`).
+//! Bounded, fail-closed [`serde::Deserialize`] implementations for profile policy types,
+//! model-selection enums, and [`AgentProfile`] (`CS-34`, `CS-37`).
 //!
-//! Internally tagged enums (`ToolAllowlist`, `SpawnTargets`, `SkillAllowlist`) are deserialized
-//! directly via [`serde::de::MapAccess`] without serde's unbounded `Content` buffering so sequences
-//! exceeding `MAX_*_LEN` are rejected immediately during streaming deserialization.
+//! Internally tagged policy enums (`ToolAllowlist`, `SpawnTargets`, `SkillAllowlist`) and
+//! adjacently tagged model-selection enums (`ModelSelectionOverride`, `EffectiveModel`) are
+//! deserialized directly via [`serde::de::MapAccess`] without serde's unbounded `Content`
+//! buffering so oversized payloads, unknown fields, duplicate fields, and unexpected variant
+//! fields are rejected immediately during streaming deserialization.
 
 use std::{collections::BTreeSet, fmt, marker::PhantomData};
 
-use oms_contracts::ModelRole;
+use oms_contracts::{MAX_MODEL_ROLE_SLUG_LEN, ModelRole};
 use serde::{
     Deserialize, Deserializer,
     de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
 
 use super::{
-    AgentProfile, AgentProfileName, AgentProfileSource, MAX_DESCRIPTION_BYTES,
-    MAX_SKILL_ALLOWLIST_LEN, MAX_SPAWN_DEPTH_CAP, MAX_SPAWN_TARGETS_LEN, MAX_SYSTEM_PROMPT_BYTES,
-    MAX_TOOL_ALLOWLIST_LEN, ModelOverride, ProfileError, SkillAllowlist, SkillSelector,
-    SpawnTargets, ToolAllowlist, ToolName, validate_description, validate_system_prompt,
+    AgentProfile, AgentProfileName, AgentProfileSource, EffectiveModel, MAX_DESCRIPTION_BYTES,
+    MAX_MODEL_OVERRIDE_BYTES, MAX_SKILL_ALLOWLIST_LEN, MAX_SPAWN_DEPTH_CAP, MAX_SPAWN_TARGETS_LEN,
+    MAX_SYSTEM_PROMPT_BYTES, MAX_TOOL_ALLOWLIST_LEN, ModelOverride, ModelSelectionOverride,
+    ProfileError, SkillAllowlist, SkillSelector, SpawnTargets, ToolAllowlist, ToolName,
+    validate_description, validate_system_prompt,
 };
 
 struct BoundedSetSeed<T> {
@@ -496,5 +499,337 @@ impl<'de> Deserialize<'de> for AgentProfile {
         };
         profile.validate().map_err(de::Error::custom)?;
         Ok(profile)
+    }
+}
+
+struct BoundedStringSeed {
+    what: &'static str,
+    limit: usize,
+}
+
+impl BoundedStringSeed {
+    const fn new(what: &'static str, limit: usize) -> Self {
+        Self { what, limit }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedStringSeed {
+    type Value = String;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BoundedStringVisitor {
+            what: &'static str,
+            limit: usize,
+        }
+
+        impl Visitor<'_> for BoundedStringVisitor {
+            type Value = String;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    formatter,
+                    "a string of at most {} bytes for {}",
+                    self.limit, self.what
+                )
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                if v.len() > self.limit {
+                    return Err(E::custom(ProfileError::TooLarge {
+                        what: self.what,
+                        size: v.len(),
+                        limit: self.limit,
+                    }));
+                }
+                Ok(v.to_owned())
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                if v.len() > self.limit {
+                    return Err(E::custom(ProfileError::TooLarge {
+                        what: self.what,
+                        size: v.len(),
+                        limit: self.limit,
+                    }));
+                }
+                Ok(v)
+            }
+        }
+
+        deserializer.deserialize_str(BoundedStringVisitor {
+            what: self.what,
+            limit: self.limit,
+        })
+    }
+}
+
+fn parse_bounded_model_role(raw: &str) -> Result<ModelRole, ProfileError> {
+    if raw.len() > MAX_MODEL_ROLE_SLUG_LEN {
+        return Err(ProfileError::TooLarge {
+            what: "model_role",
+            size: raw.len(),
+            limit: MAX_MODEL_ROLE_SLUG_LEN,
+        });
+    }
+    ModelRole::parse(raw).map_err(|error| ProfileError::InvalidField {
+        field: "model_role",
+        reason: error.to_string(),
+    })
+}
+
+struct BoundedModelRoleSeed;
+
+impl<'de> DeserializeSeed<'de> for BoundedModelRoleSeed {
+    type Value = ModelRole;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BoundedModelRoleVisitor;
+
+        impl Visitor<'_> for BoundedModelRoleVisitor {
+            type Value = ModelRole;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    formatter,
+                    "a validated model role of at most {MAX_MODEL_ROLE_SLUG_LEN} bytes"
+                )
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                parse_bounded_model_role(v).map_err(E::custom)
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                parse_bounded_model_role(&v).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(BoundedModelRoleVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelSelectionOverride {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Kind,
+            Value,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Kind {
+            Role,
+            Model,
+        }
+
+        enum State {
+            Empty,
+            KindOnly(Kind),
+            DeferredValue(String),
+            Ready(ModelSelectionOverride),
+        }
+
+        struct ModelSelectionOverrideVisitor;
+
+        impl<'de> Visitor<'de> for ModelSelectionOverrideVisitor {
+            type Value = ModelSelectionOverride;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a tagged ModelSelectionOverride object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut state = State::Empty;
+
+                while let Some(field) = map.next_key::<Field>()? {
+                    match field {
+                        Field::Kind => {
+                            state = match state {
+                                State::Empty => State::KindOnly(map.next_value::<Kind>()?),
+                                State::DeferredValue(raw) => {
+                                    let resolved = match map.next_value::<Kind>()? {
+                                        Kind::Role => parse_bounded_model_role(&raw)
+                                            .map(ModelSelectionOverride::Role)
+                                            .map_err(de::Error::custom)?,
+                                        Kind::Model => ModelOverride::parse(&raw)
+                                            .map(ModelSelectionOverride::Model)
+                                            .map_err(de::Error::custom)?,
+                                    };
+                                    State::Ready(resolved)
+                                }
+                                State::KindOnly(_) | State::Ready(_) => {
+                                    return Err(de::Error::duplicate_field("kind"));
+                                }
+                            };
+                        }
+                        Field::Value => {
+                            state = match state {
+                                State::Empty => State::DeferredValue(map.next_value_seed(
+                                    BoundedStringSeed::new(
+                                        "model_selection_override",
+                                        MAX_MODEL_OVERRIDE_BYTES,
+                                    ),
+                                )?),
+                                State::KindOnly(Kind::Role) => {
+                                    State::Ready(ModelSelectionOverride::Role(
+                                        map.next_value_seed(BoundedModelRoleSeed)?,
+                                    ))
+                                }
+                                State::KindOnly(Kind::Model) => {
+                                    State::Ready(ModelSelectionOverride::Model(map.next_value()?))
+                                }
+                                State::DeferredValue(_) | State::Ready(_) => {
+                                    return Err(de::Error::duplicate_field("value"));
+                                }
+                            };
+                        }
+                    }
+                }
+
+                match state {
+                    State::Ready(selection) => Ok(selection),
+                    State::Empty | State::DeferredValue(_) => Err(de::Error::missing_field("kind")),
+                    State::KindOnly(_) => Err(de::Error::missing_field("value")),
+                }
+            }
+        }
+
+        deserializer.deserialize_map(ModelSelectionOverrideVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for EffectiveModel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Kind,
+            Value,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Kind {
+            Override,
+            Role,
+            InheritDefault,
+        }
+
+        enum State {
+            Empty,
+            KindOnly(Kind),
+            DeferredValue(String),
+            Ready(EffectiveModel),
+        }
+
+        struct EffectiveModelVisitor;
+
+        impl<'de> Visitor<'de> for EffectiveModelVisitor {
+            type Value = EffectiveModel;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a tagged EffectiveModel object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut state = State::Empty;
+
+                while let Some(field) = map.next_key::<Field>()? {
+                    match field {
+                        Field::Kind => {
+                            state = match state {
+                                State::Empty => State::KindOnly(map.next_value::<Kind>()?),
+                                State::DeferredValue(raw) => {
+                                    let resolved = match map.next_value::<Kind>()? {
+                                        Kind::Override => ModelOverride::parse(&raw)
+                                            .map(EffectiveModel::Override)
+                                            .map_err(de::Error::custom)?,
+                                        Kind::Role => parse_bounded_model_role(&raw)
+                                            .map(EffectiveModel::Role)
+                                            .map_err(de::Error::custom)?,
+                                        Kind::InheritDefault => {
+                                            return Err(de::Error::custom(
+                                                "unexpected field `value` for `effective_model` kind `inherit_default`",
+                                            ));
+                                        }
+                                    };
+                                    State::Ready(resolved)
+                                }
+                                State::KindOnly(_) | State::Ready(_) => {
+                                    return Err(de::Error::duplicate_field("kind"));
+                                }
+                            };
+                        }
+                        Field::Value => {
+                            state = match state {
+                                State::Empty => State::DeferredValue(map.next_value_seed(
+                                    BoundedStringSeed::new(
+                                        "effective_model",
+                                        MAX_MODEL_OVERRIDE_BYTES,
+                                    ),
+                                )?),
+                                State::KindOnly(Kind::InheritDefault) => {
+                                    return Err(de::Error::custom(
+                                        "unexpected field `value` for `effective_model` kind `inherit_default`",
+                                    ));
+                                }
+                                State::KindOnly(Kind::Override) => {
+                                    State::Ready(EffectiveModel::Override(map.next_value()?))
+                                }
+                                State::KindOnly(Kind::Role) => State::Ready(EffectiveModel::Role(
+                                    map.next_value_seed(BoundedModelRoleSeed)?,
+                                )),
+                                State::DeferredValue(_) | State::Ready(_) => {
+                                    return Err(de::Error::duplicate_field("value"));
+                                }
+                            };
+                        }
+                    }
+                }
+
+                match state {
+                    State::Ready(model) => Ok(model),
+                    State::KindOnly(Kind::InheritDefault) => Ok(EffectiveModel::InheritDefault),
+                    State::Empty | State::DeferredValue(_) => Err(de::Error::missing_field("kind")),
+                    State::KindOnly(Kind::Override | Kind::Role) => {
+                        Err(de::Error::missing_field("value"))
+                    }
+                }
+            }
+        }
+
+        deserializer.deserialize_map(EffectiveModelVisitor)
     }
 }
