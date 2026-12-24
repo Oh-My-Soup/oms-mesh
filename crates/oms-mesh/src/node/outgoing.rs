@@ -777,7 +777,10 @@ mod tests {
             .unwrap();
             node.connected(SOON).await.unwrap();
             // Drain initial RosterSync.
-            let _ = timeout(SOON, connection.reader.receive(IDLE_DEADLINE)).await;
+            timeout(SOON, connection.reader.receive(IDLE_DEADLINE))
+                .await
+                .unwrap()
+                .unwrap();
             (node, connection)
         }
 
@@ -941,7 +944,9 @@ mod tests {
             let wait = if saw_renew { premature_window } else { SOON };
             match timeout(wait, conn.reader.receive(IDLE_DEADLINE)).await {
                 Err(_) if saw_renew => break,
-                Err(_) => panic!("timed out waiting for lab to renew to epoch {epoch2}"),
+                Err(elapsed) => {
+                    panic!("timed out waiting for lab to renew to epoch {epoch2}: {elapsed}")
+                }
                 Ok(frame) => match frame.unwrap().unwrap() {
                     Frame::Renew { request, token } => {
                         conn.writer.send(&Frame::Ack { request }).await.unwrap();

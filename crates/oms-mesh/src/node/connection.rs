@@ -418,7 +418,7 @@ impl Inner {
                 let has_stalled_own = state
                     .stalled
                     .iter()
-                    .any(|letter| letter.has_node_credential());
+                    .any(super::outgoing::Letter::has_node_credential);
                 !has_stalled_own
                     && self.check_own_credential(&state).is_ok()
                     && !self.precedes_revocation(&state)

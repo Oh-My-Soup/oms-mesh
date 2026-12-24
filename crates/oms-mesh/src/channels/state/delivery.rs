@@ -471,7 +471,7 @@ impl BusState {
         }
         if idle && wakes && live.takes_turns {
             // Whoever wants the turn pays for it, whatever others have left in the mailbox.
-            let allowed = wake_source.map_or(true, |source| self.spend_wake(&source, now_ms));
+            let allowed = wake_source.is_none_or(|source| self.spend_wake(&source, now_ms));
             if allowed {
                 return self.start_turn(id, Some(message), now_ms);
             }
@@ -615,7 +615,7 @@ impl BusState {
                 credential: live.credential.clone(),
                 local_ancestors,
             };
-            owed_replies(turn, outcome, authority)
+            owed_replies(turn, outcome, &authority)
         } else {
             Vec::new()
         }
@@ -636,7 +636,7 @@ impl BusState {
                 credential: live.credential.clone(),
                 local_ancestors,
             };
-            owed_replies(turn, outcome, authority)
+            owed_replies(turn, outcome, &authority)
         } else {
             Vec::new()
         })
@@ -712,7 +712,7 @@ impl BusState {
 fn owed_replies(
     turn: Turn,
     outcome: &TurnOutcome,
-    authority: MemberAuthority,
+    authority: &MemberAuthority,
 ) -> Vec<AutomaticReply> {
     let has_failed = matches!(outcome, TurnOutcome::Failed(_));
     let body = outcome.as_reply();

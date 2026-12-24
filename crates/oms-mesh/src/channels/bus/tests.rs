@@ -322,7 +322,8 @@ impl Uplink for RecordingUplink {
     fn relay(&self, outgoing: Outgoing) -> Result<RelayTicket, MeshError> {
         lock(&self.0).push((outgoing.from, outgoing.credential.is_some()));
         let (tx, rx) = oneshot::channel();
-        let _ = tx.send(Ok(Some(ReplyBody::Delivered(DeliveryOutcome::Queued))));
+        tx.send(Ok(Some(ReplyBody::Delivered(DeliveryOutcome::Queued))))
+            .unwrap();
         Ok(RelayTicket {
             answer: rx,
             deadline: Duration::from_secs(5),
