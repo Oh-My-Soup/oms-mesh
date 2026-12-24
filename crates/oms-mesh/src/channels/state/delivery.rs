@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use oms_mesh_kernel::automatic_reply;
 
-use super::{BusState, LocalMember, MemberKey, Origin, OwnCredential, Unseen};
+use super::{BusState, LocalMember, MemberAuthority, MemberKey, Origin, Unseen};
 use crate::{
     address::{ChannelName, MemberAddress, MemberId, Recipient},
     caps::MeshCap,
@@ -83,12 +83,13 @@ pub(in crate::channels) enum Route {
     Remote(MemberAddress),
 }
 
-/// A local member sending a message, with its credential captured atomically at composition time
-/// so ending the member cannot escalate delivery to the host node's credential.
+/// A local member sending a message, with its authority captured atomically at composition time so
+/// ending the member cannot escalate delivery to the host node's credential and local spawn
+/// ancestors stay attached on the wire.
 #[derive(Debug, Clone)]
 pub(in crate::channels) struct Sender {
     pub(in crate::channels) key: MemberKey,
-    pub(in crate::channels) credential: Option<Arc<OwnCredential>>,
+    pub(in crate::channels) authority: MemberAuthority,
 }
 
 /// A message that is complete, but not delivered yet.
@@ -119,8 +120,8 @@ pub(in crate::channels) struct Incoming {
 pub(in crate::channels) struct AutomaticReply {
     question: Question,
     body: Body,
-    /// The member's own credential captured when the turn or member ended.
-    pub(in crate::channels) credential: Option<Arc<OwnCredential>>,
+    /// The member's authority captured when the turn or member ended.
+    pub(in crate::channels) authority: MemberAuthority,
 }
 
 impl AutomaticReply {
@@ -149,7 +150,7 @@ impl BusState {
         outgoing: OutgoingMessage,
         now_ms: u64,
     ) -> Result<Composed, MeshError> {
-        let credential = self.credential_of(sender)?;
+        let authority = self.authority_of(sender)?;
         let from = &sender.id;
         let mut flags = MessageFlags {
             progress: outgoing.progress,
@@ -200,7 +201,7 @@ impl BusState {
         };
         let sender = Sender {
             key: sender.clone(),
-            credential,
+            authority,
         };
         self.number(message, Some(sender), unreached)
     }
@@ -216,9 +217,9 @@ impl BusState {
         let AutomaticReply {
             question,
             body,
-            credential,
+            authority,
         } = reply;
-        let credential = self.credential_for_reply(sender, &credential);
+        let authority = self.authority_for_reply(sender, &authority);
         let asker = question.message.from.clone();
         let (to, mentions) = match &question.message.to {
             Destination::Channel(channel) => (
@@ -240,7 +241,7 @@ impl BusState {
         };
         let sender = Sender {
             key: sender.clone(),
-            credential,
+            authority,
         };
         self.number(message, Some(sender), Vec::new())
     }
@@ -579,6 +580,7 @@ impl BusState {
         outcome: &TurnOutcome,
     ) -> Vec<AutomaticReply> {
         let address = MemberAddress::new(self.node, id.clone());
+        let local_ancestors = self.local_ancestors(id);
         let Ok((_, live)) = self.live(id) else {
             return Vec::new();
         };
@@ -592,7 +594,11 @@ impl BusState {
             }
         }
         if live.answers_automatically {
-            owed_replies(turn, outcome, live.credential.clone())
+            let authority = MemberAuthority {
+                credential: live.credential.clone(),
+                local_ancestors,
+            };
+            owed_replies(turn, outcome, authority)
         } else {
             Vec::new()
         }
@@ -605,10 +611,15 @@ impl BusState {
         id: &MemberId,
         outcome: &TurnOutcome,
     ) -> Option<Vec<AutomaticReply>> {
+        let local_ancestors = self.local_ancestors(id);
         let (_, live) = self.live(id).ok()?;
         let turn = live.turn.take_if(|turn| turn.runner == Runner::Host)?;
         Some(if live.answers_automatically {
-            owed_replies(turn, outcome, live.credential.clone())
+            let authority = MemberAuthority {
+                credential: live.credential.clone(),
+                local_ancestors,
+            };
+            owed_replies(turn, outcome, authority)
         } else {
             Vec::new()
         })
@@ -684,7 +695,7 @@ impl BusState {
 fn owed_replies(
     turn: Turn,
     outcome: &TurnOutcome,
-    credential: Option<Arc<OwnCredential>>,
+    authority: MemberAuthority,
 ) -> Vec<AutomaticReply> {
     let has_failed = matches!(outcome, TurnOutcome::Failed(_));
     let body = outcome.as_reply();
@@ -704,7 +715,7 @@ fn owed_replies(
             replies.push(AutomaticReply {
                 question,
                 body: body.clone(),
-                credential: credential.clone(),
+                authority: authority.clone(),
             });
         }
     }

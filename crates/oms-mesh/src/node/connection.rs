@@ -214,6 +214,7 @@ impl Inner {
             let announcement = Outgoing {
                 from: MemberId::main(),
                 credential: None,
+                local_ancestors: Vec::new(),
                 to: EnvelopeTarget::Channel(channel.name),
                 body: EnvelopeBody::ChannelEvent(event),
             };

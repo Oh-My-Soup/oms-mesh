@@ -41,6 +41,9 @@ pub struct DelegationHop {
     pub delegate: PrincipalId,
     /// The member of `signer` whose key the delegate is, if it is one.
     pub agent: Option<Vec<u8>>,
+    /// Members of `signer` on whose behalf this delegation was made. Any deny rule covering one of
+    /// them ends the request, whoever acts now.
+    pub delegators: Vec<Vec<u8>>,
     pub caps: CapSet,
     pub scope: Vec<Pattern>,
     pub not_after_ms: u64,
@@ -202,9 +205,27 @@ pub open spec fn agent_denied_spec(
     hop.agent matches Some(name) && denied_spec(rules, hop.signer, name@, target, requested)
 }
 
+/// A member of `hop.signer` that passed the credential on is covered by a deny rule, whoever acts
+/// now.
+pub open spec fn delegator_denied_spec(
+    rules: Seq<PolicyRule>,
+    hop: DelegationHop,
+    target: Seq<u8>,
+    requested: CapSet,
+) -> bool {
+    exists|j: int|
+        0 <= j < hop.delegators@.len() && denied_spec(
+            rules,
+            hop.signer,
+            (#[trigger] hop.delegators@[j])@,
+            target,
+            requested,
+        )
+}
+
 /// The complete decision: the chain is valid and covers the request, the policy allows it to the
 /// root subject, and no rule denies it to anybody who ever held the credential, also not under the
-/// name of the member that a hop was made out to.
+/// name of the member that a hop was made out to or created by.
 pub open spec fn request_allowed_spec(
     rules: Seq<PolicyRule>,
     root: RootGrant,
@@ -239,6 +260,13 @@ pub open spec fn request_allowed_spec(
         ))
     &&& forall|k: int|
         0 <= k < hops.len() ==> !agent_denied_spec(rules, #[trigger] hops[k], target, requested)
+    &&& forall|k: int|
+        0 <= k < hops.len() ==> !delegator_denied_spec(
+            rules,
+            #[trigger] hops[k],
+            target,
+            requested,
+        )
 }
 
 /// Between any two points of a chain, capabilities, lifetime and scope only shrink, and a task that
@@ -564,6 +592,13 @@ pub fn authorize_request(
                     access.target@,
                     access.requested,
                 ),
+            forall|k: int|
+                0 <= k < hop ==> !delegator_denied_spec(
+                    rules@,
+                    #[trigger] hops@[k],
+                    access.target@,
+                    access.requested,
+                ),
         decreases hops.len() - hop,
     {
         let delegate = &hops[hop].delegate;
@@ -591,6 +626,50 @@ pub fn authorize_request(
                 return Err(MeshKernelError::ExplicitDeny);
             }
         }
+        let delegators = &hops[hop].delegators;
+        let signer = &hops[hop].signer;
+        let mut idx: usize = 0;
+        while idx < delegators.len()
+            invariant
+                0 <= hop < hops@.len(),
+                *signer == hops@[hop as int].signer,
+                delegators@ == hops@[hop as int].delegators@,
+                0 <= idx <= delegators@.len(),
+                forall|j: int|
+                    0 <= j < idx ==> !denied_spec(
+                        rules@,
+                        *signer,
+                        (#[trigger] delegators@[j])@,
+                        access.target@,
+                        access.requested,
+                    ),
+            decreases delegators.len() - idx,
+        {
+            if is_denied(rules, signer, delegators[idx].as_slice(), access.target, access.requested)
+            {
+                assert(denied_spec(
+                    rules@,
+                    hops@[hop as int].signer,
+                    hops@[hop as int].delegators@[idx as int]@,
+                    access.target@,
+                    access.requested,
+                ));
+                assert(delegator_denied_spec(
+                    rules@,
+                    hops@[hop as int],
+                    access.target@,
+                    access.requested,
+                ));
+                return Err(MeshKernelError::ExplicitDeny);
+            }
+            idx = idx + 1;
+        }
+        assert(!delegator_denied_spec(
+            rules@,
+            hops@[hop as int],
+            access.target@,
+            access.requested,
+        ));
         hop = hop + 1;
     }
     proof {

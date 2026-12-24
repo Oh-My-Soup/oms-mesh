@@ -5,9 +5,9 @@ use crate::{
     caps::{CapSet, lemma_subset_holds_only_bits_of_the_larger_set, lemma_subset_transitive},
     chain::{
         DelegationHop, RootGrant, agent_denied_spec, caps_after_spec, chain_valid_spec,
-        expiry_after_spec, holder_after_spec, hop_attenuates_spec, keeps_task_spec,
-        lemma_chain_only_narrows, participant_denied_spec, participant_fenced_spec,
-        request_allowed_spec, scope_after_spec, task_after_spec,
+        delegator_denied_spec, expiry_after_spec, holder_after_spec, hop_attenuates_spec,
+        keeps_task_spec, lemma_chain_only_narrows, participant_denied_spec,
+        participant_fenced_spec, request_allowed_spec, scope_after_spec, task_after_spec,
     },
     fence::{FenceState, fenced_spec},
     pattern::scope_admits_spec,
@@ -238,6 +238,32 @@ pub proof fn theorem_denied_agent_ends_the_request(
         !request_allowed_spec(rules, root, hops, fence, now_ms, member, target, requested, task),
 {
     assert(agent_denied_spec(rules, hops[k], target, requested));
+}
+
+/// A member that is denied something cannot bypass that deny by delegating rights to another
+/// principal: any credential whose chain records that member as a delegator is refused, whoever
+/// acts with it.
+pub proof fn theorem_denied_delegator_ends_the_request(
+    rules: Seq<PolicyRule>,
+    root: RootGrant,
+    hops: Seq<DelegationHop>,
+    fence: FenceState,
+    now_ms: u64,
+    member: Seq<u8>,
+    target: Seq<u8>,
+    requested: CapSet,
+    task: Option<Seq<u8>>,
+    k: int,
+    j: int,
+)
+    requires
+        0 <= k < hops.len(),
+        0 <= j < hops[k].delegators@.len(),
+        denied_spec(rules, hops[k].signer, hops[k].delegators@[j]@, target, requested),
+    ensures
+        !request_allowed_spec(rules, root, hops, fence, now_ms, member, target, requested, task),
+{
+    assert(delegator_denied_spec(rules, hops[k], target, requested));
 }
 
 /// The holder of a chain cannot turn it into one for somebody else without signing for it: each hop

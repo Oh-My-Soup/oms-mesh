@@ -228,12 +228,27 @@ impl Inner {
     ) -> Result<u64, MeshError> {
         state.make_room()?;
         self.send_changes(state)?;
-        let (token, signer) = match &outgoing.credential {
-            Some(own) => (
-                own.token.clone(),
-                own.identity.as_ref().unwrap_or(&self.identity),
-            ),
-            None => (state.token.clone(), &self.identity),
+        let (base_token, signer, node_signed) = match &outgoing.credential {
+            Some(own) => match &own.identity {
+                Some(identity) => (own.token.clone(), identity, false),
+                None => (own.token.clone(), &self.identity, true),
+            },
+            None => (state.token.clone(), &self.identity, true),
+        };
+        let token = if node_signed && !outgoing.local_ancestors.is_empty() {
+            base_token.attenuate_as(
+                &self.identity,
+                outgoing.local_ancestors.clone(),
+                Attenuation {
+                    delegate: self.node(),
+                    agent: None,
+                    caps: base_token.caps(),
+                    scope: base_token.scope().to_vec(),
+                    not_after_ms: base_token.not_after_ms(),
+                },
+            )?
+        } else {
+            base_token
         };
         let seq = state.next_seq()?;
         let header = EnvelopeHeader {
@@ -456,9 +471,12 @@ impl Inner {
             ),
             None => None,
         };
-        let (token, holder) = match &own {
-            Some(own) => (&own.token, own.identity.as_ref().unwrap_or(&self.identity)),
-            None => (&state.token, &self.identity),
+        let (token, holder, node_signed) = match &own {
+            Some(own) => match &own.identity {
+                Some(identity) => (&own.token, identity, false),
+                None => (&own.token, &self.identity, true),
+            },
+            None => (&state.token, &self.identity, true),
         };
         let main = ChannelName::main();
         let mut scope: Vec<_> = rights
@@ -467,6 +485,19 @@ impl Inner {
             .filter(|channel| **channel != main)
             .map(|channel| TargetPattern::Exact(Target::Channel(channel.clone())))
             .collect();
+        let explicit_scope: Vec<_> = rights
+            .channels
+            .iter()
+            .map(|channel| TargetPattern::Exact(Target::Channel(channel.clone())))
+            .collect();
+        if !explicit_scope.is_empty() {
+            lock(&self.policy).check_delegation_denied(
+                self.node(),
+                &rights.delegators,
+                &explicit_scope,
+                rights.caps,
+            )?;
+        }
         // Nobody has asked for these, so a credential that does not have them is no error.
         let usual = [
             TargetPattern::Exact(Target::Channel(main)),
@@ -480,16 +511,18 @@ impl Inner {
                 }
             }
         }
-        let delegated = token.attenuate(
-            holder,
-            Attenuation {
-                delegate: worker.node,
-                agent: None,
-                caps: rights.caps,
-                scope,
-                not_after_ms: token.not_after_ms(),
-            },
-        )?;
+        let attenuation = Attenuation {
+            delegate: worker.node,
+            agent: None,
+            caps: rights.caps,
+            scope,
+            not_after_ms: token.not_after_ms(),
+        };
+        let delegated = if node_signed {
+            token.attenuate_as(holder, rights.delegators.clone(), attenuation)?
+        } else {
+            token.attenuate(holder, attenuation)?
+        };
         Ok((delegated, own))
     }
 
@@ -520,6 +553,7 @@ impl Inner {
             let outgoing = Outgoing {
                 from: rights.giver.unwrap_or_else(MemberId::main),
                 credential,
+                local_ancestors: Vec::new(),
                 to: EnvelopeTarget::Member(worker.clone()),
                 body: EnvelopeBody::RenewCredential(Box::new(token)),
             };

@@ -15,11 +15,11 @@ The kernel is verified on Linux with these pinned versions.
 
 ## Kernel inventory
 
-All 194 items verify with 0 errors. `scripts/verify-kernel.sh` checks them and fails if the count differs from this table. CI runs it for every change to the kernel.
+All 196 items verify with 0 errors. `scripts/verify-kernel.sh` checks them and fails if the count differs from this table. CI runs it for every change to the kernel.
 
 | Kernel | Verified items | Covers |
 | --- | ---: | --- |
-| `crates/oms-mesh-kernel` | 194 | Policy, delegated credentials, revocation, waits, automatic answers, mailboxes |
+| `crates/oms-mesh-kernel` | 196 | Policy, delegated credentials, revocation, waits, automatic answers, mailboxes |
 
 ## Proof rules
 
@@ -63,11 +63,11 @@ A credential is a grant of the control plane and the delegations that its holder
   - It was passed on at most `max_hops` times.
   - Each delegation is signed by the holder before it. It has no capability, no target and no later end than that holder had. Once a delegation names a task, all later ones name the same task.
   - The time lies between the start of the grant and the end of the last delegation.
-- `authorize_request` allows a request if and only if the credential is valid and covers it, the policy allows it to the subject of the grant, and no deny rule covers it for anybody who ever held the credential (`request_allowed_spec`). If a delegation was made out to the key of a member, this includes the rules about that member, whoever acts now.
+- `authorize_request` allows a request if and only if the credential is valid and covers it, the policy allows it to the subject of the grant, and no deny rule covers it for anybody who ever held the credential (`request_allowed_spec`). If a delegation was made out to the key of a member, or records members of its signer as delegators, this includes the deny rules about those members, whoever acts now.
 - An allow rule for a single member of the subject does not count for a credential that was passed on.
 - The reason of a refused credential is a true one (`refusal_is_true_spec`). Revocations are checked first, so a revoked credential is refused as `Revoked` even if it is out of date too, and a router cuts its holder off at once.
 - Whatever is allowed at the end of a chain is within the capabilities, the lifetime, the targets and the task of the grant and of every holder on the way.
-- Proofs: `chain::lemma_chain_only_narrows`, `proof::theorems::{theorem_delegation_never_widens, theorem_only_the_holder_delegates, theorem_denied_participant_ends_the_request, theorem_denied_agent_ends_the_request}`. Trace: `verified_trace_delegation`.
+- Proofs: `chain::lemma_chain_only_narrows`, `proof::theorems::{theorem_delegation_never_widens, theorem_only_the_holder_delegates, theorem_denied_participant_ends_the_request, theorem_denied_agent_ends_the_request, theorem_denied_delegator_ends_the_request}`. Trace: `verified_trace_delegation`.
 
 ### fence
 

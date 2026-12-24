@@ -27,6 +27,8 @@ use crate::{
 pub const MAX_TOKEN_HOPS: usize = 8;
 /// Most target patterns in one grant. A worker gets one for each of its channels.
 pub const MAX_SCOPE_PATTERNS: usize = 40;
+/// Most delegating members recorded on a single delegation hop.
+pub const MAX_DELEGATORS_PER_HOP: usize = 64;
 /// The text before the digits of an encoded token.
 const TOKEN_PREFIX: &str = "omsmesh-token1-";
 /// Longest encoded token. The largest valid one has about 130 KiB.
@@ -82,11 +84,12 @@ pub struct Attenuation {
 }
 
 impl Attenuation {
-    fn canonical(&self, parent: &[u8; 32]) -> Canonical {
+    fn canonical(&self, parent: &[u8; 32], delegators: &[MemberId]) -> Canonical {
         Canonical::new("token-block")
             .bytes(parent)
             .display(&self.delegate)
             .optional(self.agent.as_ref().map(MemberId::as_str))
+            .list(delegators)
             .display(&self.caps)
             .list(&self.scope)
             .number(self.not_after_ms)
@@ -98,9 +101,20 @@ impl Attenuation {
 #[serde(deny_unknown_fields)]
 pub struct AttenuationBlock {
     pub rights: Attenuation,
+    /// Members of `signer` on whose behalf this delegation was created. Any policy deny rule for
+    /// one of them applies to every use of the resulting chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    delegators: Vec<MemberId>,
     /// The key of the holder that signed the block.
     signer: PublicKey,
     signature: MeshSignature,
+}
+
+impl AttenuationBlock {
+    /// Members of the signing node recorded as delegators on this hop.
+    pub fn delegators(&self) -> &[MemberId] {
+        &self.delegators
+    }
 }
 
 /// The digest that the next block signs, so a block fits nowhere else.
@@ -173,10 +187,22 @@ impl MeshToken {
     /// Fails if `holder` does not hold it, or if the result would be wider than this one in any
     /// respect. Every verifier would refuse such a block anyway.
     pub fn attenuate(&self, holder: &MeshIdentity, rights: Attenuation) -> Result<Self, MeshError> {
-        let signature = holder.sign(&rights.canonical(&self.digest()));
+        self.attenuate_as(holder, Vec::new(), rights)
+    }
+
+    /// Like [`Self::attenuate`], recording members of `holder` on whose behalf the delegation was
+    /// created so per-member deny rules remain enforced across subsequent hops.
+    pub(crate) fn attenuate_as(
+        &self,
+        holder: &MeshIdentity,
+        delegators: Vec<MemberId>,
+        rights: Attenuation,
+    ) -> Result<Self, MeshError> {
+        let signature = holder.sign(&rights.canonical(&self.digest(), &delegators));
         let mut narrowed = self.clone();
         narrowed.blocks.push(AttenuationBlock {
             rights,
+            delegators,
             signer: holder.public_key(),
             signature,
         });
@@ -197,7 +223,10 @@ impl MeshToken {
     pub(crate) fn digest(&self) -> [u8; 32] {
         let root = link(&self.grant.canonical(), &self.signature);
         self.blocks.iter().fold(root, |parent, block| {
-            link(&block.rights.canonical(&parent), &block.signature)
+            link(
+                &block.rights.canonical(&parent, &block.delegators),
+                &block.signature,
+            )
         })
     }
 
@@ -216,6 +245,16 @@ impl MeshToken {
             return Err(MeshError::LimitReached {
                 what: "target patterns of a credential",
                 limit: MAX_SCOPE_PATTERNS,
+            });
+        }
+        if self
+            .blocks
+            .iter()
+            .any(|block| block.delegators.len() > MAX_DELEGATORS_PER_HOP)
+        {
+            return Err(MeshError::LimitReached {
+                what: "delegating members of a credential",
+                limit: MAX_DELEGATORS_PER_HOP,
             });
         }
         Ok(())
@@ -240,6 +279,7 @@ impl MeshToken {
                     signer: block.signer.node_id().principal(),
                     delegate: block.rights.delegate.principal(),
                     agent: block.rights.agent.as_ref().map(kernel_text),
+                    delegators: block.delegators.iter().map(kernel_text).collect(),
                     caps: block.rights.caps.kernel(),
                     scope: kernel_scope(&block.rights.scope),
                     not_after_ms: block.rights.not_after_ms,
@@ -264,7 +304,7 @@ impl MeshToken {
         trust_root.verify("credential", &root, &self.signature)?;
         let mut parent = link(&root, &self.signature);
         for block in &self.blocks {
-            let signed = block.rights.canonical(&parent);
+            let signed = block.rights.canonical(&parent, &block.delegators);
             block
                 .signer
                 .verify("delegation", &signed, &block.signature)?;
@@ -587,6 +627,17 @@ mod tests {
         wider_block.blocks[0].rights.scope = patterns(&["#*"]);
         assert!(matches!(
             wider_block.verify(&trust_root),
+            Err(MeshError::BadSignature("delegation"))
+        ));
+
+        let with_delegator = root(&control_plane, &alice)
+            .attenuate_as(&alice, vec!["Muted".parse().unwrap()], narrow(&bob))
+            .unwrap();
+        with_delegator.verify(&trust_root).unwrap();
+        let mut stripped = with_delegator.clone();
+        stripped.blocks[0].delegators.clear();
+        assert!(matches!(
+            stripped.verify(&trust_root),
             Err(MeshError::BadSignature("delegation"))
         ));
 

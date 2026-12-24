@@ -41,7 +41,7 @@ use crate::{
     error::MeshError,
     identity::{MeshIdentity, NodeId, PublicKey},
     invite::Invite,
-    policy::{PolicyView, SharedPolicy, Target},
+    policy::{PolicyView, SharedPolicy, Target, TargetPattern},
     protocol::{Enrollment, Outbox, RouterAddress},
     report::Report,
     runtime::{Background, lock},
@@ -267,14 +267,27 @@ impl MeshNode {
     }
 
     /// Passes a part of the rights of `by` on, for example to an agent with a key of its own. `by`
-    /// needs all capabilities that it passes on.
+    /// needs all capabilities that it passes on, and any per-member deny rules for `by` or its
+    /// local spawn ancestors remain enforced on the delegated chain.
     pub fn delegate(&self, by: &MemberId, rights: Attenuation) -> Result<MeshToken, MeshError> {
-        match self.inner.bus.require_credential(by, rights.caps)? {
-            Some(own) => {
-                let holder = own.identity.as_ref().unwrap_or(&self.inner.identity);
-                own.token.attenuate(holder, rights)
-            }
-            None => self.credential().attenuate(&self.inner.identity, rights),
+        let authority = self.inner.bus.require_authority(by, rights.caps)?;
+        let delegators = authority.delegators(by);
+        lock(&self.inner.policy).check_delegation_denied(
+            self.node(),
+            &delegators,
+            &rights.scope,
+            rights.caps,
+        )?;
+        match authority.credential {
+            Some(own) => match &own.identity {
+                Some(identity) => own.token.attenuate(identity, rights),
+                None => own
+                    .token
+                    .attenuate_as(&self.inner.identity, delegators, rights),
+            },
+            None => self
+                .credential()
+                .attenuate_as(&self.inner.identity, delegators, rights),
         }
     }
 
@@ -290,14 +303,45 @@ impl MeshNode {
         by: &MemberId,
         command: AdminCommand,
     ) -> Result<AdminReply, MeshError> {
-        let own = self
+        let authority = self
             .inner
             .bus
-            .check_credential_of(by, &Target::Policy, MeshCap::ADMIN_POLICY)
+            .check_authority(by, &Target::Policy, MeshCap::ADMIN_POLICY)
             .await?;
+        let own = authority.credential;
+        let credential = match (&own, authority.local_ancestors.is_empty()) {
+            (Some(own), true) => Some(own.token.clone()),
+            (Some(own), false) if own.identity.is_some() => Some(own.token.clone()),
+            (Some(own), false) => Some(own.token.attenuate_as(
+                &self.inner.identity,
+                authority.local_ancestors,
+                Attenuation {
+                    delegate: self.node(),
+                    agent: None,
+                    caps: MeshCap::ADMIN_POLICY,
+                    scope: vec![TargetPattern::Exact(Target::Policy)],
+                    not_after_ms: own.token.not_after_ms(),
+                },
+            )?),
+            (None, true) => None,
+            (None, false) => {
+                let token = self.credential();
+                Some(token.attenuate_as(
+                    &self.inner.identity,
+                    authority.local_ancestors,
+                    Attenuation {
+                        delegate: self.node(),
+                        agent: None,
+                        caps: MeshCap::ADMIN_POLICY,
+                        scope: vec![TargetPattern::Exact(Target::Policy)],
+                        not_after_ms: token.not_after_ms(),
+                    },
+                )?)
+            }
+        };
         let actor = AdminActor {
             member: Some(MemberAddress::new(self.node(), by.clone())),
-            credential: own.as_ref().map(|own| own.token.clone()),
+            credential,
         };
         // The connection has to prove the key that holds the credential.
         let identity = own

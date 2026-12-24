@@ -15,6 +15,29 @@ use crate::{
     token::{Attenuation, MeshToken, VerifiedToken},
 };
 
+/// The credential and local spawn ancestry captured atomically for a member.
+#[derive(Debug, Clone)]
+pub(crate) struct MemberAuthority {
+    pub(crate) credential: Option<Arc<OwnCredential>>,
+    /// Members of this node in the member's immutable spawn chain (not including the member itself).
+    pub(crate) local_ancestors: Vec<MemberId>,
+}
+
+impl MemberAuthority {
+    /// Returns `[actor]` followed by all distinct local ancestors, for stamping `delegators` on a
+    /// delegation hop signed by this node.
+    pub(crate) fn delegators(&self, actor: &MemberId) -> Vec<MemberId> {
+        let mut delegators = Vec::with_capacity(self.local_ancestors.len().saturating_add(1));
+        delegators.push(actor.clone());
+        for ancestor in &self.local_ancestors {
+            if !delegators.contains(ancestor) {
+                delegators.push(ancestor.clone());
+            }
+        }
+        delegators
+    }
+}
+
 /// The credential of a member, with signatures that have been checked.
 #[derive(Debug)]
 pub(crate) struct OwnCredential {
@@ -89,26 +112,32 @@ impl BusState {
         self.members.get(id)?.live.as_ref()?.credential.clone()
     }
 
-    /// Like [`Self::credential`], but fails with [`MeshError::NotRunning`] if the member has
-    /// ended rather than conflating an ended member with one that uses this node's credential.
-    pub(in crate::channels) fn credential_of(
+    /// Atomically captures the live member's credential and local spawn ancestry. Fails with
+    /// [`MeshError::NotRunning`] if the member has ended.
+    pub(in crate::channels) fn authority_of(
         &self,
         key: &MemberKey,
-    ) -> Result<Option<Arc<OwnCredential>>, MeshError> {
+    ) -> Result<MemberAuthority, MeshError> {
         self.ensure_current(key)?;
-        Ok(self.credential(&key.id))
+        Ok(MemberAuthority {
+            credential: self.credential(&key.id),
+            local_ancestors: self.local_ancestors(&key.id),
+        })
     }
 
-    /// The credential to use when sending an automatic reply: the member's live credential (so a
-    /// renewal is picked up) while it still runs, or the credential captured when the reply was
+    /// The authority to use when sending an automatic reply: the member's live credential (so a
+    /// renewal is picked up) while it still runs, or the authority captured when the reply was
     /// created once it has ended.
-    pub(in crate::channels) fn credential_for_reply(
+    pub(in crate::channels) fn authority_for_reply(
         &self,
         key: &MemberKey,
-        captured: &Option<Arc<OwnCredential>>,
-    ) -> Option<Arc<OwnCredential>> {
+        captured: &MemberAuthority,
+    ) -> MemberAuthority {
         if self.is_current(key) {
-            self.credential(&key.id)
+            MemberAuthority {
+                credential: self.credential(&key.id),
+                local_ancestors: self.local_ancestors(&key.id),
+            }
         } else {
             captured.clone()
         }
@@ -155,14 +184,39 @@ impl BusState {
         self.capable(id, caps).map(|_| ())
     }
 
-    /// Atomically checks that a live member has all of `caps` and returns its own credential, if
-    /// any, avoiding a TOCTOU fallback to the node credential if the member ends immediately after.
-    pub(in crate::channels) fn require_credential(
+    /// Atomically checks that a live member has all of `caps` and returns its authority (own
+    /// credential and local spawn ancestry), avoiding TOCTOU fallback if the member ends right
+    /// afterward.
+    pub(in crate::channels) fn require_authority(
         &self,
         id: &MemberId,
         caps: MeshCap,
-    ) -> Result<Option<Arc<OwnCredential>>, MeshError> {
-        self.capable(id, caps).map(|own| own.cloned())
+    ) -> Result<MemberAuthority, MeshError> {
+        let own = self.capable(id, caps)?.cloned();
+        Ok(MemberAuthority {
+            credential: own,
+            local_ancestors: self.local_ancestors(id),
+        })
+    }
+
+    /// Fails with [`MeshError::Refused`] if any explicit deny rule in the local policy denies `caps`
+    /// on `target` to `id` or to any of its local spawn ancestors.
+    pub(super) fn check_not_denied(
+        &self,
+        id: &MemberId,
+        ancestors: &[MemberId],
+        target: &Target,
+        caps: MeshCap,
+    ) -> Result<(), MeshError> {
+        let Some(policy) = &self.policy else {
+            return Ok(());
+        };
+        let policy = lock(policy);
+        policy.check_not_denied(self.node, id, target, caps)?;
+        for ancestor in ancestors {
+            policy.check_not_denied(self.node, ancestor, target, caps)?;
+        }
+        Ok(())
     }
 
     fn capable(
@@ -189,10 +243,11 @@ impl BusState {
 
     /// Fails unless a member may use these capabilities on a target.
     ///
-    /// If a member acts in the name of this node, its capabilities decide, and what it does to other
-    /// nodes is checked again on the way. If it has a credential of its own, the policy also has to
-    /// allow the act with that credential, even if it concerns this node only. A worker that another
-    /// node has started can therefore not borrow the rights of the node that runs it.
+    /// If a member acts in the name of this node, its capabilities and any explicit deny rules for
+    /// it or its local spawn ancestors decide, and what it does to other nodes is checked again on
+    /// the way. If it has a credential of its own, the policy also has to allow the act with that
+    /// credential, even if it concerns this node only. A worker that another node has started can
+    /// therefore not borrow the rights of the node that runs it.
     pub(in crate::channels) fn check(
         &self,
         id: &MemberId,
@@ -200,7 +255,10 @@ impl BusState {
         caps: MeshCap,
         now_ms: u64,
     ) -> Result<(), MeshError> {
-        match self.capable(id, caps)? {
+        let own = self.capable(id, caps)?;
+        let ancestors = self.local_ancestors(id);
+        self.check_not_denied(id, &ancestors, target, caps)?;
+        match own {
             Some(own) => self.authorize(id, own, target, caps, now_ms),
             None => Ok(()),
         }
@@ -233,6 +291,14 @@ impl BusState {
         channel: &ChannelName,
         now_ms: u64,
     ) -> Result<(), MeshError> {
+        let target = Target::Channel(channel.clone());
+        let ancestors = super::local_ancestors_of(&member.controllers);
+        self.check_not_denied(
+            &member.record.member_id,
+            &ancestors,
+            &target,
+            MeshCap::SEND_A2A,
+        )?;
         let own = member
             .live
             .as_ref()
@@ -241,7 +307,7 @@ impl BusState {
             Some(own) => self.authorize(
                 &member.record.member_id,
                 own,
-                &Target::Channel(channel.clone()),
+                &target,
                 MeshCap::SEND_A2A,
                 now_ms,
             ),
@@ -264,16 +330,23 @@ impl BusState {
     }
 
     /// Fails if a member must not give an automatic answer. Its capabilities do not matter, because
-    /// whoever started it wants its result. Once the member has ended, the credential captured when
+    /// whoever started it wants its result. Once the member has ended, the authority captured when
     /// the reply was produced still governs whether it may answer.
     pub(in crate::channels) fn may_answer(
         &self,
         key: &MemberKey,
-        captured: &Option<Arc<OwnCredential>>,
+        captured: &MemberAuthority,
         target: &Target,
         now_ms: u64,
     ) -> Result<(), MeshError> {
-        match self.credential_for_reply(key, captured) {
+        let authority = self.authority_for_reply(key, captured);
+        self.check_not_denied(
+            &key.id,
+            &authority.local_ancestors,
+            target,
+            MeshCap::SEND_A2A,
+        )?;
+        match authority.credential {
             Some(own) => self.authorize(&key.id, &own, target, MeshCap::SEND_A2A, now_ms),
             None => Ok(()),
         }

@@ -54,6 +54,7 @@ fn hop(signer: PrincipalId, delegate: PrincipalId) -> DelegationHop {
         signer,
         delegate,
         agent: None,
+        delegators: Vec::new(),
         caps: CapSet(READ),
         scope: vec![prefix("agent://laptop/")],
         not_after_ms: 500,
@@ -358,6 +359,21 @@ fn a_rule_against_a_member_with_its_own_key_also_binds_whom_it_starts() {
     assert_eq!(decide(&against(ALICE, "other"), &courier), None);
     assert_eq!(decide(&against(CAROL, "courier"), &courier), None);
     assert_eq!(decide(&against(ALICE, "courier"), &chain(None)), None);
+
+    // A normal node member that delegates without an agent key is still bound by deny rules.
+    let delegated_by_muted = [
+        DelegationHop {
+            delegators: vec![b"muted".to_vec()],
+            ..hop(ALICE, BOB)
+        },
+        hop(BOB, CAROL),
+    ];
+    assert_eq!(
+        decide(&against(ALICE, "muted"), &delegated_by_muted),
+        denied
+    );
+    assert_eq!(decide(&against(BOB, "muted"), &delegated_by_muted), None);
+    assert_eq!(decide(&against(ALICE, "other"), &delegated_by_muted), None);
 }
 
 /// A holder can renew a credential that is out of date, but not one that is revoked.

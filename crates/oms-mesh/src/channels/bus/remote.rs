@@ -18,7 +18,7 @@ use crate::{
     caps::MeshCap,
     channels::{
         DeliveryOutcome, Destination, MemberCredential, MemberSpec, SteerNote,
-        state::{BusState, ChannelPlan, Incoming, OwnCredential},
+        state::{BusState, ChannelPlan, Incoming, MemberAuthority, OwnCredential},
     },
     error::MeshError,
     identity::NodeId,
@@ -55,6 +55,8 @@ pub(crate) trait Uplink: Send + Sync {
 pub(crate) struct Outgoing {
     pub(crate) from: MemberId,
     pub(crate) credential: Option<Arc<OwnCredential>>,
+    /// Local spawn ancestors of `from` on this node, stamped as `delegators` when this node signs.
+    pub(crate) local_ancestors: Vec<MemberId>,
     pub(crate) to: EnvelopeTarget,
     pub(crate) body: EnvelopeBody,
 }
@@ -64,6 +66,9 @@ pub(crate) struct Outgoing {
 pub(crate) struct WorkerRights {
     /// The member whose own credential the worker gets a part of, if it is not that of this node.
     pub(crate) giver: Option<MemberId>,
+    /// Members of this node (the spawner and its local spawn ancestors) recorded on the delegated
+    /// hop whenever this node signs the worker's credential.
+    pub(crate) delegators: Vec<MemberId>,
     pub(crate) caps: MeshCap,
     pub(crate) channels: BTreeSet<ChannelName>,
 }
@@ -98,13 +103,13 @@ impl ChannelBus {
         self.with_state(|state, _| state.require(member, caps))
     }
 
-    /// Atomically checks capabilities of a live member and captures its own credential, if any.
-    pub(crate) fn require_credential(
+    /// Atomically checks capabilities of a live member and captures its authority.
+    pub(crate) fn require_authority(
         &self,
         member: &MemberId,
         caps: MeshCap,
-    ) -> Result<Option<Arc<OwnCredential>>, MeshError> {
-        self.with_state(|state, _| state.require_credential(member, caps))
+    ) -> Result<MemberAuthority, MeshError> {
+        self.with_state(|state, _| state.require_authority(member, caps))
     }
 
     pub(crate) fn resolve_node(&self, node: &NodeRef) -> Result<NodeId, MeshError> {

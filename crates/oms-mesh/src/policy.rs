@@ -537,6 +537,69 @@ impl PolicyView {
         token.evaluate(&self.fence, now_ms).map(|_| ())
     }
 
+    /// Fails with [`MeshKernelError::ExplicitDeny`] if any deny rule matches `(node, member)` for
+    /// any capability in `caps` on `target`.
+    pub(crate) fn check_not_denied(
+        &self,
+        node: NodeId,
+        member: &MemberId,
+        target: &Target,
+        caps: MeshCap,
+    ) -> Result<(), MeshError> {
+        let principal = node.principal();
+        let member_bytes = kernel_text(member);
+        let target_bytes = kernel_text(target);
+        if kernel::is_denied(
+            &self.rules,
+            &principal,
+            &member_bytes,
+            &target_bytes,
+            caps.kernel(),
+        ) {
+            return Err(MeshError::Refused {
+                action: caps.to_string(),
+                target: target.to_string(),
+                reason: MeshKernelError::ExplicitDeny,
+            });
+        }
+        Ok(())
+    }
+
+    /// Fails with [`MeshKernelError::ExplicitDeny`] if any deny rule matching `(node, member)` for
+    /// one of `members` covers an entire delegated target pattern in `scope` for any capability in
+    /// `caps`.
+    pub(crate) fn check_delegation_denied(
+        &self,
+        node: NodeId,
+        members: &[MemberId],
+        scope: &[TargetPattern],
+        caps: MeshCap,
+    ) -> Result<(), MeshError> {
+        let principal = node.principal();
+        let requested = caps.kernel();
+        for member in members {
+            let member_bytes = kernel_text(member);
+            for rule in &self.rules {
+                if !matches!(rule.effect, kernel::RuleEffect::Deny)
+                    || !rule.caps.overlaps(requested)
+                    || !rule.subject.matches(&principal, &member_bytes)
+                {
+                    continue;
+                }
+                for pattern in scope {
+                    if rule.target.covers(&pattern.kernel()) {
+                        return Err(MeshError::Refused {
+                            action: caps.to_string(),
+                            target: pattern.to_string(),
+                            reason: MeshKernelError::ExplicitDeny,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Decides whether the holder of `token` may do something. Returns when the permission ends.
     pub fn authorize(
         &self,

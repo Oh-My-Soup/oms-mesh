@@ -14,7 +14,7 @@ use std::{
 use oms_mesh_kernel::{BoundedMailbox, next_sequence};
 use tokio::sync::{broadcast, watch};
 
-pub(crate) use self::rights::OwnCredential;
+pub(crate) use self::rights::{MemberAuthority, OwnCredential};
 use self::{delivery::Turn, rooms::Channel, waits::ActiveWait};
 pub(super) use self::{
     delivery::{AutomaticReply, Composed, Incoming, Route, Runner, Sender},
@@ -36,7 +36,7 @@ use crate::{
         MAX_CHANNELS_PER_MEMBER, MAX_MEMBERS_PER_NODE, MemberRecord, MemberState, WaitTarget,
     },
     text::Label,
-    token::MeshToken,
+    token::{MAX_DELEGATORS_PER_HOP, MeshToken},
 };
 
 /// How often the members of one other node may start or steer turns here within
@@ -322,12 +322,21 @@ impl BusState {
                 limit: MAX_MEMBERS_PER_NODE,
             });
         }
-        let may_use = |channel: &ChannelName| match &credential {
-            Some(own) => {
-                let target = Target::Channel(channel.clone());
-                self.authorize(&spec.id, own, &target, MeshCap::SEND_A2A, now_ms)
+        let controllers = self.controllers_for(spec.spawned_by.as_ref());
+        let local_ancestors = local_ancestors_of(&controllers);
+        if local_ancestors.len() >= MAX_DELEGATORS_PER_HOP {
+            return Err(MeshError::LimitReached {
+                what: "nested local workers",
+                limit: MAX_DELEGATORS_PER_HOP,
+            });
+        }
+        let may_use = |channel: &ChannelName| {
+            let target = Target::Channel(channel.clone());
+            self.check_not_denied(&spec.id, &local_ancestors, &target, MeshCap::SEND_A2A)?;
+            match &credential {
+                Some(own) => self.authorize(&spec.id, own, &target, MeshCap::SEND_A2A, now_ms),
+                None => Ok(()),
             }
-            None => Ok(()),
         };
         for channel in &spec.channels {
             may_use(channel)?;
@@ -348,7 +357,6 @@ impl BusState {
             self.open_channel(channel)?;
         }
         let generation = self.next_number()?;
-        let controllers = self.controllers_for(spec.spawned_by.as_ref());
         let record = MemberRecord {
             member_id: spec.id.clone(),
             node_id: self.node,
@@ -607,6 +615,13 @@ impl BusState {
             self.set_state(id, MemberState::Working, None, now_ms);
         }
         Ok(())
+    }
+
+    /// Distinct members of this node in `id`'s immutable spawn ancestry.
+    pub(super) fn local_ancestors(&self, id: &MemberId) -> Vec<MemberId> {
+        self.members
+            .get(id)
+            .map_or_else(Vec::new, |member| local_ancestors_of(&member.controllers))
     }
 
     /// Whether a live member of this node may steer and end `id`, because this exact generation
@@ -875,6 +890,19 @@ impl BusState {
             None => format!("{}…/{}", address.node.short(), address.member),
         }
     }
+}
+
+/// Distinct members of this node in an immutable controller chain.
+fn local_ancestors_of(controllers: &[Controller]) -> Vec<MemberId> {
+    let mut ancestors = Vec::new();
+    for controller in controllers {
+        if let Controller::Local(key) = controller {
+            if !ancestors.contains(&key.id) {
+                ancestors.push(key.id.clone());
+            }
+        }
+    }
+    ancestors
 }
 
 /// Finds the member with a name. One that has ended counts only if its name was not used again.

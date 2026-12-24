@@ -28,8 +28,8 @@ use super::{
     BusEvent, BusMessage, ChannelPage, DeliveryOutcome, DeliveryReceipt, MemberHandle, MemberSpec,
     OutgoingMessage, PostReceipt, RemoteDelivery, TurnOutcome, Unread, WaitRequest,
     state::{
-        AutomaticReply, BusState, ChannelPlan, Composed, MemberKey, OwnCredential, Route, Runner,
-        Sender, WaitStart,
+        AutomaticReply, BusState, ChannelPlan, Composed, MemberAuthority, MemberKey, OwnCredential,
+        Route, Runner, Sender, WaitStart,
     },
     transcript::Transcript,
 };
@@ -434,7 +434,7 @@ impl ChannelBus {
             let target = reply.target();
             let allowed = self
                 .when_renewed_while(
-                    |state, now_ms| state.may_answer(member, &reply.credential, &target, now_ms),
+                    |state, now_ms| state.may_answer(member, &reply.authority, &target, now_ms),
                     |state| state.is_current(member),
                 )
                 .await;
@@ -576,7 +576,7 @@ impl ChannelBus {
             ),
         };
         match (
-            self.relay(&sender.key.id, sender.credential.clone(), to, body),
+            self.relay(&sender.key.id, sender.authority.clone(), to, body),
             &route,
         ) {
             // Without a connection, a channel has members on this node only.
@@ -585,28 +585,29 @@ impl ChannelBus {
         }
     }
 
-    /// Sends a request using a credential already captured for `from`.
+    /// Sends a request using authority already captured for `from`.
     pub(crate) fn relay_with(
         &self,
         from: &MemberId,
-        credential: Option<Arc<OwnCredential>>,
+        authority: MemberAuthority,
         to: EnvelopeTarget,
         body: EnvelopeBody,
     ) -> Result<RelayTicket, MeshError> {
-        self.relay(from, credential, to, body)
+        self.relay(from, authority, to, body)
     }
 
     fn relay(
         &self,
         from: &MemberId,
-        credential: Option<Arc<OwnCredential>>,
+        authority: MemberAuthority,
         to: EnvelopeTarget,
         body: EnvelopeBody,
     ) -> Result<RelayTicket, MeshError> {
         let uplink = self.uplink().ok_or(MeshError::NotConnected)?;
         uplink.relay(Outgoing {
             from: from.clone(),
-            credential,
+            credential: authority.credential,
+            local_ancestors: authority.local_ancestors,
             to,
             body,
         })
@@ -651,17 +652,18 @@ impl ChannelBus {
         .await
     }
 
-    /// Like [`Self::check`], and atomically returns the live member's own credential so callers
-    /// cannot fall back to the node's credential if the member ends immediately afterward.
-    pub(crate) async fn check_credential_of(
+    /// Like [`Self::check`], and atomically returns the live member's authority (credential and
+    /// local spawn ancestry) so callers cannot fall back to the node's credential or drop local
+    /// ancestors if the member ends immediately afterward.
+    pub(crate) async fn check_authority(
         &self,
         member: &MemberId,
         target: &Target,
         caps: MeshCap,
-    ) -> Result<Option<Arc<OwnCredential>>, MeshError> {
+    ) -> Result<MemberAuthority, MeshError> {
         let key = self.key(member)?;
         self.check_as(&key, target, caps).await?;
-        self.with_state(|state, _| state.credential_of(&key))
+        self.with_state(|state, _| state.authority_of(&key))
     }
 
     /// Repeats a check that fails because a credential is out of date, until a new one is there.
@@ -813,12 +815,12 @@ impl ChannelBus {
         self.check_as(&by, &Target::Channel(name.clone()), MeshCap::SEND_A2A)
             .await?;
         let publishing = self.publishing().await?;
-        let (plan, credential) = self.with_member(&by, |state, now_ms| {
-            let credential = state.credential_of(&by)?;
+        let (plan, authority) = self.with_member(&by, |state, now_ms| {
+            let authority = state.authority_of(&by)?;
             let plan = plan(state, &by, now_ms)?;
-            Ok((plan, credential))
+            Ok((plan, authority))
         })?;
-        let changed = self.change_channel(publishing, plan, Some((by.id, credential, event)));
+        let changed = self.change_channel(publishing, plan, Some((by.id, authority, event)));
         let Changed { channel, relayed } = changed.await?;
         let remote = match relayed {
             None | Some(Err(MeshError::NotConnected)) => RemoteDelivery::None,
@@ -840,7 +842,7 @@ impl ChannelBus {
         &self,
         publishing: Publishing,
         plan: ChannelPlan,
-        news: Option<(MemberId, Option<Arc<OwnCredential>>, ChannelEvent)>,
+        news: Option<(MemberId, MemberAuthority, ChannelEvent)>,
     ) -> Result<Changed, MeshError> {
         let is_stored = publishing.transcript.is_some();
         let bus = self.clone();
@@ -856,16 +858,16 @@ impl ChannelBus {
         &self,
         mut publishing: Publishing,
         plan: ChannelPlan,
-        news: Option<(MemberId, Option<Arc<OwnCredential>>, ChannelEvent)>,
+        news: Option<(MemberId, MemberAuthority, ChannelEvent)>,
     ) -> Result<Changed, MeshError> {
         if let Some(transcript) = publishing.transcript.as_mut() {
             transcript.save_channel(&plan.record, &plan.forgotten)?;
         }
         let channel = plan.record.clone();
         self.with_state(|state, now_ms| state.apply_channel(plan, now_ms));
-        let relayed = news.map(|(from, credential, event)| {
+        let relayed = news.map(|(from, authority, event)| {
             let target = EnvelopeTarget::Channel(channel.name.clone());
-            self.relay(&from, credential, target, EnvelopeBody::ChannelEvent(event))
+            self.relay(&from, authority, target, EnvelopeBody::ChannelEvent(event))
         });
         Ok(Changed { channel, relayed })
     }

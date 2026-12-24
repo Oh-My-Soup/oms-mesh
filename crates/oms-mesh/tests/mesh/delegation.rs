@@ -323,3 +323,129 @@ async fn a_revoked_member_of_the_chain_ends_it_although_its_origin_is_good() {
         .unwrap();
     assert_eq!(receipt.undelivered(), None);
 }
+
+/// A regular member denied `send-a2a` on a channel or target cannot bypass that deny by spawning a
+/// remote or local worker.
+#[tokio::test]
+async fn a_denied_member_cannot_bypass_target_deny_via_remote_or_local_spawn() {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use oms_mesh::{channels::WorkerHost, command::MeshCommand, joined::JoinConfig};
+    use tokio::sync::mpsc;
+
+    #[derive(Clone)]
+    struct Stage(mpsc::UnboundedSender<MemberHandle>);
+
+    #[async_trait]
+    impl WorkerHost for Stage {
+        async fn start(&self, worker: MemberHandle) -> Result<(), MeshError> {
+            self.0.send(worker).map_err(|_| MeshError::Closed)
+        }
+    }
+
+    let home = home().await;
+    let (sender, mut workers) = mpsc::unbounded_channel();
+    let stage = Stage(sender);
+    let laptop = join_with(JoinConfig {
+        host: Some(Arc::new(stage.clone())),
+        ..join_config(&home, invite(&home, "laptop", &[("*", MeshCap::ALL)]).await)
+    })
+    .await;
+    let server = join_with(JoinConfig {
+        host: Some(Arc::new(stage)),
+        ..join_config(&home, invite(&home, "server", &[("*", MeshCap::ALL)]).await)
+    })
+    .await;
+
+    let (lead, muted) = (agent(laptop.bus(), "Lead"), agent(laptop.bus(), "Muted"));
+    let scout = agent(server.bus(), "Scout");
+    scout.begin_turn().unwrap();
+    crate::support::sees(laptop.bus(), scout.address()).await;
+    laptop
+        .bus()
+        .create_channel(lead.id(), "#release".parse().unwrap(), "".parse().unwrap())
+        .await
+        .unwrap();
+    until("the channel", || {
+        crate::support::knows_channel(server.bus(), &"#release".parse().unwrap())
+    })
+    .await;
+
+    // Deny Muted on `#release` and `server/Scout`.
+    for target in [
+        pattern("#release"),
+        pattern(&format!("agent://{}/Scout", server.node().node().to_hex())),
+    ] {
+        control_plane(&home)
+            .add_rule(PolicyRule::deny(
+                SubjectPattern::Member(muted.address().clone()),
+                target,
+                MeshCap::SEND_A2A,
+            ))
+            .await
+            .unwrap();
+    }
+    let rev = control_plane(&home).status().policy.revision;
+    until("policy sync", || {
+        laptop.node().status().policy_revision == rev
+            && server.node().status().policy_revision == rev
+    })
+    .await;
+
+    // Remote spawn requesting `#release` or trying to message `server/Scout` must be denied.
+    let spawn_on_release =
+        MeshCommand::parse("add server/OnRelease --channel #release --caps send-a2a hi").unwrap();
+    if laptop
+        .node()
+        .execute(muted.id(), spawn_on_release)
+        .await
+        .is_ok()
+    {
+        let helper = crate::support::soon("remote helper", workers.recv())
+            .await
+            .unwrap();
+        let reason = refusal(&helper, to("#release", "bypassed")).await;
+        assert!(reason.contains("denies"), "{reason}");
+    }
+
+    let spawn_remote = MeshCommand::parse("add server/RemoteHelper --caps send-a2a hi").unwrap();
+    laptop
+        .node()
+        .execute(muted.id(), spawn_remote)
+        .await
+        .unwrap();
+    let remote_helper = crate::support::soon("remote helper", workers.recv())
+        .await
+        .unwrap();
+    let reason = refusal(&remote_helper, to_member(scout.address(), "bypassed")).await;
+    assert!(reason.contains("denies"), "{reason}");
+
+    // Local spawn must also inherit Muted's deny rules.
+    let spawn_local = MeshCommand::parse("add LocalHelper --caps send-a2a hi").unwrap();
+    laptop
+        .node()
+        .execute(muted.id(), spawn_local)
+        .await
+        .unwrap();
+    let local_helper = crate::support::soon("local helper", workers.recv())
+        .await
+        .unwrap();
+    let reason = refusal(&local_helper, to_member(scout.address(), "bypassed")).await;
+    assert!(reason.contains("denies"), "{reason}");
+    let reason = refusal(&local_helper, to("#release", "bypassed")).await;
+    assert!(reason.contains("denies"), "{reason}");
+
+    // Control: Lead (not denied) can still spawn workers that reach both targets.
+    let spawn_good =
+        MeshCommand::parse("add server/GoodHelper --channel #release --caps send-a2a hi").unwrap();
+    laptop.node().execute(lead.id(), spawn_good).await.unwrap();
+    let good = crate::support::soon("good helper", workers.recv())
+        .await
+        .unwrap();
+    let receipt = good
+        .send(to_member(scout.address(), "allowed"))
+        .await
+        .unwrap();
+    assert_eq!(receipt.undelivered(), None);
+}
