@@ -8,7 +8,7 @@ use super::*;
 use crate::{
     channels::{MemberEvent, MessageId, SteerNote},
     identity::MeshIdentity,
-    roster::MemberState,
+    roster::{ChannelRecord, MemberState},
 };
 
 fn node(seed: u8) -> NodeId {
