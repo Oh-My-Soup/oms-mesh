@@ -1,6 +1,6 @@
 //! What the node receives from its router, and how it answers other nodes.
 
-use std::{future::Future, sync::Arc};
+use std::{collections::BTreeMap, future::Future, sync::Arc};
 
 use oms_mesh_kernel::{MeshKernelError, SequenceGate};
 
@@ -11,7 +11,7 @@ use crate::{
     channels::SteerNote,
     error::MeshError,
     identity::NodeId,
-    policy::{Access, Target},
+    policy::{Access, MAX_NODES, Target},
     protocol::{
         EnvelopeBody, EnvelopeHeader, EnvelopeId, EnvelopeTarget, Frame, MAX_CLOCK_SKEW_MS,
         MAX_ENVELOPE_AGE_MS, OpenedEnvelope, RelayEnvelope, RelayReply, ReplyBody, RosterSync,
@@ -52,6 +52,42 @@ impl Gates {
     fn is_needed(&self, now_ms: u64) -> bool {
         let needed_for_ms = MAX_ENVELOPE_AGE_MS.saturating_add(MAX_CLOCK_SKEW_MS);
         self.last_sent_at_ms.saturating_add(needed_for_ms) >= now_ms
+    }
+}
+
+/// Replay gates for one enrolled root subject and all delegated signers acting under its grant.
+#[derive(Debug)]
+pub(super) struct SubjectGates {
+    signers: BTreeMap<NodeId, Gates>,
+    /// Lower bound on `last_sent_at_ms` across non-subject signers so full scans only run when at
+    /// least one delegate gate can have expired.
+    earliest_delegate_ms: u64,
+}
+
+impl Default for SubjectGates {
+    fn default() -> Self {
+        Self {
+            signers: BTreeMap::new(),
+            earliest_delegate_ms: u64::MAX,
+        }
+    }
+}
+
+impl SubjectGates {
+    fn prune(&mut self, subject: NodeId, now_ms: u64) {
+        self.signers.retain(|_, gate| gate.is_needed(now_ms));
+        self.earliest_delegate_ms = self
+            .signers
+            .iter()
+            .filter(|(key, _)| **key != subject)
+            .map(|(_, gate)| gate.last_sent_at_ms)
+            .min()
+            .unwrap_or(u64::MAX);
+    }
+
+    fn may_have_expired_delegate(&self, now_ms: u64) -> bool {
+        let needed_for_ms = MAX_ENVELOPE_AGE_MS.saturating_add(MAX_CLOCK_SKEW_MS);
+        self.earliest_delegate_ms.saturating_add(needed_for_ms) < now_ms
     }
 }
 
@@ -193,35 +229,48 @@ impl Inner {
 
     /// Fails if this node has accepted the envelope before.
     ///
-    /// An agent with a key of its own signs its numbers itself. They count for that key only, so it
-    /// cannot use up those of its node.
+    /// Gates are keyed by the enrolled `root.subject` (control-plane signed, bounded by
+    /// `MAX_NODES`) and then by the envelope's signing key (`token.holder()`). Each enrolled
+    /// subject may have at most `MAX_MEMBERS_PER_NODE` concurrent non-subject signers, so fresh
+    /// delegated keys under an untrusted router cannot grow memory or trigger O(N^2) pruning.
     fn accept_once(&self, envelope: &OpenedEnvelope, now_ms: u64) -> Result<(), MeshError> {
         let header = &envelope.header;
-        let (node, signer) = (header.from.node, envelope.token.holder());
+        let (subject, signer) = (envelope.token.subject(), envelope.token.holder());
         let mut state = lock(&self.state);
         let gates = &mut state.gates;
-        let is_known = gates
-            .get(&node)
-            .is_some_and(|signers| signers.contains_key(&signer));
-        if !is_known {
-            gates.retain(|_, signers| {
-                signers.retain(|_, gate| gate.is_needed(now_ms));
-                !signers.is_empty()
+        if !gates.contains_key(&subject) && gates.len() >= MAX_NODES {
+            gates.retain(|root, entry| {
+                entry.prune(*root, now_ms);
+                !entry.signers.is_empty()
             });
         }
-        let signers = gates.entry(node).or_default();
-        let agents = signers.keys().filter(|key| **key != node).count();
-        if signer != node && !is_known && agents >= MAX_MEMBERS_PER_NODE {
-            return Err(MeshError::LimitReached {
-                what: "agents of one node with keys of their own",
-                limit: MAX_MEMBERS_PER_NODE,
-            });
+        let entry = gates.entry(subject).or_default();
+        if let Some(gate) = entry.signers.get_mut(&signer) {
+            return gate.accept(header).map_err(MeshError::Credential);
         }
-        signers
-            .entry(signer)
-            .or_default()
-            .accept(header)
-            .map_err(MeshError::Credential)
+        if signer != subject {
+            let count_delegates = |signers: &BTreeMap<NodeId, Gates>| {
+                signers.keys().filter(|key| **key != subject).count()
+            };
+            if count_delegates(&entry.signers) >= MAX_MEMBERS_PER_NODE
+                && entry.may_have_expired_delegate(now_ms)
+            {
+                entry.prune(subject, now_ms);
+            }
+            if count_delegates(&entry.signers) >= MAX_MEMBERS_PER_NODE {
+                return Err(MeshError::LimitReached {
+                    what: "agents of one node with keys of their own",
+                    limit: MAX_MEMBERS_PER_NODE,
+                });
+            }
+        }
+        let mut gate = Gates::default();
+        gate.accept(header).map_err(MeshError::Credential)?;
+        if signer != subject {
+            entry.earliest_delegate_ms = entry.earliest_delegate_ms.min(gate.last_sent_at_ms);
+        }
+        entry.signers.insert(signer, gate);
+        Ok(())
     }
 
     async fn dispatch(self: &Arc<Self>, id: EnvelopeId, opened: OpenedEnvelope) {
@@ -231,11 +280,12 @@ impl Inner {
             body,
         } = opened;
         let from = header.from;
+        let wake_source = token.subject();
         let reply = match (body, header.to) {
             (EnvelopeBody::DirectMessage(message), EnvelopeTarget::Member(to)) => {
-                let received = self
-                    .bus
-                    .receive_direct(from, to, header.sent_at_ms, message);
+                let received =
+                    self.bus
+                        .receive_direct(from, to, header.sent_at_ms, message, wake_source);
                 ReplyBody::Delivered(received.await)
             }
             (EnvelopeBody::ChannelEvent(event), EnvelopeTarget::Channel(channel)) => {
@@ -254,9 +304,14 @@ impl Inner {
                 } else {
                     MeshCap::NONE
                 };
-                let received =
-                    self.bus
-                        .receive_channel_event(from, channel, header.sent_at_ms, event, caps);
+                let received = self.bus.receive_channel_event(
+                    from,
+                    channel,
+                    header.sent_at_ms,
+                    event,
+                    caps,
+                    wake_source,
+                );
                 if let Err(error) = received.await {
                     self.report.detail("a channel event was ignored", &error);
                 }
@@ -267,7 +322,7 @@ impl Inner {
                     from,
                     note: steer.note,
                 };
-                done(self.bus.receive_steer(&to.member, note))
+                done(self.bus.receive_steer(&to.member, note, wake_source))
             }
             (EnvelopeBody::StopMember(stop), EnvelopeTarget::Member(to)) => {
                 done(self.bus.receive_stop(&from, &to.member, stop.reason))
@@ -291,8 +346,8 @@ impl Inner {
                 let checked = self.check_delegated(&request.credential, token.subject());
                 match checked {
                     Ok(()) => {
-                        return self.start_job(id, |node| {
-                            node.spawn_worker(from, to, header.sent_at_ms, *request)
+                        return self.start_job(id, move |node| {
+                            node.spawn_worker(from, to, header.sent_at_ms, *request, wake_source)
                         });
                     }
                     Err(error) => refused(&error),
@@ -360,9 +415,10 @@ impl Inner {
         to: MemberAddress,
         sent_at_ms: u64,
         request: SpawnWorker,
+        wake_source: NodeId,
     ) -> ReplyBody {
         self.bus
-            .receive_spawn(from, to.member, sent_at_ms, request)
+            .receive_spawn(from, to.member, sent_at_ms, request, wake_source)
             .await
             .map_or_else(|error| refused(&error), ReplyBody::Spawned)
     }
@@ -645,5 +701,97 @@ mod tests {
         let proper = renew(lead, &renewed, (&own, laptop));
         desk.node.inner.receive_envelope(&proper).await;
         assert_eq!(held(), renewed);
+    }
+
+    #[tokio::test]
+    async fn fresh_delegated_keys_cannot_grow_gates_past_the_per_subject_limit() {
+        let desk = Desk::start().await;
+        let laptop = &desk.laptop;
+        let own = desk.mesh.token_of(laptop);
+        let delegates: Vec<_> = (0..=MAX_MEMBERS_PER_NODE)
+            .map(|number| {
+                let mut secret = [11; 32];
+                secret[..8].copy_from_slice(&number.to_be_bytes());
+                let key = MeshIdentity::from_secret_bytes(&secret);
+                let token = own
+                    .attenuate(laptop, rights(&key, &own, MeshCap::SEND_A2A))
+                    .unwrap();
+                (token, key)
+            })
+            .collect();
+        let envelope = |(token, key): &(MeshToken, MeshIdentity)| {
+            let from = MemberAddress::new(key.node_id(), "bot".parse().unwrap());
+            let body = EnvelopeBody::DirectMessage(DirectMessage {
+                id: MessageId::new(&key.node_id(), 1, 1),
+                body: "hello".parse().unwrap(),
+                reply_to: None,
+                flags: MessageFlags::default(),
+            });
+            desk.seal(from, desk.member("Scout"), &body, (token, key), 1)
+        };
+        let (last, others) = delegates.split_last().unwrap();
+        for delegate in others {
+            assert!(desk.admits(&envelope(delegate)));
+        }
+        assert_eq!(
+            lock(&desk.node.inner.state).gates.len(),
+            1,
+            "gates must be keyed by enrolled token subject"
+        );
+        assert!(
+            !desk.admits(&envelope(last)),
+            "fresh delegated keys bypassed MAX_MEMBERS_PER_NODE"
+        );
+
+        desk.clock
+            .advance_ms(MAX_ENVELOPE_AGE_MS + MAX_CLOCK_SKEW_MS + 1);
+        assert!(desk.admits(&envelope(last)));
+    }
+
+    #[tokio::test]
+    async fn fresh_delegated_keys_cannot_bypass_the_wake_budget() {
+        use crate::{channels::TurnOutcome, roster::MemberState};
+
+        let desk = Desk::start().await;
+        let laptop = &desk.laptop;
+        let own = desk.mesh.token_of(laptop);
+        let scout = desk
+            .node
+            .bus()
+            .register(MemberSpec {
+                answers_automatically: false,
+                ..MemberSpec::worker("Scout".parse().unwrap(), "agent".parse().unwrap())
+            })
+            .unwrap();
+        let make = |number: usize| {
+            let mut secret = [13; 32];
+            secret[..8].copy_from_slice(&number.to_be_bytes());
+            let key = MeshIdentity::from_secret_bytes(&secret);
+            let token = own
+                .attenuate(laptop, rights(&key, &own, MeshCap::SEND_A2A))
+                .unwrap();
+            let from = MemberAddress::new(key.node_id(), "bot".parse().unwrap());
+            let body = EnvelopeBody::DirectMessage(DirectMessage {
+                id: MessageId::new(&key.node_id(), 1, 1),
+                body: "wake up".parse().unwrap(),
+                reply_to: None,
+                flags: MessageFlags::default(),
+            });
+            desk.seal(from, desk.member("Scout"), &body, (&token, &key), 1)
+        };
+
+        for number in 0..20 {
+            desk.node.inner.receive_envelope(&make(number)).await;
+            assert!(scout.next_event().await.is_some());
+            scout
+                .finish_turn(TurnOutcome::Finished("done".into()))
+                .await;
+        }
+        desk.node.inner.receive_envelope(&make(20)).await;
+        assert_eq!(
+            desk.node.bus().member(scout.id()).unwrap().state,
+            MemberState::Idle,
+            "21st fresh delegated key bypassed WAKE_BUDGET"
+        );
     }
 }

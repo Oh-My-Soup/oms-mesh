@@ -211,13 +211,15 @@ impl ChannelBus {
             .await
     }
 
-    /// Delivers a message from a member of another node.
+    /// Delivers a message from a member of another node. `wake_source` is the enrolled root
+    /// subject of the sender's credential, which pays for any turn started here.
     pub(crate) async fn receive_direct(
         &self,
         from: MemberAddress,
         to: MemberAddress,
         sent_at_ms: u64,
         message: DirectMessage,
+        wake_source: NodeId,
     ) -> DeliveryOutcome {
         self.receive(Incoming {
             id: message.id,
@@ -228,6 +230,7 @@ impl ChannelBus {
             flags: message.flags,
             mentions: Vec::new(),
             sent_at_ms,
+            wake_source,
         })
         .await
         .unwrap_or_else(|error| DeliveryOutcome::Failed {
@@ -251,6 +254,7 @@ impl ChannelBus {
         sent_at_ms: u64,
         event: ChannelEvent,
         caps: MeshCap,
+        wake_source: NodeId,
     ) -> Result<(), MeshError> {
         let record = match event {
             ChannelEvent::Post(post) => {
@@ -263,6 +267,7 @@ impl ChannelBus {
                     flags: post.flags,
                     mentions: post.mentions,
                     sent_at_ms,
+                    wake_source,
                 };
                 return self.receive(incoming).await.map(|_| ());
             }
@@ -308,6 +313,7 @@ impl ChannelBus {
         worker: MemberId,
         sent_at_ms: u64,
         request: SpawnWorker,
+        wake_source: NodeId,
     ) -> Result<MemberId, MeshError> {
         let spec = MemberSpec {
             model: request.model,
@@ -330,6 +336,7 @@ impl ChannelBus {
             flags: MessageFlags::default(),
             mentions: Vec::new(),
             sent_at_ms,
+            wake_source,
         };
         match self.receive(task).await? {
             DeliveryOutcome::Failed { reason } => {
@@ -363,6 +370,7 @@ impl ChannelBus {
         &self,
         member: &MemberId,
         note: SteerNote,
+        wake_source: NodeId,
     ) -> Result<(), MeshError> {
         self.with_state(|state, now_ms| {
             if !state.is_controlled_by(member, &note.from) {
@@ -371,7 +379,7 @@ impl ChannelBus {
                     target: member.to_string(),
                 });
             }
-            state.steer(member, note, now_ms)
+            state.steer(member, note, Some(wake_source), now_ms)
         })
     }
 

@@ -146,7 +146,7 @@ impl ChannelBus {
         let from = self.address(&by.id);
         let note = SteerNote { from, note };
         self.with_member(&member, |state, now_ms| {
-            state.steer(&member.id, note, now_ms)
+            state.steer(&member.id, note, None, now_ms)
         })?;
         Ok(target)
     }

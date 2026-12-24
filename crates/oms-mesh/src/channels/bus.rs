@@ -530,8 +530,14 @@ impl ChannelBus {
             transcript.append(channel, seq, &message)?;
         }
         let sender = composed.sender.as_ref();
+        let wake_source = composed.wake_source;
         let deliveries = self.with_state(|state, now_ms| {
-            state.commit(&message, sender.map(|sender| &sender.key), now_ms)
+            state.commit(
+                &message,
+                sender.map(|sender| &sender.key),
+                wake_source,
+                now_ms,
+            )
         });
         self.0.news.notify_waiters();
         let relayed =
@@ -971,7 +977,7 @@ struct Waiting<'a> {
     active: Option<(u64, WaitResult)>,
 }
 
-type WaitResult = oneshot::Receiver<Result<Arc<BusMessage>, MeshError>>;
+type WaitResult = oneshot::Receiver<Result<(Arc<BusMessage>, Option<NodeId>), MeshError>>;
 
 impl Waiting<'_> {
     async fn finish(mut self, limit: Duration) -> Result<Option<Arc<BusMessage>>, MeshError> {
@@ -991,7 +997,7 @@ impl Waiting<'_> {
         // The sender is dropped without a result if the member itself has ended.
         ended
             .map_err(|_| MeshError::NotRunning(self.member.id.to_string()))?
-            .map(Some)
+            .map(|(message, _)| Some(message))
     }
 }
 
@@ -1005,8 +1011,8 @@ impl Drop for Waiting<'_> {
             _ => None,
         };
         let end = |state: &mut BusState, now_ms| {
-            if let Some(message) = &returned {
-                state.return_message(id, message);
+            if let Some((message, wake_source)) = &returned {
+                state.return_message(id, message, *wake_source);
             }
             state.end_waiting_turn(id, now_ms);
             Ok(())

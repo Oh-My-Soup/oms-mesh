@@ -15,6 +15,7 @@ use crate::{
         message::same_name,
     },
     error::{ErrorCode, MeshError},
+    identity::NodeId,
     policy::Target,
     protocol::MessageFlags,
     roster::MemberState,
@@ -98,6 +99,8 @@ pub(in crate::channels) struct Composed {
     pub(in crate::channels) message: Arc<BusMessage>,
     /// The member that sends it, or `None` for a message from another node.
     pub(in crate::channels) sender: Option<Sender>,
+    /// The enrolled root subject that pays for remote turns, or `None` for local messages.
+    pub(in crate::channels) wake_source: Option<NodeId>,
     pub(in crate::channels) route: Route,
     pub(in crate::channels) unreached: Vec<String>,
 }
@@ -113,6 +116,8 @@ pub(in crate::channels) struct Incoming {
     pub(in crate::channels) flags: MessageFlags,
     pub(in crate::channels) mentions: Vec<Mention>,
     pub(in crate::channels) sent_at_ms: u64,
+    /// The enrolled root subject of the sender's credential.
+    pub(in crate::channels) wake_source: NodeId,
 }
 
 /// The output of a turn on its way back to whoever asked for it.
@@ -203,7 +208,7 @@ impl BusState {
             key: sender.clone(),
             authority,
         };
-        self.number(message, Some(sender), unreached)
+        self.number(message, Some(sender), None, unreached)
     }
 
     /// Composes the automatic answer to a question. The kernel has chosen its flags, so that nobody
@@ -243,7 +248,7 @@ impl BusState {
             key: sender.clone(),
             authority,
         };
-        self.number(message, Some(sender), Vec::new())
+        self.number(message, Some(sender), None, Vec::new())
     }
 
     /// Prepares a message from another node.
@@ -268,7 +273,7 @@ impl BusState {
             sent_at_ms: incoming.sent_at_ms,
             channel_seq: None,
         };
-        self.number(message, None, Vec::new())
+        self.number(message, None, Some(incoming.wake_source), Vec::new())
     }
 
     /// Gives a channel message its number. Nothing changes until [`Self::commit`].
@@ -276,6 +281,7 @@ impl BusState {
         &self,
         mut message: BusMessage,
         sender: Option<Sender>,
+        wake_source: Option<NodeId>,
         unreached: Vec<String>,
     ) -> Result<Composed, MeshError> {
         let route = match &message.to {
@@ -296,6 +302,7 @@ impl BusState {
         Ok(Composed {
             message: Arc::new(message),
             sender,
+            wake_source,
             route,
             unreached,
         })
@@ -360,6 +367,7 @@ impl BusState {
         &mut self,
         message: &Arc<BusMessage>,
         sender: Option<&MemberKey>,
+        wake_source: Option<NodeId>,
         now_ms: u64,
     ) -> Vec<DeliveryReceipt> {
         if let (Destination::Channel(name), Some(seq)) = (&message.to, message.channel_seq) {
@@ -404,7 +412,7 @@ impl BusState {
                     outcome: if is_late {
                         self.miss(&id, "its credential is out of date")
                     } else {
-                        self.deliver(&id, message, wakes, origin, now_ms)
+                        self.deliver(&id, message, wakes, wake_source, now_ms)
                     },
                 }
             })
@@ -433,7 +441,7 @@ impl BusState {
         id: &MemberId,
         message: &Arc<BusMessage>,
         wakes: bool,
-        origin: Origin,
+        wake_source: Option<NodeId>,
         now_ms: u64,
     ) -> DeliveryOutcome {
         let address = MemberAddress::new(self.node, id.clone());
@@ -445,27 +453,31 @@ impl BusState {
             .wait
             .take_if(|wait| wait.request.accepts(message, &address))
         {
-            let received = wait.resolve.send(Ok(Arc::clone(message))).is_ok();
+            let received = wait
+                .resolve
+                .send(Ok((Arc::clone(message), wake_source)))
+                .is_ok();
             self.set_state(id, MemberState::Working, None, now_ms);
             if received {
                 return DeliveryOutcome::Injected;
             }
             // The caller of the wait gave up just now, so the message goes to the mailbox.
-            return self.enqueue(id, message, wakes, false, origin);
+            return self.enqueue(id, message, wakes, false, wake_source);
         }
         if idle && wakes && live.takes_turns {
             // Whoever wants the turn pays for it, whatever others have left in the mailbox.
-            if origin == Origin::Local || self.spend_wake(&message.from.node, now_ms) {
+            let allowed = wake_source.map_or(true, |source| self.spend_wake(&source, now_ms));
+            if allowed {
                 return self.start_turn(id, Some(message), now_ms);
             }
             return match &message.to {
-                Destination::Channel(_) => self.enqueue(id, message, false, true, origin),
+                Destination::Channel(_) => self.enqueue(id, message, false, true, wake_source),
                 Destination::Member(_) => {
                     failed("your node has started too many turns here, try again later")
                 }
             };
         }
-        self.enqueue(id, message, wakes, idle, origin)
+        self.enqueue(id, message, wakes, idle, wake_source)
     }
 
     pub(super) fn enqueue(
@@ -474,7 +486,7 @@ impl BusState {
         message: &Arc<BusMessage>,
         wakes: bool,
         idle: bool,
-        origin: Origin,
+        wake_source: Option<NodeId>,
     ) -> DeliveryOutcome {
         let Ok((_, live)) = self.live(id) else {
             return failed("it has ended");
@@ -482,7 +494,7 @@ impl BusState {
         let unseen = Unseen {
             message: Arc::clone(message),
             wakes,
-            wake_source: (wakes && origin == Origin::Remote).then_some(message.from.node),
+            wake_source: wakes.then_some(wake_source).flatten(),
         };
         match live.mailbox.push(unseen) {
             Ok(_) if idle => DeliveryOutcome::Queued,

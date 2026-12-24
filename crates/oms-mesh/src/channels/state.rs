@@ -583,11 +583,13 @@ impl BusState {
     }
 
     /// Interrupts a member. An idle one starts a turn with the instruction, and so does one whose
-    /// turn ends before its host has taken the instruction.
+    /// turn ends before its host has taken the instruction. `wake_source` is the enrolled root
+    /// subject of a remote instruction, or `None` for a local one.
     pub(super) fn steer(
         &mut self,
         id: &MemberId,
         note: SteerNote,
+        wake_source: Option<NodeId>,
         now_ms: u64,
     ) -> Result<(), MeshError> {
         let (record, live) = self.live(id)?;
@@ -602,11 +604,13 @@ impl BusState {
         }
         let is_idle = matches!(record.state, MemberState::Idle | MemberState::Parked);
         // A turn starts again with each instruction, so one for a working member costs as much.
-        if note.from.node != self.node && !self.spend_wake(&note.from.node, now_ms) {
-            return Err(MeshError::LimitReached {
-                what: "turns for another node in 10 minutes",
-                limit: WAKE_BUDGET,
-            });
+        if let Some(source) = wake_source {
+            if !self.spend_wake(&source, now_ms) {
+                return Err(MeshError::LimitReached {
+                    what: "turns for another node in 10 minutes",
+                    limit: WAKE_BUDGET,
+                });
+            }
         }
         let (_, live) = self.live(id)?;
         live.push_event(MemberEvent::Steer(note));
@@ -804,13 +808,17 @@ impl BusState {
         }
     }
 
-    /// Whether a member of `node` may start one more turn here now. Counts it if so.
+    /// Whether `node` (an enrolled root subject) may start one more turn here now. Counts it if so.
+    /// Only prunes all entries when the map reaches `MAX_NODES`, keeping normal wakes O(1).
     fn spend_wake(&mut self, node: &NodeId, now_ms: u64) -> bool {
-        self.wakes.retain(|_, times| {
-            times.retain(|at| now_ms.saturating_sub(*at) < WAKE_WINDOW_MS);
-            !times.is_empty()
-        });
+        if !self.wakes.contains_key(node) && self.wakes.len() >= MAX_NODES {
+            self.wakes.retain(|_, times| {
+                times.retain(|at| now_ms.saturating_sub(*at) < WAKE_WINDOW_MS);
+                !times.is_empty()
+            });
+        }
         let times = self.wakes.entry(*node).or_default();
+        times.retain(|at| now_ms.saturating_sub(*at) < WAKE_WINDOW_MS);
         if times.len() >= WAKE_BUDGET {
             return false;
         }

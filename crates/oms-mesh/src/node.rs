@@ -29,7 +29,7 @@ use tokio::{
 
 pub use self::services::{ServiceCall, ServiceHandler};
 use self::{
-    incoming::Gates,
+    incoming::SubjectGates,
     outgoing::{Letter, Pending},
     services::Offer,
 };
@@ -112,9 +112,9 @@ struct State {
     stalled: Vec<Letter>,
     /// The present runs of other nodes, as far as they have told this one.
     sessions: BTreeMap<NodeId, u64>,
-    /// The last envelopes of each node, and of each agent there that signs with a key of its own, so
-    /// that none is accepted twice.
-    gates: BTreeMap<NodeId, BTreeMap<NodeId, Gates>>,
+    /// The last envelopes of each enrolled root subject and its delegated signers, so that none is
+    /// accepted twice and unenrolled delegate keys cannot grow this map without bound.
+    gates: BTreeMap<NodeId, SubjectGates>,
     offers: BTreeMap<ServiceName, Offer>,
     /// Workers on other nodes that act with a part of the rights of this one.
     workers: BTreeMap<MemberAddress, WorkerRights>,

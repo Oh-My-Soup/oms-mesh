@@ -205,7 +205,7 @@ async fn each_instruction_from_another_node_counts_as_a_turn() {
             from: boss.clone(),
             note: "faster".parse().unwrap(),
         };
-        bus.receive_steer(scout.id(), note)
+        bus.receive_steer(scout.id(), note, boss.node)
     };
     scout.begin_turn().unwrap();
     for _ in 0..20 {
@@ -259,7 +259,7 @@ async fn reusing_a_stopped_worker_name_does_not_transfer_control_of_its_children
         note: "hijacked".parse().unwrap(),
     };
     assert!(matches!(
-        bus.receive_steer(child.id(), note),
+        bus.receive_steer(child.id(), note, laptop_lead.node),
         Err(MeshError::NotItsWorker { .. })
     ));
     assert!(matches!(
@@ -304,14 +304,15 @@ async fn reusing_a_stopped_worker_name_does_not_transfer_control_of_its_children
         note: "not yours".parse().unwrap(),
     };
     assert!(matches!(
-        bus.receive_steer(guest_child.id(), desk_note),
+        bus.receive_steer(guest_child.id(), desk_note, desk_lead.node),
         Err(MeshError::NotItsWorker { .. })
     ));
     let laptop_note = SteerNote {
         from: laptop_lead.clone(),
         note: "still yours".parse().unwrap(),
     };
-    bus.receive_steer(guest_child.id(), laptop_note).unwrap();
+    bus.receive_steer(guest_child.id(), laptop_note, laptop_lead.node)
+        .unwrap();
 }
 
 struct RecordingUplink(Arc<Mutex<Vec<(MemberId, bool)>>>);
@@ -448,6 +449,7 @@ async fn an_ended_guest_never_relays_with_host_credential_during_finish_turn_or_
             mentions: vec![crate::channels::Mention::Name("Visitor".parse().unwrap())],
         }),
         MeshCap::NONE,
+        server.node_id(),
     )
     .await
     .unwrap();
@@ -512,6 +514,7 @@ async fn an_ended_guest_never_relays_with_host_credential_during_finish_turn_or_
             reply_to: None,
             flags: MessageFlags::default(),
         },
+        server.node_id(),
     )
     .await;
     next_event(&visitor2).await;
