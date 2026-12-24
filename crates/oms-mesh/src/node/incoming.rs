@@ -331,7 +331,10 @@ impl Inner {
                 let renewed = self
                     .check_starter(&from, &to.member)
                     .and_then(|()| self.check_delegated(&credential, token.subject()))
-                    .and_then(|()| self.bus.renew_credential(&to.member, *credential));
+                    .and_then(|()| {
+                        self.bus
+                            .renew_credential(&to.member, Some(&from), *credential)
+                    });
                 let mut state = lock(&self.state);
                 if let Ok(members) = &renewed {
                     self.renew_workers(&mut state, |_, giver| {
@@ -364,11 +367,12 @@ impl Inner {
         self.reply(id, &reply);
     }
 
-    /// Fails unless the node of `from` has started a worker here. Another node can act with rights
-    /// of the same origin, but it must not replace those of the worker by its own.
+    /// Fails unless `from` itself has started this worker here. Another member of the same node or
+    /// another node can act with rights of the same origin, but must not replace those of the
+    /// worker.
     fn check_starter(&self, from: &MemberAddress, worker: &MemberId) -> Result<(), MeshError> {
         let starter = self.bus.member(worker)?.spawned_by;
-        if starter.is_some_and(|starter| starter.node == from.node) {
+        if starter.is_some_and(|starter| starter == *from) {
             Ok(())
         } else {
             Err(MeshError::NotItsWorker {
@@ -701,6 +705,144 @@ mod tests {
         let proper = renew(lead, &renewed, (&own, laptop));
         desk.node.inner.receive_envelope(&proper).await;
         assert_eq!(held(), renewed);
+    }
+
+    #[tokio::test]
+    async fn a_different_member_on_the_spawner_node_or_a_widened_renewal_is_refused() {
+        let desk = Desk::start().await;
+        let laptop = &desk.laptop;
+        let desktop = identity(2);
+        let own = desk.mesh.token_of(laptop);
+        let narrow_scope = vec![
+            "#main".parse().unwrap(),
+            TargetPattern::members_of(desktop.node_id()),
+        ];
+        let muted_attenuation = Attenuation {
+            delegate: desktop.node_id(),
+            agent: None,
+            caps: MeshCap::SEND_A2A,
+            scope: narrow_scope.clone(),
+            not_after_ms: own.not_after_ms() - 1_000,
+        };
+        let given = own
+            .attenuate_as(laptop, vec!["Muted".parse().unwrap()], muted_attenuation)
+            .unwrap();
+        let muted = MemberAddress::new(laptop.node_id(), "Muted".parse().unwrap());
+        let lead = MemberAddress::new(laptop.node_id(), "Lead".parse().unwrap());
+        let worker = desk
+            .node
+            .bus()
+            .register(MemberSpec {
+                spawned_by: Some(muted.clone()),
+                credential: Some(MemberCredential {
+                    token: given.clone(),
+                    identity: None,
+                }),
+                ..MemberSpec::worker("Scout".parse().unwrap(), "agent".parse().unwrap())
+            })
+            .unwrap();
+        let held = || {
+            desk.node
+                .bus()
+                .credential(worker.id())
+                .unwrap()
+                .token
+                .clone()
+        };
+        let renew = |from, token: &MeshToken, seq| {
+            let body = EnvelopeBody::RenewCredential(Box::new(token.clone()));
+            desk.seal(from, desk.member("Scout"), &body, (&own, laptop), seq)
+        };
+
+        // 1. Another member on the SAME spawner node (`laptop/Lead`) with wider rights is refused.
+        let lead_token = own
+            .attenuate_as(
+                laptop,
+                vec!["Lead".parse().unwrap()],
+                rights(&desktop, &own, MeshCap::ALL),
+            )
+            .unwrap();
+        desk.node
+            .inner
+            .receive_envelope(&renew(lead.clone(), &lead_token, 1))
+            .await;
+        assert_eq!(held(), given);
+
+        // 2. Another member on the SAME spawner node (`laptop/Lead`) is refused even with a valid
+        // non-widening token preserving `Muted`.
+        let valid_renewal = own
+            .attenuate_as(
+                laptop,
+                vec!["Muted".parse().unwrap()],
+                Attenuation {
+                    delegate: desktop.node_id(),
+                    agent: None,
+                    caps: MeshCap::SEND_A2A,
+                    scope: narrow_scope.clone(),
+                    not_after_ms: own.not_after_ms(),
+                },
+            )
+            .unwrap();
+        desk.node
+            .inner
+            .receive_envelope(&renew(lead, &valid_renewal, 2))
+            .await;
+        assert_eq!(held(), given);
+
+        // 3. Exact spawner (`laptop/Muted`) dropping `Muted` from delegators is refused.
+        desk.node
+            .inner
+            .receive_envelope(&renew(muted.clone(), &lead_token, 3))
+            .await;
+        assert_eq!(held(), given);
+
+        // 4. Exact spawner (`laptop/Muted`) widening caps is refused.
+        let wider_caps = own
+            .attenuate_as(
+                laptop,
+                vec!["Muted".parse().unwrap()],
+                Attenuation {
+                    delegate: desktop.node_id(),
+                    agent: None,
+                    caps: MeshCap::SEND_A2A | MeshCap::DISCOVER,
+                    scope: narrow_scope,
+                    not_after_ms: own.not_after_ms(),
+                },
+            )
+            .unwrap();
+        desk.node
+            .inner
+            .receive_envelope(&renew(muted.clone(), &wider_caps, 4))
+            .await;
+        assert_eq!(held(), given);
+
+        // 5. Exact spawner (`laptop/Muted`) widening scope is refused.
+        let wider_scope = own
+            .attenuate_as(
+                laptop,
+                vec!["Muted".parse().unwrap()],
+                Attenuation {
+                    delegate: desktop.node_id(),
+                    agent: None,
+                    caps: MeshCap::SEND_A2A,
+                    scope: vec!["#main".parse().unwrap(), "#ops".parse().unwrap()],
+                    not_after_ms: own.not_after_ms(),
+                },
+            )
+            .unwrap();
+        desk.node
+            .inner
+            .receive_envelope(&renew(muted.clone(), &wider_scope, 5))
+            .await;
+        assert_eq!(held(), given);
+
+        // 6. Control: exact spawner (`laptop/Muted`) preserving delegators and non-widening rights
+        // succeeds.
+        desk.node
+            .inner
+            .receive_envelope(&renew(muted, &valid_renewal, 6))
+            .await;
+        assert_eq!(held(), valid_renewal);
     }
 
     #[tokio::test]

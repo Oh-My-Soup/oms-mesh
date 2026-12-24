@@ -1298,7 +1298,7 @@ async fn wait_awaits_credential_renewal_on_stale_credential_and_returns_ready_me
     };
     sleep(Duration::from_millis(30)).await;
     assert!(!wait_member.is_finished(), "wait failed before renewal");
-    bus.renew_credential(visitor.id(), guest_token_for(2))
+    bus.renew_credential(visitor.id(), None, guest_token_for(2))
         .unwrap();
     while bus.member(visitor.id()).unwrap().state != MemberState::Waiting {
         sleep(Duration::from_millis(5)).await;
@@ -1330,7 +1330,7 @@ async fn wait_awaits_credential_renewal_on_stale_credential_and_returns_ready_me
         !wait_anyone.is_finished(),
         "wait_anyone failed before renewal"
     );
-    bus.renew_credential(visitor.id(), guest_token_for(3))
+    bus.renew_credential(visitor.id(), None, guest_token_for(3))
         .unwrap();
     while bus.member(visitor.id()).unwrap().state != MemberState::Waiting {
         sleep(Duration::from_millis(5)).await;
@@ -1480,7 +1480,9 @@ async fn renew_credential_only_propagates_to_the_target_and_its_live_local_desce
 
     // 1. Renewing WorkerA propagates ONLY to WorkerA and its live descendant WorkerAGrandchild —
     // never to sibling WorkerB, WorkerBChild, Visitor, VisitorTwoChild, or OrphanChild.
-    let renewed_alpha = bus.renew_credential(alpha.id(), epoch_two.clone()).unwrap();
+    let renewed_alpha = bus
+        .renew_credential(alpha.id(), None, epoch_two.clone())
+        .unwrap();
     assert_eq!(
         renewed_alpha.len(),
         2,
@@ -1510,7 +1512,7 @@ async fn renew_credential_only_propagates_to_the_target_and_its_live_local_desce
     // 2. Renewing Visitor (second generation) propagates ONLY to Visitor (second generation) and
     // its own live child VisitorTwoChild — never to dead first generation's OrphanChild or WorkerB.
     let renewed_visitor = bus
-        .renew_credential(visitor_two.id(), epoch_two.clone())
+        .renew_credential(visitor_two.id(), None, epoch_two.clone())
         .unwrap();
     assert_eq!(
         renewed_visitor.len(),
@@ -1531,4 +1533,310 @@ async fn renew_credential_only_propagates_to_the_target_and_its_live_local_desce
             "renewing Visitor (second generation) unexpectedly updated `{untouched}`"
         );
     }
+}
+
+#[tokio::test]
+async fn renew_credential_rejects_dropped_delegators_agents_participants_or_widened_rights() {
+    use crate::{
+        channels::MemberCredential,
+        policy::{
+            NumberedRule, PolicyRule, PolicySnapshot, PolicyView, SignedPolicy, SubjectPattern,
+            TargetPattern,
+        },
+        token::{Attenuation, MeshToken, RootGrant},
+    };
+
+    let control_plane = MeshIdentity::from_secret_bytes(&[17; 32]);
+    let desktop = MeshIdentity::from_secret_bytes(&[1; 32]);
+    let lab = MeshIdentity::from_secret_bytes(&[2; 32]);
+    let middle = MeshIdentity::from_secret_bytes(&[3; 32]);
+    let courier = MeshIdentity::from_secret_bytes(&[4; 32]);
+    let bus = open(None).await;
+
+    let policy = Arc::new(Mutex::new(PolicyView::new(control_plane.public_key())));
+    let snapshot = PolicySnapshot {
+        revision: 1,
+        policy_epoch: 1,
+        revocation_epoch: 1,
+        rules: vec![NumberedRule {
+            id: 1,
+            rule: PolicyRule::allow(SubjectPattern::Any, TargetPattern::Any, MeshCap::ALL),
+        }],
+        revocations: Vec::new(),
+    };
+    lock(&policy)
+        .adopt(&SignedPolicy::sign(snapshot, &control_plane))
+        .unwrap();
+    bus.set_policy(Arc::clone(&policy));
+
+    let root = |epoch: u64| {
+        MeshToken::issue(
+            RootGrant {
+                issuer: control_plane.node_id(),
+                subject: lab.node_id(),
+                name: "lab".parse().unwrap(),
+                caps: MeshCap::ALL,
+                scope: vec![TargetPattern::Any],
+                not_before_ms: 0,
+                not_after_ms: u64::MAX,
+                policy_epoch: epoch,
+                revocation_epoch: 1,
+                max_hops: 4,
+            },
+            &control_plane,
+        )
+    };
+    let narrow_scope = vec![
+        "#main".parse::<TargetPattern>().unwrap(),
+        TargetPattern::members_of(desktop.node_id()),
+    ];
+    let muted_starter = MemberAddress::new(lab.node_id(), "Muted".parse().unwrap());
+    let lead_starter = MemberAddress::new(lab.node_id(), "Lead".parse().unwrap());
+
+    let initial = root(1)
+        .attenuate_as(
+            &lab,
+            vec!["Muted".parse().unwrap()],
+            Attenuation {
+                delegate: desktop.node_id(),
+                agent: None,
+                caps: MeshCap::worker(),
+                scope: narrow_scope.clone(),
+                not_after_ms: u64::MAX,
+            },
+        )
+        .unwrap();
+    let worker = bus
+        .register(MemberSpec {
+            spawned_by: Some(muted_starter.clone()),
+            credential: Some(MemberCredential {
+                token: initial.clone(),
+                identity: None,
+            }),
+            ..spec("Worker")
+        })
+        .unwrap();
+
+    // 1. Wrong expected starter on the same node fails NotItsWorker.
+    let valid_epoch_two = root(2)
+        .attenuate_as(
+            &lab,
+            vec!["muted".parse().unwrap(), "Child".parse().unwrap()],
+            Attenuation {
+                delegate: desktop.node_id(),
+                agent: None,
+                caps: MeshCap::SEND_A2A,
+                scope: vec!["#main".parse().unwrap()],
+                not_after_ms: u64::MAX,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        bus.renew_credential(worker.id(), Some(&lead_starter), valid_epoch_two.clone()),
+        Err(MeshError::NotItsWorker { .. })
+    ));
+
+    // 2. Dropping a delegator, widening caps, or widening scope is rejected.
+    let dropped_delegator = root(2)
+        .attenuate_as(
+            &lab,
+            vec!["Lead".parse().unwrap()],
+            Attenuation {
+                delegate: desktop.node_id(),
+                agent: None,
+                caps: MeshCap::worker(),
+                scope: narrow_scope.clone(),
+                not_after_ms: u64::MAX,
+            },
+        )
+        .unwrap();
+    let widened_caps = root(2)
+        .attenuate_as(
+            &lab,
+            vec!["Muted".parse().unwrap()],
+            Attenuation {
+                delegate: desktop.node_id(),
+                agent: None,
+                caps: MeshCap::worker() | MeshCap::SPAWN_WORKER,
+                scope: narrow_scope.clone(),
+                not_after_ms: u64::MAX,
+            },
+        )
+        .unwrap();
+    let widened_scope = root(2)
+        .attenuate_as(
+            &lab,
+            vec!["Muted".parse().unwrap()],
+            Attenuation {
+                delegate: desktop.node_id(),
+                agent: None,
+                caps: MeshCap::worker(),
+                scope: vec!["#main".parse().unwrap(), "#ops".parse().unwrap()],
+                not_after_ms: u64::MAX,
+            },
+        )
+        .unwrap();
+    for bad in [dropped_delegator, widened_caps, widened_scope] {
+        assert!(
+            matches!(
+                bus.renew_credential(worker.id(), Some(&muted_starter), bad),
+                Err(MeshError::Invalid { .. })
+            ),
+            "expected widening or delegator-dropping renewal to fail"
+        );
+        assert_eq!(bus.credential(worker.id()).unwrap().token, initial);
+    }
+
+    // Valid non-widening renewal preserving delegator (case-insensitively) succeeds.
+    bus.renew_credential(worker.id(), Some(&muted_starter), valid_epoch_two.clone())
+        .unwrap();
+    assert_eq!(bus.credential(worker.id()).unwrap().token, valid_epoch_two);
+
+    // 3. Dropping (signer, agent) or changing bound agent is rejected.
+    let agent_chain = root(1)
+        .attenuate_as(
+            &lab,
+            vec!["Lead".parse().unwrap()],
+            Attenuation {
+                delegate: courier.node_id(),
+                agent: Some("Courier".parse().unwrap()),
+                caps: MeshCap::SEND_A2A,
+                scope: vec!["#main".parse().unwrap()],
+                not_after_ms: u64::MAX,
+            },
+        )
+        .unwrap()
+        .attenuate(
+            &courier,
+            Attenuation {
+                delegate: desktop.node_id(),
+                agent: None,
+                caps: MeshCap::SEND_A2A,
+                scope: vec!["#main".parse().unwrap()],
+                not_after_ms: u64::MAX,
+            },
+        )
+        .unwrap();
+    let agent_child = bus
+        .register(MemberSpec {
+            credential: Some(MemberCredential {
+                token: agent_chain.clone(),
+                identity: None,
+            }),
+            ..spec("AgentChild")
+        })
+        .unwrap();
+    let dropped_agent = root(2)
+        .attenuate_as(
+            &lab,
+            vec!["Lead".parse().unwrap()],
+            Attenuation {
+                delegate: courier.node_id(),
+                agent: None,
+                caps: MeshCap::SEND_A2A,
+                scope: vec!["#main".parse().unwrap()],
+                not_after_ms: u64::MAX,
+            },
+        )
+        .unwrap()
+        .attenuate(
+            &courier,
+            Attenuation {
+                delegate: desktop.node_id(),
+                agent: None,
+                caps: MeshCap::SEND_A2A,
+                scope: vec!["#main".parse().unwrap()],
+                not_after_ms: u64::MAX,
+            },
+        )
+        .unwrap();
+    let swapped_agent = root(2)
+        .attenuate_as(
+            &lab,
+            vec!["Lead".parse().unwrap()],
+            Attenuation {
+                delegate: courier.node_id(),
+                agent: Some("Other".parse().unwrap()),
+                caps: MeshCap::SEND_A2A,
+                scope: vec!["#main".parse().unwrap()],
+                not_after_ms: u64::MAX,
+            },
+        )
+        .unwrap()
+        .attenuate(
+            &courier,
+            Attenuation {
+                delegate: desktop.node_id(),
+                agent: None,
+                caps: MeshCap::SEND_A2A,
+                scope: vec!["#main".parse().unwrap()],
+                not_after_ms: u64::MAX,
+            },
+        )
+        .unwrap();
+    for bad in [dropped_agent, swapped_agent] {
+        assert!(matches!(
+            bus.renew_credential(agent_child.id(), None, bad),
+            Err(MeshError::Invalid { .. })
+        ));
+        assert_eq!(bus.credential(agent_child.id()).unwrap().token, agent_chain);
+    }
+
+    // 4. Dropping an intermediate delegate participant is rejected; keeping it succeeds.
+    let relay_chain = |epoch: u64| {
+        root(epoch)
+            .attenuate_as(
+                &lab,
+                vec!["Lead".parse().unwrap()],
+                Attenuation {
+                    delegate: middle.node_id(),
+                    agent: None,
+                    caps: MeshCap::SEND_A2A,
+                    scope: vec!["#main".parse().unwrap()],
+                    not_after_ms: u64::MAX,
+                },
+            )
+            .unwrap()
+            .attenuate(
+                &middle,
+                Attenuation {
+                    delegate: desktop.node_id(),
+                    agent: None,
+                    caps: MeshCap::SEND_A2A,
+                    scope: vec!["#main".parse().unwrap()],
+                    not_after_ms: u64::MAX,
+                },
+            )
+            .unwrap()
+    };
+    let relay_child = bus
+        .register(MemberSpec {
+            credential: Some(MemberCredential {
+                token: relay_chain(1),
+                identity: None,
+            }),
+            ..spec("RelayChild")
+        })
+        .unwrap();
+    let skipped_middle = root(2)
+        .attenuate_as(
+            &lab,
+            vec!["Lead".parse().unwrap()],
+            Attenuation {
+                delegate: desktop.node_id(),
+                agent: None,
+                caps: MeshCap::SEND_A2A,
+                scope: vec!["#main".parse().unwrap()],
+                not_after_ms: u64::MAX,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        bus.renew_credential(relay_child.id(), None, skipped_middle),
+        Err(MeshError::Invalid { .. })
+    ));
+    let valid_relay = relay_chain(2);
+    bus.renew_credential(relay_child.id(), None, valid_relay.clone())
+        .unwrap();
+    assert_eq!(bus.credential(relay_child.id()).unwrap().token, valid_relay);
 }

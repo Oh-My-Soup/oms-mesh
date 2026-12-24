@@ -97,6 +97,62 @@ impl OwnCredential {
             identity: None,
         })
     }
+
+    /// Whether `renewed` is a valid non-widening replacement for this credential: same root
+    /// subject and holder, no capability or scope widening, bound task preserved, and every
+    /// `(signer, delegator)`, `(signer, agent)`, and intermediate delegate in `self` remains
+    /// present in `renewed`.
+    fn can_be_renewed_by(&self, renewed: &Self) -> bool {
+        let (old_root, old_hops) = self.verified.kernel();
+        let (new_root, new_hops) = renewed.verified.kernel();
+        if old_root.subject != new_root.subject
+            || self.verified.holder() != renewed.verified.holder()
+            || self.identity.is_some()
+            || renewed.identity.is_some()
+        {
+            return false;
+        }
+        let old_caps = old_hops.last().map_or(old_root.caps, |hop| hop.caps);
+        let new_caps = new_hops.last().map_or(new_root.caps, |hop| hop.caps);
+        if !new_caps.subset_of(old_caps) {
+            return false;
+        }
+        let old_scope = old_hops
+            .last()
+            .map_or(old_root.scope.as_slice(), |hop| hop.scope.as_slice());
+        let new_scope = new_hops
+            .last()
+            .map_or(new_root.scope.as_slice(), |hop| hop.scope.as_slice());
+        if !oms_mesh_kernel::scope_within(new_scope, old_scope) {
+            return false;
+        }
+        let old_task = old_hops.last().and_then(|hop| hop.task.as_ref());
+        let new_task = new_hops.last().and_then(|hop| hop.task.as_ref());
+        if old_task.is_some() && new_task != old_task {
+            return false;
+        }
+        let keeps_participants = old_hops.iter().all(|old_hop| {
+            old_hop.delegate == new_root.subject
+                || new_hops
+                    .iter()
+                    .any(|new_hop| new_hop.delegate == old_hop.delegate)
+        });
+        let keeps_delegators = old_hops.iter().all(|old_hop| {
+            old_hop.delegators.iter().all(|delegator| {
+                new_hops.iter().any(|new_hop| {
+                    new_hop.signer == old_hop.signer && new_hop.delegators.contains(delegator)
+                })
+            })
+        });
+        let keeps_agents = old_hops.iter().all(|old_hop| {
+            old_hop.agent.as_ref().is_none_or(|agent| {
+                new_hops.iter().any(|new_hop| {
+                    new_hop.signer == old_hop.signer && new_hop.agent.as_ref() == Some(agent)
+                })
+            })
+        });
+        keeps_participants && keeps_delegators && keeps_agents
+    }
 }
 
 impl BusState {
@@ -163,9 +219,18 @@ impl BusState {
     pub(in crate::channels) fn renew_credential(
         &mut self,
         id: &MemberId,
+        expected_starter: Option<&MemberAddress>,
         renewed: &Arc<OwnCredential>,
     ) -> Result<Vec<MemberKey>, MeshError> {
         let target_key = self.key(id)?;
+        if let Some(expected) = expected_starter {
+            if self.record(id)?.spawned_by.as_ref() != Some(expected) {
+                return Err(MeshError::NotItsWorker {
+                    member: expected.to_string(),
+                    target: id.to_string(),
+                });
+            }
+        }
         let old = self
             .credential(id)
             .filter(|old| old.token.grant().subject == renewed.token.grant().subject)
@@ -176,6 +241,14 @@ impl BusState {
                     format!("`{id}` was not started by the node that sends it"),
                 )
             })?;
+        if !old.can_be_renewed_by(renewed) {
+            return Err(MeshError::invalid(
+                "credential",
+                format!(
+                    "the renewed credential for `{id}` widens its rights or drops delegation restrictions"
+                ),
+            ));
+        }
         let mut members = Vec::new();
         for (member_id, member) in &mut self.members {
             let is_target_or_descendant =

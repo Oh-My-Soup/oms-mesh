@@ -393,11 +393,13 @@ impl ChannelBus {
         }
     }
 
-    /// Replaces the credential of a worker that another node has started. Returns all live member
-    /// generations that received it.
+    /// Replaces the credential of a worker that another node has started. When `expected_starter`
+    /// is provided, verifies atomically under the bus state lock that the worker was started by
+    /// that exact member. Returns all live member generations that received it.
     pub(crate) fn renew_credential(
         &self,
         worker: &MemberId,
+        expected_starter: Option<&MemberAddress>,
         token: MeshToken,
     ) -> Result<Vec<MemberKey>, MeshError> {
         let trust_root = self.with_state(|state, _| state.trust_root())?;
@@ -406,8 +408,9 @@ impl ChannelBus {
             identity: None,
         };
         let renewed = OwnCredential::verify(credential, &self.address(worker), &trust_root)?;
-        let members =
-            self.with_state(|state, _| state.renew_credential(worker, &Arc::new(renewed)))?;
+        let members = self.with_state(|state, _| {
+            state.renew_credential(worker, expected_starter, &Arc::new(renewed))
+        })?;
         self.0.credential_renewed.notify_waiters();
         Ok(members)
     }
