@@ -74,9 +74,14 @@ pub(crate) struct Outgoing {
 /// What a worker on another node may do in the name of whoever started it.
 #[derive(Debug, Clone)]
 pub(crate) struct WorkerRights {
+    /// The member of this node that started the worker.
+    pub(crate) spawner: MemberId,
     /// The member whose own credential the worker gets a part of, if it is not that of this node.
     pub(crate) giver: Option<MemberId>,
-    /// Members of this node (the spawner and its local spawn ancestors) recorded on the delegated
+    /// Local spawn ancestors of `spawner` on this node, stamped on renewal envelopes when this
+    /// node signs them.
+    pub(crate) local_ancestors: Vec<MemberId>,
+    /// Members of this node (`spawner` and its local spawn ancestors) recorded on the delegated
     /// hop whenever this node signs the worker's credential.
     pub(crate) delegators: Vec<MemberId>,
     pub(crate) caps: MeshCap,
@@ -364,7 +369,7 @@ impl ChannelBus {
             }),
             ..MemberSpec::worker(worker.clone(), request.role)
         };
-        let started = self.start_worker(spec).await?;
+        let started = self.start_worker(spec, None).await?;
         let task = Incoming {
             id: self.with_state(|state, _| state.next_message_id())?,
             from,

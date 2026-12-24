@@ -293,17 +293,23 @@ impl BusState {
 
     // --- Members of this node ---
 
-    /// Adds a member. `credential` is the checked form of the one in `spec`.
+    /// Adds a member. `credential` is the checked form of the one in `spec`. When `spawner` is
+    /// provided (a local `spawn`), verifies that the spawner generation is still live under the
+    /// same lock before capturing its ancestry and checking channel denies.
     pub(super) fn register(
         &mut self,
         spec: MemberSpec,
         credential: Option<Arc<OwnCredential>>,
+        spawner: Option<&MemberKey>,
         news: watch::Sender<()>,
         killed: watch::Sender<Option<Label>>,
         now_ms: u64,
     ) -> Result<MemberKey, MeshError> {
         if self.is_closed {
             return Err(MeshError::Closed);
+        }
+        if let Some(spawner) = spawner {
+            self.ensure_current(spawner)?;
         }
         // Whoever calls somebody by name does not have to know how it is written.
         let namesake = self

@@ -25,7 +25,7 @@ impl ChannelBus {
         request: SpawnRequest,
     ) -> Result<MemberAddress, MeshError> {
         let by = &self.key(by)?;
-        self.require(&by.id, request.capabilities)?;
+        self.with_member(by, |state, _| state.require(&by.id, request.capabilities))?;
         self.await_credential(&by.id).await?;
         let node = self.with_member(by, |state, now_ms| {
             state.resolve_node_for(&by.id, request.member.node.as_ref(), now_ms)
@@ -47,7 +47,9 @@ impl ChannelBus {
                 self.with_state(|state, _| state.ensure_current(by))?;
             }
             let rights = WorkerRights {
+                spawner: by.id.clone(),
                 giver: authority.credential.as_ref().map(|_| by.id.clone()),
+                local_ancestors: authority.local_ancestors.clone(),
                 delegators: authority.delegators(&by.id),
                 caps: request.capabilities,
                 channels: request.channels,
@@ -79,7 +81,7 @@ impl ChannelBus {
             credential,
             ..MemberSpec::worker(worker.member.clone(), request.role)
         };
-        let started = self.start_worker(spec).await?;
+        let started = self.start_worker(spec, Some(by)).await?;
         let task = OutgoingMessage::new(Recipient::Member(worker.clone().into()), request.task);
         let undelivered = match self.send_as(by, task).await {
             Ok(receipt) => receipt.undelivered(),
@@ -94,7 +96,11 @@ impl ChannelBus {
         }
     }
 
-    pub(super) async fn start_worker(&self, spec: MemberSpec) -> Result<MemberKey, MeshError> {
+    pub(super) async fn start_worker(
+        &self,
+        spec: MemberSpec,
+        spawner: Option<&MemberKey>,
+    ) -> Result<MemberKey, MeshError> {
         let host = self.0.host.as_ref().ok_or_else(|| {
             MeshError::invalid("node", "this one has no program that runs workers")
         })?;
@@ -108,7 +114,7 @@ impl ChannelBus {
                 format!("a worker cannot have the name `{}`", spec.id),
             ));
         }
-        let worker = self.register(spec)?;
+        let worker = self.register_with_spawner(spec, spawner)?;
         let key = worker.key().clone();
         timeout(WORK_DEADLINE, host.start(worker))
             .await

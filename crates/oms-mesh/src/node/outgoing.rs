@@ -157,6 +157,7 @@ impl Uplink for NodeUplink {
         let in_flight = state.pending_spawn_count();
         if state.workers.len().saturating_add(in_flight) >= MAX_WORKERS {
             state.workers.retain(|worker, _| running.contains(worker));
+            state.prune_over();
         }
         let in_flight = state.pending_spawn_count();
         let replaces_existing = state.workers.keys().any(|existing| {
@@ -217,17 +218,23 @@ impl State {
         in_pending.saturating_add(in_stalled)
     }
 
+    /// Drops pending and stalled entries whose caller has gone or whose deadline has elapsed.
+    fn prune_over(&mut self) {
+        self.pending.retain(|_, pending| match pending {
+            Pending::Letter(letter) => !letter.is_over(),
+            Pending::Request(caller) => !caller.is_closed(),
+            Pending::Renewal | Pending::Offer => true,
+        });
+        self.stalled.retain(|letter| !letter.is_over());
+    }
+
     /// Fails if no more requests can wait for an answer.
     fn make_room(&mut self) -> Result<(), MeshError> {
         if self.link.is_none() {
             return Err(MeshError::NotConnected);
         }
         if self.pending.len() >= MAX_PENDING {
-            self.pending.retain(|_, pending| match pending {
-                Pending::Letter(letter) => !letter.is_over(),
-                Pending::Request(caller) => !caller.is_closed(),
-                Pending::Renewal | Pending::Offer => true,
-            });
+            self.prune_over();
         }
         if self.pending.len() >= MAX_PENDING {
             return Err(MeshError::Busy("the connection to the mesh".into()));
@@ -440,12 +447,17 @@ impl Inner {
     /// Ends a letter with an error, or keeps it if a new credential can help.
     fn fail(&self, state: &mut State, letter: Letter, error: MeshError) {
         let can_help = error.code() == ErrorCode::StaleCredential;
-        if can_help && letter.attempts < MAX_ATTEMPTS && state.stalled.len() < MAX_PENDING {
-            state.stalled.push(letter);
-            self.refresh_wanted.notify_one();
-        } else {
-            self.settle(state, letter, Err(error));
+        if can_help && letter.attempts < MAX_ATTEMPTS {
+            if state.stalled.len() >= MAX_PENDING {
+                state.stalled.retain(|stalled| !stalled.is_over());
+            }
+            if state.stalled.len() < MAX_PENDING {
+                state.stalled.push(letter);
+                self.refresh_wanted.notify_one();
+                return;
+            }
         }
+        self.settle(state, letter, Err(error));
     }
 
     fn repeat(&self, state: &mut State, letter: Box<Letter>) {
@@ -705,9 +717,9 @@ impl Inner {
                 }
             };
             let outgoing = Outgoing {
-                from: rights.giver.unwrap_or_else(MemberId::main),
+                from: rights.spawner,
                 credential,
-                local_ancestors: Vec::new(),
+                local_ancestors: rights.local_ancestors,
                 to: EnvelopeTarget::Member(worker.clone()),
                 body: EnvelopeBody::RenewCredential(Box::new(token)),
             };
@@ -1249,5 +1261,192 @@ mod tests {
             ),
             "settle at capacity should fail LimitReached, got {settled:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn dead_or_stalled_pending_spawns_do_not_exhaust_the_worker_limit() {
+        let mut harness = SpawnRouter::start().await;
+        let (lab, mut conn) = harness.connect_lab().await;
+        let lead = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+
+        let spawn_named = |name: String| SpawnRequest {
+            member: MemberAddress::new(harness.desktop.node_id(), name.parse().unwrap()).into(),
+            role: "guest".parse().unwrap(),
+            model: None,
+            task: "hello".parse().unwrap(),
+            channels: BTreeSet::new(),
+            capabilities: MeshCap::worker(),
+        };
+
+        // Leave 200 cancelled PendingSpawn letters in `state.pending` (unresponsive peer never
+        // replies) and 56 cancelled PendingSpawn letters in `state.stalled` (simulating stalled
+        // spawns awaiting guest renewal) so total in-flight count equals MAX_WORKERS.
+        let pending_count = MAX_WORKERS - 56;
+        for index in 0..pending_count {
+            let bus = lab.bus().clone();
+            let lead_id = lead.id().clone();
+            let req = spawn_named(format!("Ghost{index}"));
+            let handle = tokio::spawn(async move { bus.spawn(&lead_id, req).await });
+            let _ = next_envelope(&mut conn).await;
+            handle.abort();
+            assert!(handle.await.is_err());
+        }
+        {
+            let mut state = lock(&lab.inner.state);
+            let parent_token = state.token.clone();
+            for index in pending_count..MAX_WORKERS {
+                let worker = MemberAddress::new(
+                    harness.desktop.node_id(),
+                    format!("Stalled{index}").parse().unwrap(),
+                );
+                let (caller, rx) = oneshot::channel();
+                drop(rx);
+                let mut letter = Letter::new(
+                    Outgoing {
+                        from: lead.id().clone(),
+                        credential: None,
+                        local_ancestors: Vec::new(),
+                        to: EnvelopeTarget::Member(worker.clone()),
+                        body: EnvelopeBody::RenewCredential(Box::new(parent_token.clone())),
+                    },
+                    Interest::Caller(caller),
+                );
+                letter.spawn = Some(PendingSpawn {
+                    worker,
+                    rights: WorkerRights {
+                        spawner: lead.id().clone(),
+                        giver: None,
+                        local_ancestors: Vec::new(),
+                        delegators: vec![lead.id().clone()],
+                        caps: MeshCap::worker(),
+                        channels: BTreeSet::new(),
+                    },
+                    parent_token: parent_token.clone(),
+                });
+                state.stalled.push(*letter);
+            }
+            assert_eq!(state.pending_spawn_count(), MAX_WORKERS);
+        }
+
+        // Now all MAX_WORKERS pending/stalled spawns have closed callers (`is_over()`). A brand-new
+        // spawn must prune them and succeed rather than failing with LimitReached { limit: 256 }.
+        let bus = lab.bus().clone();
+        let lead_id = lead.id().clone();
+        let fresh_req = spawn_named("Fresh".into());
+        let mut fresh = tokio::spawn(async move { bus.spawn(&lead_id, fresh_req).await });
+        let env = next_envelope(&mut conn).await;
+        conn.writer
+            .send(&harness.reply_from_desktop(&env, &ReplyBody::Spawned("Fresh".parse().unwrap())))
+            .await
+            .unwrap();
+        let confirmed = timeout(SOON, &mut fresh).await.unwrap().unwrap().unwrap();
+        assert_eq!(confirmed.member.as_str(), "Fresh");
+
+        // Control: live in-flight spawns (still awaited) still enforce MAX_WORKERS.
+        lock(&lab.inner.state).workers.clear();
+        let mut live_handles = Vec::with_capacity(MAX_WORKERS);
+        for index in 0..MAX_WORKERS {
+            let bus = lab.bus().clone();
+            let lead_id = lead.id().clone();
+            let req = spawn_named(format!("Live{index}"));
+            live_handles.push(tokio::spawn(async move { bus.spawn(&lead_id, req).await }));
+            let _ = next_envelope(&mut conn).await;
+        }
+        let overflow = lab
+            .bus()
+            .spawn(lead.id(), spawn_named("TooMany".into()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                overflow,
+                MeshError::LimitReached {
+                    limit: MAX_WORKERS,
+                    ..
+                }
+            ),
+            "expected LimitReached with MAX_WORKERS live spawns, got {overflow:?}"
+        );
+        for handle in live_handles {
+            handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn renew_workers_preserves_spawner_identity_and_local_ancestors() {
+        let mut harness = SpawnRouter::start().await;
+        let (lab, mut conn) = harness.connect_lab().await;
+        let muted = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Muted".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let child = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                spawned_by: Some(muted.address().clone()),
+                ..MemberSpec::worker("Child".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+
+        let bus = lab.bus().clone();
+        let child_id = child.id().clone();
+        let req = harness.spawn_request();
+        let mut spawning = tokio::spawn(async move { bus.spawn(&child_id, req).await });
+        let spawn_env = next_envelope(&mut conn).await;
+        conn.writer
+            .send(
+                &harness.reply_from_desktop(
+                    &spawn_env,
+                    &ReplyBody::Spawned("Visitor".parse().unwrap()),
+                ),
+            )
+            .await
+            .unwrap();
+        timeout(SOON, &mut spawning)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // Bump policy epoch so lab refreshes and sends RenewCredential for desktop/Visitor.
+        harness
+            .mesh
+            .control_plane
+            .bump_policy_epoch()
+            .await
+            .unwrap();
+        let signed_policy = harness.mesh.control_plane.watch_policy().borrow().clone();
+        conn.writer
+            .send(&Frame::RevokeEpoch(Box::new((*signed_policy).clone())))
+            .await
+            .unwrap();
+
+        let renew_env = next_envelope(&mut conn).await;
+        let opened = renew_env
+            .open(&harness.mesh.control_plane.trust_root(), lab.bus().now_ms())
+            .unwrap();
+        assert!(
+            matches!(opened.body, EnvelopeBody::RenewCredential(_)),
+            "expected RenewCredential, got {:?}",
+            opened.body
+        );
+        assert_eq!(opened.header.from.member.as_str(), "Child");
+        let recorded_delegators: Vec<_> = renew_env
+            .token
+            .blocks()
+            .iter()
+            .flat_map(|block| block.delegators().iter().map(MemberId::as_str))
+            .collect();
+        assert_eq!(recorded_delegators, vec!["Muted"]);
     }
 }

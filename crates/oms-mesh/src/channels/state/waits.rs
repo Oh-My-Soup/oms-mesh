@@ -8,10 +8,10 @@ use super::BusState;
 use crate::{
     address::{MemberAddress, MemberId},
     channels::{BusMessage, WaitRequest},
-    error::MeshError,
+    error::{ErrorCode, MeshError},
     identity::NodeId,
     protocol::{CycleEntry, WaitRefusal},
-    roster::MemberState,
+    roster::{MemberState, WaitTarget},
     waiting::WaitView,
 };
 
@@ -67,8 +67,24 @@ impl BusState {
             }
         }
         let target = request.target();
+        if !matches!(target, WaitTarget::Independent) {
+            if let Err(error) = self.check_credential(id, now_ms) {
+                if error.code() == ErrorCode::StaleCredential {
+                    return Err(error);
+                }
+            }
+        }
         let visible = self.visible_members(id, now_ms);
         WaitView::of_node(self.node, visible.iter()).admit(&address, &target)?;
+        if let Err(error) =
+            WaitView::of_node(self.node, self.all_records()).admit(&address, &target)
+        {
+            let sanitized = match WaitRefusal::of(&error) {
+                Some(refusal) => self.sanitize_wait_refusal(id, refusal, now_ms).into(),
+                None => error,
+            };
+            return Err(sanitized);
+        }
         let ticket = self.next_number()?;
         let (resolve, result) = oneshot::channel();
         let (_, live) = self.live(id)?;

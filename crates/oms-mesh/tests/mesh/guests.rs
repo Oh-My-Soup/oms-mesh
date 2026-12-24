@@ -884,3 +884,70 @@ async fn ended_guests_and_members_without_discover_cannot_probe_hidden_targets()
 
     drop((child, filtered, blind, anchor, server, butler));
 }
+
+/// A guest calling `wait` (`from: None`) or `MemberHandle::wait(for_member(...))` right after a
+/// policy epoch bump must await credential renewal instead of immediately failing with
+/// `NoRunnablePeer` or `NotFound`.
+#[tokio::test]
+async fn a_guest_waiting_across_a_policy_epoch_bump_awaits_credential_renewal() {
+    use std::time::Duration;
+
+    use oms_mesh::channels::WaitRequest;
+
+    let visit = Visit::begin().await;
+    let Visit {
+        home,
+        lab,
+        desktop,
+        lead,
+        guest,
+        mut workers,
+    } = visit;
+
+    // Spawn a second visible guest `VisitorPeer` on desktop so `guest` can wait on a local visible
+    // member as well as via `execute("wait")` (`from: None`).
+    let peer_addr = format!("{}VisitorPeer", members_of(&desktop));
+    lab.bus()
+        .spawn(lead.id(), request(&peer_addr))
+        .await
+        .unwrap();
+    let peer = soon("visitor peer", workers.recv()).await.unwrap();
+    next_turn(&peer).await;
+
+    // Bump policy epoch and wait until desktop knows the new policy (so guest's token is stale
+    // until lab renews it), then immediately issue both `execute("wait")` and `wait(for_member)`.
+    control_plane(&home).bump_policy_epoch().await.unwrap();
+    know_the_policy(&home, &[&desktop]).await;
+
+    let (waited_anyone, ()) = tokio::join!(run(&desktop, &guest, "wait"), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        peer.send(to_member(guest.address(), "hello after bump"))
+            .await
+            .unwrap();
+    });
+    assert!(
+        waited_anyone.unwrap().text.contains("hello after bump"),
+        "execute(wait) failed across policy epoch bump"
+    );
+
+    control_plane(&home).bump_policy_epoch().await.unwrap();
+    know_the_policy(&home, &[&desktop]).await;
+
+    let (waited_member, ()) = tokio::join!(
+        guest.wait(WaitRequest::for_member(
+            peer.address().clone(),
+            Duration::from_secs(10),
+        )),
+        async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            peer.send(to_member(guest.address(), "direct after bump"))
+                .await
+                .unwrap();
+        }
+    );
+    assert_eq!(
+        waited_member.unwrap().unwrap().body.as_str(),
+        "direct after bump"
+    );
+    drop((peer, guest, lead, desktop, lab, home));
+}

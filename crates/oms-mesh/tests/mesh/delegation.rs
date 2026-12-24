@@ -444,3 +444,318 @@ async fn a_denied_member_cannot_bypass_target_deny_via_remote_or_local_spawn() {
         .unwrap();
     assert_eq!(receipt.undelivered(), None);
 }
+
+/// A local child of a guest holding a max-hop (`MAX_DELEGATIONS = 4`) credential must still be able
+/// to send outbound messages and make admin calls without failing `TooManyHops`, while remaining
+/// unable to delegate further across principals and remaining bound by deny rules on its spawner.
+#[tokio::test]
+async fn a_local_child_of_a_max_hop_guest_can_send_and_admin_without_exceeding_max_hops() {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use oms_mesh::{channels::WorkerHost, command::MeshCommand, joined::JoinConfig};
+    use tokio::sync::mpsc;
+
+    #[derive(Clone)]
+    struct Stage(mpsc::UnboundedSender<MemberHandle>);
+
+    #[async_trait]
+    impl WorkerHost for Stage {
+        async fn start(&self, worker: MemberHandle) -> Result<(), MeshError> {
+            self.0.send(worker).map_err(|_| MeshError::Closed)
+        }
+    }
+
+    let home = home().await;
+    let (sender, mut workers) = mpsc::unbounded_channel();
+    let origin = join_with(JoinConfig {
+        host: Some(Arc::new(Stage(sender.clone()))),
+        ..join_config(&home, invite(&home, "origin", &[("*", MeshCap::ALL)]).await)
+    })
+    .await;
+    let desktop = join_with(JoinConfig {
+        host: Some(Arc::new(Stage(sender))),
+        ..join_config(&home, invite(&home, "desktop", &[]).await)
+    })
+    .await;
+    let lead = agent(origin.bus(), "Lead");
+    lead.begin_turn().unwrap();
+
+    // Build a 4-hop (`MAX_DELEGATIONS`) token: origin -> hop1 -> hop2 -> hop3 -> desktop.
+    let [hop1, hop2, hop3] = [
+        MeshIdentity::generate().unwrap(),
+        MeshIdentity::generate().unwrap(),
+        MeshIdentity::generate().unwrap(),
+    ];
+    let caps = MeshCap::worker() | MeshCap::SPAWN_WORKER | MeshCap::ADMIN_POLICY;
+    let own = origin.node().credential();
+    let hop_rights = |delegate: NodeId| Attenuation {
+        delegate,
+        agent: None,
+        caps,
+        scope: vec![TargetPattern::Any],
+        not_after_ms: own.not_after_ms(),
+    };
+    let token = origin
+        .node()
+        .delegate(lead.id(), hop_rights(hop1.node_id()))
+        .unwrap()
+        .attenuate(&hop1, hop_rights(hop2.node_id()))
+        .unwrap()
+        .attenuate(&hop2, hop_rights(hop3.node_id()))
+        .unwrap()
+        .attenuate(&hop3, hop_rights(desktop.node().node()))
+        .unwrap();
+    assert_eq!(token.blocks().len(), 4);
+
+    let visitor = desktop
+        .bus()
+        .register(MemberSpec {
+            capabilities: MeshCap::ALL,
+            credential: Some(MemberCredential {
+                token,
+                identity: None,
+            }),
+            ..MemberSpec::worker(id("Visitor"), "guest".parse().unwrap())
+        })
+        .unwrap();
+
+    // Visitor spawns a local child on desktop; Child inherits the 4-hop token plus local_ancestors.
+    desktop
+        .node()
+        .execute(
+            visitor.id(),
+            MeshCommand::parse("add Child --caps all work").unwrap(),
+        )
+        .await
+        .unwrap();
+    let child = crate::support::soon("local child", workers.recv())
+        .await
+        .unwrap();
+    next_turn(&child).await;
+
+    // Outbound message and admin call from Child must succeed (no TooManyHops).
+    let receipt = child
+        .send(to_member(lead.address(), "from max-hop child"))
+        .await
+        .unwrap();
+    assert_eq!(receipt.undelivered(), None, "{receipt:?}");
+    until("delivery to origin/Lead", || {
+        origin.bus().unread_count(lead.id()) == 1
+    })
+    .await;
+    desktop
+        .node()
+        .execute(child.id(), MeshCommand::parse("policy show").unwrap())
+        .await
+        .unwrap();
+
+    // Further cross-principal delegation from Child must still fail TooManyHops.
+    let fourth = MeshIdentity::generate().unwrap();
+    let too_deep = desktop
+        .node()
+        .delegate(child.id(), hop_rights(fourth.node_id()))
+        .unwrap_err();
+    assert!(
+        too_deep.to_string().contains("passed on too often"),
+        "expected TooManyHops, got {too_deep}"
+    );
+
+    // Explicit deny on desktop/Visitor still blocks Child's outbound messages.
+    control_plane(&home)
+        .add_rule(PolicyRule::deny(
+            SubjectPattern::Member(visitor.address().clone()),
+            TargetPattern::Exact(oms_mesh::policy::Target::Member(lead.address().clone())),
+            MeshCap::SEND_A2A,
+        ))
+        .await
+        .unwrap();
+    let rev = control_plane(&home).status().policy.revision;
+    until("deny sync", || {
+        desktop.node().status().policy_revision == rev
+            && origin.node().status().policy_revision == rev
+    })
+    .await;
+    let reason = refusal(&child, to_member(lead.address(), "denied now")).await;
+    assert!(reason.contains("denies"), "{reason}");
+}
+
+/// Adding a per-member `deny ... spawn-worker` rule after a remote worker was spawned must block
+/// subsequent `RenewCredential` envelopes for both regular spawners and guest local children.
+#[tokio::test]
+async fn per_member_spawn_deny_blocks_remote_worker_credential_renewals() {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use oms_mesh::{channels::WorkerHost, command::MeshCommand, joined::JoinConfig};
+    use tokio::sync::mpsc;
+
+    #[derive(Clone)]
+    struct Stage(mpsc::UnboundedSender<MemberHandle>);
+
+    #[async_trait]
+    impl WorkerHost for Stage {
+        async fn start(&self, worker: MemberHandle) -> Result<(), MeshError> {
+            self.0.send(worker).map_err(|_| MeshError::Closed)
+        }
+    }
+
+    let home = home().await;
+    let (sender, mut workers) = mpsc::unbounded_channel();
+    let stage = Stage(sender);
+    let lab = join_with(JoinConfig {
+        host: Some(Arc::new(stage.clone())),
+        ..join_config(&home, invite(&home, "lab", &[("*", MeshCap::ALL)]).await)
+    })
+    .await;
+    let desktop = join_with(JoinConfig {
+        host: Some(Arc::new(stage.clone())),
+        ..join_config(
+            &home,
+            invite(&home, "desktop", &[("*", MeshCap::ALL)]).await,
+        )
+    })
+    .await;
+    let server = join_with(JoinConfig {
+        host: Some(Arc::new(stage)),
+        ..join_config(&home, invite(&home, "server", &[("*", MeshCap::ALL)]).await)
+    })
+    .await;
+
+    let lead = agent(lab.bus(), "Lead");
+    let muted = agent(lab.bus(), "Muted");
+    let butler = agent(desktop.bus(), "Butler");
+    let scout = agent(server.bus(), "Scout");
+    lead.begin_turn().unwrap();
+    scout.begin_turn().unwrap();
+    crate::support::sees(lab.bus(), butler.address()).await;
+    crate::support::sees(lab.bus(), scout.address()).await;
+    crate::support::sees(desktop.bus(), lead.address()).await;
+    crate::support::sees(desktop.bus(), scout.address()).await;
+
+    // 1. Regular member `lab/Muted` spawns `server/MutedRemote`, and `lab/Lead` spawns
+    // `server/LeadRemote` (control) plus `desktop/Guest`.
+    lab.node()
+        .execute(
+            muted.id(),
+            MeshCommand::parse("add server/MutedRemote --caps all work").unwrap(),
+        )
+        .await
+        .unwrap();
+    let muted_remote = crate::support::soon("muted remote", workers.recv())
+        .await
+        .unwrap();
+    next_turn(&muted_remote).await;
+
+    lab.node()
+        .execute(
+            lead.id(),
+            MeshCommand::parse("add server/LeadRemote --caps all work").unwrap(),
+        )
+        .await
+        .unwrap();
+    let lead_remote = crate::support::soon("lead remote", workers.recv())
+        .await
+        .unwrap();
+    next_turn(&lead_remote).await;
+
+    // 2. Guest `desktop/Guest` spawns local child `desktop/Child`, which spawns
+    // `lab/GuestRemote` (within Guest's delegated scope `agent://lab/*`).
+    lab.node()
+        .execute(
+            lead.id(),
+            MeshCommand::parse("add desktop/Guest --caps all host").unwrap(),
+        )
+        .await
+        .unwrap();
+    let guest = crate::support::soon("guest", workers.recv()).await.unwrap();
+    next_turn(&guest).await;
+    desktop
+        .node()
+        .execute(
+            guest.id(),
+            MeshCommand::parse("add Child --caps all sub").unwrap(),
+        )
+        .await
+        .unwrap();
+    let child = crate::support::soon("child", workers.recv()).await.unwrap();
+    next_turn(&child).await;
+    desktop
+        .node()
+        .execute(
+            child.id(),
+            MeshCommand::parse("add lab/GuestRemote --caps all leaf").unwrap(),
+        )
+        .await
+        .unwrap();
+    let guest_remote = crate::support::soon("guest remote", workers.recv())
+        .await
+        .unwrap();
+    next_turn(&guest_remote).await;
+
+    // Now deny `lab/Muted` from `spawn-worker` on `server/*` and `desktop/Guest` from
+    // `spawn-worker` on `lab/*`, then bump policy epoch.
+    for (denied_member, target) in [
+        (muted.address().clone(), members_of(&server)),
+        (guest.address().clone(), members_of(&lab)),
+    ] {
+        control_plane(&home)
+            .add_rule(PolicyRule::deny(
+                SubjectPattern::Member(denied_member),
+                target,
+                MeshCap::SPAWN_WORKER,
+            ))
+            .await
+            .unwrap();
+    }
+    let epoch2 = control_plane(&home).bump_policy_epoch().await.unwrap();
+    let rev = control_plane(&home).status().policy.revision;
+    until("nodes sync policy and renew allowed workers", || {
+        lab.node().status().policy_revision == rev
+            && desktop.node().status().policy_revision == rev
+            && server.node().status().policy_revision == rev
+            && lab.node().credential().grant().policy_epoch == epoch2
+            && desktop.node().credential().grant().policy_epoch == epoch2
+            && server.node().credential().grant().policy_epoch == epoch2
+    })
+    .await;
+
+    // Control: `LeadRemote` (and `desktop/Guest` / `desktop/Child`) MUST be renewed to epoch2.
+    let receipt = lead_remote
+        .send(to_member(scout.address(), "control renewed"))
+        .await
+        .unwrap();
+    assert_eq!(receipt.undelivered(), None);
+    let receipt = child
+        .send(to_member(lead.address(), "child renewed"))
+        .await
+        .unwrap();
+    assert_eq!(receipt.undelivered(), None);
+
+    // Give any rogue RenewCredential ample time to arrive; neither denied remote worker may get
+    // epoch2.
+    tokio::time::sleep(crate::support::QUIET).await;
+    assert!(
+        server
+            .node()
+            .execute(muted_remote.id(), MeshCommand::parse("token show").unwrap())
+            .await
+            .unwrap()
+            .data["policy_epoch"]
+            .as_u64()
+            .unwrap()
+            < epoch2,
+        "denied regular spawner renewed its remote worker"
+    );
+    assert!(
+        lab.node()
+            .execute(guest_remote.id(), MeshCommand::parse("token show").unwrap())
+            .await
+            .unwrap()
+            .data["policy_epoch"]
+            .as_u64()
+            .unwrap()
+            < epoch2,
+        "denied guest ancestor renewed its local child's remote worker"
+    );
+}

@@ -20,7 +20,7 @@ use serde::Serialize;
 use tokio::{
     runtime::Handle,
     sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, broadcast, oneshot, watch},
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 
 pub(crate) use self::remote::{Outgoing, RelayTicket, RemoteSpawn, Uplink, WorkerRights};
@@ -324,7 +324,15 @@ impl ChannelBus {
     /// Adds a member. It takes part until its handle is dropped.
     ///
     /// A member with a credential of its own can only be added after the node has joined the mesh.
-    pub fn register(&self, mut spec: MemberSpec) -> Result<MemberHandle, MeshError> {
+    pub fn register(&self, spec: MemberSpec) -> Result<MemberHandle, MeshError> {
+        self.register_with_spawner(spec, None)
+    }
+
+    pub(super) fn register_with_spawner(
+        &self,
+        mut spec: MemberSpec,
+        spawner: Option<&MemberKey>,
+    ) -> Result<MemberHandle, MeshError> {
         let address = self.address(&spec.id);
         let credential = match spec.credential.take() {
             Some(credential) => {
@@ -336,8 +344,9 @@ impl ChannelBus {
         };
         let (news, received) = watch::channel(());
         let (killed, was_killed) = watch::channel(None);
-        let key = self
-            .with_state(|state, now_ms| state.register(spec, credential, news, killed, now_ms))?;
+        let key = self.with_state(|state, now_ms| {
+            state.register(spec, credential, spawner, news, killed, now_ms)
+        })?;
         Ok(MemberHandle::new(
             self.clone(),
             address,
@@ -692,11 +701,12 @@ impl ChannelBus {
     ) -> Result<(), MeshError> {
         let mut too_late = pin!(sleep(RENEWAL_TIME));
         loop {
-            let renewed = self.0.credential_renewed.notified();
+            let mut renewed = pin!(self.0.credential_renewed.notified());
+            renewed.as_mut().enable();
             match self.with_state(|state, now_ms| (check(state, now_ms), may_wait(state))) {
                 (Err(error), true) if error.code() == ErrorCode::StaleCredential => {
                     tokio::select! {
-                        () = renewed => {}
+                        () = renewed.as_mut() => {}
                         () = too_late.as_mut() => return Err(error),
                     }
                 }
@@ -724,15 +734,22 @@ impl ChannelBus {
         request: WaitRequest,
     ) -> Result<Option<Arc<BusMessage>>, MeshError> {
         let limit = request.timeout.min(WaitRequest::MAX_TIMEOUT);
+        let started = Instant::now();
         let mut waiting = Waiting {
             bus: self,
             member,
             active: None,
         };
         let mut settling = pin!(sleep(SETTLING_TIME));
+        let mut renewal_deadline = pin!(sleep(RENEWAL_TIME.min(limit)));
+        let mut settling_started = false;
         let mut is_settled = false;
+        let mut is_renewal_over = false;
         loop {
-            let news = self.0.news.notified();
+            let mut news = pin!(self.0.news.notified());
+            news.as_mut().enable();
+            let mut renewed = pin!(self.0.credential_renewed.notified());
+            renewed.as_mut().enable();
             let begin = |state: &mut BusState, now_ms| {
                 // An idle member that waits has a turn for as long as it waits.
                 let begun = state
@@ -745,13 +762,31 @@ impl ChannelBus {
                 (Ok(WaitStart::Ready(message)), _) => return Ok(Some(message)),
                 (Ok(WaitStart::Waiting { ticket, result }), _) => {
                     waiting.active = Some((ticket, result));
-                    return waiting.finish(limit).await;
+                    let remaining = limit.saturating_sub(started.elapsed());
+                    return waiting.finish(remaining).await;
+                }
+                // A guest whose credential is temporarily out of date sees only itself until its
+                // host renews it; wait for renewal (or an already-arriving message) before judging.
+                (Err(error), _)
+                    if !is_renewal_over && error.code() == ErrorCode::StaleCredential =>
+                {
+                    is_renewal_over = tokio::select! {
+                        () = renewal_deadline.as_mut() => true,
+                        () = renewed.as_mut() => false,
+                        () = news.as_mut() => false,
+                    };
                 }
                 // The awaited member may have been woken just now on another node.
                 (Err(error), true) if !is_settled && WaitRefusal::of(&error).is_some() => {
+                    if !settling_started {
+                        if let Some(deadline) = Instant::now().checked_add(SETTLING_TIME) {
+                            settling.as_mut().reset(deadline);
+                        }
+                        settling_started = true;
+                    }
                     is_settled = tokio::select! {
                         () = settling.as_mut() => true,
-                        () = news => false,
+                        () = news.as_mut() => false,
                     };
                 }
                 (Err(error), _) => return Err(error),

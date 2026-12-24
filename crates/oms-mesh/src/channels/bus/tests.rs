@@ -821,14 +821,15 @@ async fn hopeless_waits_end_with_sanitized_errors_even_when_targets_are_hidden_o
         "expected NotRunning refusal, got {ended:?}"
     );
 
-    // (c) Wait cycle through a hidden member (`Alpha -> Beta -> Secret -> Alpha` where `Alpha` is
-    // denied DISCOVER on `Secret` and has the lowest address) must refuse `Alpha` and sanitize
-    // `Secret` to "a hidden member", both locally via `end_hanging_waits` and via `refuse_wait`.
+    // (c) Local wait cycle through a hidden member (`Alpha -> Beta -> Secret -> Alpha` where
+    // `Alpha` is denied DISCOVER on `Secret`) must be refused immediately by `begin_wait` with
+    // `Secret` sanitized to "a hidden member" (without deadlocking or waiting for an unrelated
+    // member to stop), and a hidden cycle formed later via `apply_roster` must also be refused
+    // with sanitized output by `end_hanging_waits`.
     let alpha = Arc::new(bus.register(spec("Alpha")).unwrap());
     let beta = Arc::new(bus.register(spec("Beta")).unwrap());
     let secret = Arc::new(bus.register(spec("Secret")).unwrap());
-    let trigger = bus.register(spec("Trigger")).unwrap();
-    for member in [alpha.as_ref(), beta.as_ref(), secret.as_ref(), &trigger] {
+    for member in [alpha.as_ref(), beta.as_ref(), secret.as_ref()] {
         member.begin_turn().unwrap();
     }
     adopt(
@@ -843,8 +844,8 @@ async fn hopeless_waits_end_with_sanitized_errors_even_when_targets_are_hidden_o
             ),
         }],
     );
-    // Beta waits on Secret, Secret waits on Alpha; Alpha cannot discover Secret so shown_to masks
-    // Beta's wait edge as Independent and admits Alpha waiting on Beta, forming the hidden cycle.
+    // Beta waits on Secret, Secret waits on Alpha; Alpha cannot discover Secret, yet `begin_wait`
+    // must still detect the local hidden cycle immediately and sanitize `Secret`.
     let wait_beta = {
         let beta = Arc::clone(&beta);
         let req = WaitRequest::for_member(secret.address().clone(), Duration::from_secs(60));
@@ -861,21 +862,15 @@ async fn hopeless_waits_end_with_sanitized_errors_even_when_targets_are_hidden_o
     while bus.member(secret.id()).unwrap().state != MemberState::Waiting {
         sleep(Duration::from_millis(5)).await;
     }
-    let wait_alpha = {
-        let alpha = Arc::clone(&alpha);
-        let req = WaitRequest::for_member(beta.address().clone(), Duration::from_secs(60));
-        tokio::spawn(async move { alpha.wait(req).await })
-    };
-    while bus.member(alpha.id()).unwrap().state != MemberState::Waiting {
-        sleep(Duration::from_millis(5)).await;
-    }
-    // Dropping Trigger invokes end_hanging_waits locally, which detects Alpha -> Beta -> Secret -> Alpha.
-    drop(trigger);
-
-    let ended = timeout(Duration::from_secs(5), wait_alpha)
-        .await
-        .expect("hidden cycle wait hung")
-        .unwrap();
+    let ended = timeout(
+        Duration::from_secs(5),
+        alpha.wait(WaitRequest::for_member(
+            beta.address().clone(),
+            Duration::from_secs(60),
+        )),
+    )
+    .await
+    .expect("local hidden cycle wait deadlocked instead of failing immediately");
     let Err(MeshError::WaitCycle(cycle)) = ended else {
         panic!("expected sanitized WaitCycle, got {ended:?}");
     };
@@ -889,6 +884,106 @@ async fn hopeless_waits_end_with_sanitized_errors_even_when_targets_are_hidden_o
     );
     wait_beta.abort();
     wait_secret.abort();
+    drop((beta, secret));
+
+    // Also verify `end_hanging_waits` sanitizes a hidden cycle completed later via `apply_roster`.
+    // Pick a remote node ID greater than `desktop` so `Alpha` is the lowest address in the cycle
+    // and `desktop`'s `end_hanging_waits` is the node responsible for refusing it.
+    let remote_peer = (2_u8..=u8::MAX)
+        .map(|seed| MeshIdentity::from_secret_bytes(&[seed; 32]))
+        .find(|candidate| candidate.node_id() > desktop.node_id())
+        .unwrap();
+    let remote_secret_addr =
+        MemberAddress::new(remote_peer.node_id(), "RemoteSecret".parse().unwrap());
+    adopt(
+        5,
+        2,
+        vec![NumberedRule {
+            id: 5,
+            rule: PolicyRule::deny(
+                SubjectPattern::Member(alpha.address().clone()),
+                TargetPattern::Exact(Target::Member(remote_secret_addr.clone())),
+                MeshCap::DISCOVER,
+            ),
+        }],
+    );
+    let lab_cert = crate::token::NodeCertificate::issue(
+        remote_peer.node_id(),
+        "remote".parse().unwrap(),
+        &control_plane,
+    );
+    let remote_record =
+        |state: MemberState, waiting_for: Option<crate::roster::WaitTarget>| MemberRecord {
+            member_id: remote_secret_addr.member.clone(),
+            node_id: remote_secret_addr.node,
+            role: Label::default(),
+            model: None,
+            state,
+            channels: BTreeSet::new(),
+            capabilities: MeshCap::worker(),
+            waiting_for,
+            spawned_by: None,
+            updated_at_ms: 1,
+        };
+    bus.apply_roster(crate::protocol::RosterSync {
+        node: lab_cert.clone(),
+        session: 1,
+        complete: true,
+        members: vec![remote_record(MemberState::Working, None)],
+        removed: Vec::new(),
+        left: false,
+    })
+    .unwrap();
+    let bridge = Arc::new(bus.register(spec("Bridge")).unwrap());
+    bridge.begin_turn().unwrap();
+    let wait_bridge = {
+        let bridge = Arc::clone(&bridge);
+        let req = WaitRequest::for_member(remote_secret_addr.clone(), Duration::from_secs(60));
+        tokio::spawn(async move { bridge.wait(req).await })
+    };
+    while bus.member(bridge.id()).unwrap().state != MemberState::Waiting {
+        sleep(Duration::from_millis(5)).await;
+    }
+    let wait_alpha = {
+        let alpha = Arc::clone(&alpha);
+        let req = WaitRequest::for_member(bridge.address().clone(), Duration::from_secs(60));
+        tokio::spawn(async move { alpha.wait(req).await })
+    };
+    while bus.member(alpha.id()).unwrap().state != MemberState::Waiting {
+        sleep(Duration::from_millis(5)).await;
+    }
+    bus.apply_roster(crate::protocol::RosterSync {
+        node: lab_cert,
+        session: 1,
+        complete: true,
+        members: vec![remote_record(
+            MemberState::Waiting,
+            Some(crate::roster::WaitTarget::Member(alpha.address().clone())),
+        )],
+        removed: Vec::new(),
+        left: false,
+    })
+    .unwrap();
+    let ended = timeout(Duration::from_secs(5), wait_alpha)
+        .await
+        .expect("roster-completed hidden cycle hung")
+        .unwrap();
+    let Err(MeshError::WaitCycle(cycle)) = ended else {
+        panic!("expected sanitized WaitCycle from end_hanging_waits, got {ended:?}");
+    };
+    assert!(
+        cycle.cycle.iter().any(|entry| entry == "a hidden member"),
+        "hidden cycle entry was not sanitized: {cycle:?}"
+    );
+    assert!(
+        cycle
+            .cycle
+            .iter()
+            .all(|entry| !entry.contains("RemoteSecret")),
+        "hidden remote member leaked in cycle error: {cycle:?}"
+    );
+    wait_bridge.abort();
+    drop(bridge);
 
     // (d) ChannelBus::refuse_wait also sanitizes hidden cycle entries for regular members
     // (credential == None) denied DISCOVER.
@@ -908,7 +1003,7 @@ async fn hopeless_waits_end_with_sanitized_errors_even_when_targets_are_hidden_o
         updated_at_ms,
         WaitRefusal::Cycle(vec![
             CycleEntry::Member(alpha.address().clone()),
-            CycleEntry::Member(secret.address().clone()),
+            CycleEntry::Member(remote_secret_addr),
             CycleEntry::Member(alpha.address().clone()),
         ]),
     );
@@ -927,4 +1022,342 @@ async fn hopeless_waits_end_with_sanitized_errors_even_when_targets_are_hidden_o
             alpha.address().to_string(),
         ]
     );
+}
+
+#[tokio::test]
+async fn local_worker_registration_refuses_ended_or_reused_spawner_generations() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::policy::{
+        NumberedRule, PolicyRule, PolicySnapshot, PolicyView, SignedPolicy, SubjectPattern,
+        TargetPattern,
+    };
+
+    struct CountingHost {
+        started: Arc<AtomicUsize>,
+        handles: Mutex<Vec<MemberHandle>>,
+    }
+
+    #[async_trait]
+    impl WorkerHost for CountingHost {
+        async fn start(&self, worker: MemberHandle) -> Result<(), MeshError> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            lock(&self.handles).push(worker);
+            Ok(())
+        }
+    }
+
+    let started = Arc::new(AtomicUsize::new(0));
+    let host = Arc::new(CountingHost {
+        started: Arc::clone(&started),
+        handles: Mutex::new(Vec::new()),
+    });
+    let bus = ChannelBus::open(BusConfig {
+        node: node(1),
+        session: 1,
+        clock: Arc::new(FixedClock::new(1_800_000_000_000)),
+        transcript: None,
+        host: Some(host),
+    })
+    .await
+    .unwrap();
+
+    let control_plane = MeshIdentity::from_secret_bytes(&[14; 32]);
+    let secret_channel: ChannelName = "#secret".parse().unwrap();
+    let mut policy = PolicyView::new(control_plane.public_key());
+    let snapshot = PolicySnapshot {
+        revision: 1,
+        policy_epoch: 1,
+        revocation_epoch: 1,
+        rules: vec![
+            NumberedRule {
+                id: 1,
+                rule: PolicyRule::allow(SubjectPattern::Any, TargetPattern::Any, MeshCap::ALL),
+            },
+            NumberedRule {
+                id: 2,
+                rule: PolicyRule::deny(
+                    SubjectPattern::Member(MemberAddress::new(node(1), "Muted".parse().unwrap())),
+                    TargetPattern::Exact(Target::Channel(secret_channel.clone())),
+                    MeshCap::SEND_A2A,
+                ),
+            },
+        ],
+        revocations: Vec::new(),
+    };
+    policy
+        .adopt(&SignedPolicy::sign(snapshot, &control_plane))
+        .unwrap();
+    bus.set_policy(Arc::new(Mutex::new(policy)));
+    bus.adopt_channel(remote_channel("#secret")).await.unwrap();
+
+    // 1. Denied spawner `Muted` ends before `start_worker` registers its child on `#secret`:
+    // registration must fail NotRunning instead of dropping ancestry and bypassing `may_use`.
+    let muted = bus.register(spec("Muted")).unwrap();
+    let muted_key = muted.key().clone();
+    let muted_addr = muted.address().clone();
+    drop(muted);
+    let child_spec = MemberSpec {
+        channels: BTreeSet::from([secret_channel]),
+        spawned_by: Some(muted_addr),
+        ..spec("DeniedChild")
+    };
+    let err = bus
+        .start_worker(child_spec, Some(&muted_key))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, MeshError::NotRunning(_)),
+        "ended denied spawner should fail NotRunning, got {err:?}"
+    );
+    assert!(bus.member(&"DeniedChild".parse().unwrap()).is_err());
+    assert_eq!(started.load(Ordering::SeqCst), 0);
+
+    // 2. Remote-owned guest `Visitor` ends and a fresh local `Visitor` generation reuses its name:
+    // `start_worker` with the old generation key must still fail NotRunning and never attach the
+    // new generation's ancestry.
+    let remote_lead = MemberAddress::new(node(2), "Lead".parse().unwrap());
+    let old_visitor = bus
+        .register(MemberSpec {
+            spawned_by: Some(remote_lead.clone()),
+            ..spec("Visitor")
+        })
+        .unwrap();
+    let old_key = old_visitor.key().clone();
+    let visitor_addr = old_visitor.address().clone();
+    drop(old_visitor);
+    let fresh_visitor = bus.register(spec("Visitor")).unwrap();
+
+    let err = bus
+        .start_worker(
+            MemberSpec {
+                spawned_by: Some(visitor_addr.clone()),
+                ..spec("StaleChild")
+            },
+            Some(&old_key),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, MeshError::NotRunning(_)),
+        "reused spawner name should reject old generation key, got {err:?}"
+    );
+    assert!(bus.member(&"StaleChild".parse().unwrap()).is_err());
+    assert_eq!(started.load(Ordering::SeqCst), 0);
+
+    // Control: a live remote-owned guest generation registers cleanly and preserves ancestry.
+    drop(fresh_visitor);
+    let live_visitor = bus
+        .register(MemberSpec {
+            spawned_by: Some(remote_lead.clone()),
+            ..spec("Visitor")
+        })
+        .unwrap();
+    bus.start_worker(
+        MemberSpec {
+            spawned_by: Some(visitor_addr),
+            ..spec("LiveChild")
+        },
+        Some(live_visitor.key()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+    let live_child_id: MemberId = "LiveChild".parse().unwrap();
+    bus.receive_steer(
+        &live_child_id,
+        SteerNote {
+            from: remote_lead.clone(),
+            note: "remote ancestry intact".parse().unwrap(),
+        },
+        remote_lead.node,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn wait_awaits_credential_renewal_on_stale_credential_and_returns_ready_messages_immediately()
+{
+    use crate::{
+        channels::MemberCredential,
+        policy::{
+            NumberedRule, PolicyRule, PolicySnapshot, PolicyView, SignedPolicy, SubjectPattern,
+            TargetPattern,
+        },
+        token::{Attenuation, MeshToken, RootGrant},
+    };
+
+    let control_plane = MeshIdentity::from_secret_bytes(&[15; 32]);
+    let desktop = MeshIdentity::from_secret_bytes(&[1; 32]);
+    let lab = MeshIdentity::from_secret_bytes(&[2; 32]);
+    let bus = open(None).await;
+
+    let policy = Arc::new(Mutex::new(PolicyView::new(control_plane.public_key())));
+    let adopt = |revision: u64, policy_epoch: u64| {
+        let snapshot = PolicySnapshot {
+            revision,
+            policy_epoch,
+            revocation_epoch: 1,
+            rules: vec![
+                NumberedRule {
+                    id: 1,
+                    rule: PolicyRule::allow(
+                        SubjectPattern::Node(desktop.node_id()),
+                        TargetPattern::Any,
+                        MeshCap::ALL,
+                    ),
+                },
+                NumberedRule {
+                    id: 2,
+                    rule: PolicyRule::allow(
+                        SubjectPattern::Node(lab.node_id()),
+                        TargetPattern::members_of(desktop.node_id()),
+                        MeshCap::worker(),
+                    ),
+                },
+            ],
+            revocations: Vec::new(),
+        };
+        lock(&policy)
+            .adopt(&SignedPolicy::sign(snapshot, &control_plane))
+            .unwrap();
+    };
+    adopt(1, 1);
+    bus.set_policy(Arc::clone(&policy));
+
+    let guest_token_for = |epoch: u64| {
+        let lab_root = MeshToken::issue(
+            RootGrant {
+                issuer: control_plane.node_id(),
+                subject: lab.node_id(),
+                name: "lab".parse().unwrap(),
+                caps: MeshCap::ALL,
+                scope: vec![TargetPattern::Any],
+                not_before_ms: 0,
+                not_after_ms: u64::MAX,
+                policy_epoch: epoch,
+                revocation_epoch: 1,
+                max_hops: 4,
+            },
+            &control_plane,
+        );
+        lab_root
+            .attenuate(
+                &lab,
+                Attenuation {
+                    delegate: desktop.node_id(),
+                    agent: None,
+                    caps: MeshCap::worker(),
+                    scope: vec![TargetPattern::members_of(desktop.node_id())],
+                    not_after_ms: u64::MAX,
+                },
+            )
+            .unwrap()
+    };
+
+    let visitor = Arc::new(
+        bus.register(MemberSpec {
+            credential: Some(MemberCredential {
+                token: guest_token_for(1),
+                identity: None,
+            }),
+            ..spec("Visitor")
+        })
+        .unwrap(),
+    );
+    let peer = Arc::new(bus.register(spec("Peer")).unwrap());
+    visitor.begin_turn().unwrap();
+    peer.begin_turn().unwrap();
+
+    // Policy epoch bumps to 2: Visitor's credential is now StaleCredential.
+    adopt(2, 2);
+
+    // 1. A matching message already in the mailbox is returned immediately despite StaleCredential.
+    peer.send(OutgoingMessage::new(
+        Recipient::Member(visitor.address().clone().into()),
+        "already here".parse().unwrap(),
+    ))
+    .await
+    .unwrap();
+    let ready_msg = timeout(
+        Duration::from_secs(2),
+        visitor.wait(WaitRequest::for_anyone(Duration::from_secs(5))),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert_eq!(ready_msg.body.as_str(), "already here");
+
+    // 2. `for_member(local_peer)` on a standalone bus (`!knows_other_nodes()`) awaits
+    // `credential_renewed` instead of immediately failing NotFound.
+    let wait_member = {
+        let visitor = Arc::clone(&visitor);
+        let req = WaitRequest::for_member(peer.address().clone(), Duration::from_secs(5));
+        tokio::spawn(async move { visitor.wait(req).await })
+    };
+    sleep(Duration::from_millis(30)).await;
+    assert!(!wait_member.is_finished(), "wait failed before renewal");
+    bus.renew_credential(visitor.id(), guest_token_for(2))
+        .unwrap();
+    while bus.member(visitor.id()).unwrap().state != MemberState::Waiting {
+        sleep(Duration::from_millis(5)).await;
+    }
+    peer.send(OutgoingMessage::new(
+        Recipient::Member(visitor.address().clone().into()),
+        "after renewal".parse().unwrap(),
+    ))
+    .await
+    .unwrap();
+    let got = timeout(Duration::from_secs(5), wait_member)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.body.as_str(), "after renewal");
+
+    // 3. `for_anyone` also awaits `credential_renewed` instead of immediately failing
+    // NoRunnablePeer when `!knows_other_nodes()`.
+    adopt(3, 3);
+    let wait_anyone = {
+        let visitor = Arc::clone(&visitor);
+        let req = WaitRequest::for_anyone(Duration::from_secs(5));
+        tokio::spawn(async move { visitor.wait(req).await })
+    };
+    sleep(Duration::from_millis(30)).await;
+    assert!(
+        !wait_anyone.is_finished(),
+        "wait_anyone failed before renewal"
+    );
+    bus.renew_credential(visitor.id(), guest_token_for(3))
+        .unwrap();
+    while bus.member(visitor.id()).unwrap().state != MemberState::Waiting {
+        sleep(Duration::from_millis(5)).await;
+    }
+    peer.send(OutgoingMessage::new(
+        Recipient::Member(visitor.address().clone().into()),
+        "anyone after renewal".parse().unwrap(),
+    ))
+    .await
+    .unwrap();
+    let got = timeout(Duration::from_secs(5), wait_anyone)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.body.as_str(), "anyone after renewal");
+
+    // 4. If no renewal ever arrives, the wait is bounded by the wait timeout and fails
+    // StaleCredential.
+    adopt(4, 4);
+    let err = timeout(
+        Duration::from_secs(2),
+        visitor.wait(WaitRequest::for_anyone(Duration::from_millis(80))),
+    )
+    .await
+    .expect("stale wait exceeded its timeout")
+    .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::StaleCredential, "{err}");
 }
