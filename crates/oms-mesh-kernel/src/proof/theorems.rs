@@ -5,8 +5,8 @@ use crate::{
     caps::{CapSet, lemma_subset_holds_only_bits_of_the_larger_set, lemma_subset_transitive},
     chain::{
         DelegationHop, RootGrant, agent_denied_spec, caps_after_spec, chain_valid_spec,
-        delegator_denied_spec, expiry_after_spec, holder_after_spec, hop_attenuates_spec,
-        keeps_task_spec, lemma_chain_only_narrows, participant_denied_spec,
+        delegation_hops_spec, delegator_denied_spec, expiry_after_spec, holder_after_spec,
+        hop_attenuates_spec, keeps_task_spec, lemma_chain_only_narrows, participant_denied_spec,
         participant_fenced_spec, request_allowed_spec, scope_after_spec, task_after_spec,
     },
     fence::{FenceState, fenced_spec},
@@ -123,7 +123,7 @@ pub proof fn theorem_delegation_never_widens(
         requested.subset_of_spec(root.caps),
         now_ms < root.not_after_ms,
         scope_admits_spec(root.scope@, target),
-        hops.len() <= root.max_hops,
+        delegation_hops_spec(hops) <= root.max_hops,
 {
     let end = hops.len() as int;
     lemma_chain_only_narrows(root, hops, count, end);

@@ -15,7 +15,10 @@ use crate::{
 };
 #[cfg(verus_only)]
 use crate::{
-    chain::{allowed_member_spec, chain_valid_spec, hop_attenuates_spec, participant_denied_spec},
+    chain::{
+        allowed_member_spec, chain_valid_spec, delegation_hops_spec, hop_attenuates_spec,
+        is_self_hop_spec, participant_denied_spec, stays_with_root_spec,
+    },
     fence::fenced_spec,
     pattern::{pattern_covered_spec, scope_admits_spec, scope_within_spec},
     policy::{allowed_caps_spec, denied_spec},
@@ -209,7 +212,12 @@ pub fn verified_trace_delegation() -> (res: (
     let mut rules: Vec<PolicyRule> = Vec::new();
     rules.push(allow_read(alice));
     proof {
+        reveal_with_fuel(delegation_hops_spec, 3);
         assert(1u32 & 1u32 == 1u32) by (bit_vector);
+        assert(hops@.drop_last() =~= Seq::<DelegationHop>::empty());
+        assert(hops@.last() == hops@[0]);
+        assert(!is_self_hop_spec(hops@[0]));
+        assert(delegation_hops_spec(hops@) == 1);
         assert(root.scope@[0].covers_spec(hops@[0].scope@[0]));
         assert(pattern_covered_spec(root.scope@, hops@[0].scope@[0]));
         assert(scope_within_spec(hops@[0].scope@, root.scope@));
@@ -217,7 +225,8 @@ pub fn verified_trace_delegation() -> (res: (
         assert(chain_valid_spec(root, hops@, fence, 100));
         assert(hops@[0].scope@[0].matches_spec(target@));
         assert(scope_admits_spec(hops@[0].scope@, target@));
-        assert(allowed_member_spec(hops@, member@) =~= Seq::<u8>::empty());
+        assert(!stays_with_root_spec(root, hops@));
+        assert(allowed_member_spec(root, hops@, member@) =~= Seq::<u8>::empty());
         lemma_one_rule_allows_read(rules@, alice, target@);
         assert forall|count: int| 0 <= count <= hops@.len() implies !(
         #[trigger] participant_denied_spec(
@@ -246,6 +255,11 @@ pub fn verified_trace_delegation() -> (res: (
 
     let greedy = pass_on(alice, bob, CapSet(READ | WRITE));
     proof {
+        reveal_with_fuel(delegation_hops_spec, 3);
+        assert(greedy@.drop_last() =~= Seq::<DelegationHop>::empty());
+        assert(greedy@.last() == greedy@[0]);
+        assert(!is_self_hop_spec(greedy@[0]));
+        assert(delegation_hops_spec(greedy@) == 1);
         assert((1u32 | 2u32) & 1u32 != (1u32 | 2u32)) by (bit_vector);
         assert(root.scope@[0].covers_spec(greedy@[0].scope@[0]));
         assert(pattern_covered_spec(root.scope@, greedy@[0].scope@[0]));

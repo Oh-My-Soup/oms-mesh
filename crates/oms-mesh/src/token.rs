@@ -466,12 +466,14 @@ impl fmt::Display for MeshToken {
             "epochs        policy {}, revocation {}",
             grant.policy_epoch, grant.revocation_epoch
         )?;
-        write!(
-            f,
-            "delegations   {} of {}",
-            self.blocks.len(),
-            grant.max_hops
-        )?;
+        let delegations = self
+            .blocks
+            .iter()
+            .filter(|block| {
+                !(block.signer.node_id() == block.rights.delegate && block.rights.agent.is_none())
+            })
+            .count();
+        write!(f, "delegations   {delegations} of {}", grant.max_hops)?;
         for (index, block) in self.blocks.iter().enumerate() {
             let rights = &block.rights;
             write!(

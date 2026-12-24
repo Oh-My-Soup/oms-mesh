@@ -485,3 +485,144 @@ async fn a_node_changes_the_policy_only_if_the_policy_allows_it() {
         .unwrap();
     assert_eq!(desk.node().status().name.as_str(), "desk");
 }
+
+/// A local worker spawned by `main` or another member must keep per-member `allow` rules
+/// (`SubjectPattern::Member`) for both messaging and admin calls, while still respecting explicit
+/// deny rules on its local ancestors.
+#[tokio::test]
+async fn a_spawned_local_worker_keeps_its_per_member_allow_rules_for_messaging_and_admin() {
+    use async_trait::async_trait;
+    use oms_mesh::{
+        channels::{MemberHandle, MemberSpec, WorkerHost},
+        command::MeshCommand,
+        error::ErrorCode,
+        policy::{PolicyRule, SubjectPattern, Target, TargetPattern},
+    };
+    use tokio::sync::mpsc;
+
+    #[derive(Clone)]
+    struct Stage(mpsc::UnboundedSender<MemberHandle>);
+
+    #[async_trait]
+    impl WorkerHost for Stage {
+        async fn start(&self, worker: MemberHandle) -> Result<(), MeshError> {
+            self.0.send(worker).map_err(|_| MeshError::Closed)
+        }
+    }
+
+    let home = home().await;
+    let (sender, mut workers) = mpsc::unbounded_channel();
+    // Laptop joins with NO node-wide allow rules at all.
+    let laptop = join_with(JoinConfig {
+        host: Some(Arc::new(Stage(sender))),
+        ..join_config(&home, invite(&home, "laptop", &[]).await)
+    })
+    .await;
+    let server = join_as_peer(&home, "server").await;
+    let scout = agent(server.bus(), "Scout");
+    scout.begin_turn().unwrap();
+    let release: ChannelName = "#release".parse().unwrap();
+
+    let laptop_id = laptop.node().node();
+    let deployer_addr = MemberAddress::new(laptop_id, "Deployer".parse().unwrap());
+    let admin_addr = MemberAddress::new(laptop_id, "Admin".parse().unwrap());
+    for rule in [
+        PolicyRule::allow(
+            SubjectPattern::Member(deployer_addr.clone()),
+            TargetPattern::Exact(Target::Channel(release.clone())),
+            MeshCap::SEND_A2A,
+        ),
+        PolicyRule::allow(
+            SubjectPattern::Member(deployer_addr),
+            TargetPattern::Exact(Target::Member(scout.address().clone())),
+            MeshCap::SEND_A2A,
+        ),
+        PolicyRule::allow(
+            SubjectPattern::Member(admin_addr),
+            TargetPattern::Exact(Target::Policy),
+            MeshCap::ADMIN_POLICY,
+        ),
+    ] {
+        control_plane(&home).add_rule(rule).await.unwrap();
+    }
+    let rev = control_plane(&home).status().policy.revision;
+    until("policy sync", || {
+        laptop.node().status().policy_revision == rev
+            && server.node().status().policy_revision == rev
+    })
+    .await;
+
+    let main_agent = laptop.bus().register(MemberSpec::main()).unwrap();
+    laptop
+        .node()
+        .execute(
+            main_agent.id(),
+            MeshCommand::parse("add Deployer --caps all deploy").unwrap(),
+        )
+        .await
+        .unwrap();
+    let deployer = soon("deployer", workers.recv()).await.unwrap();
+    next_turn(&deployer).await;
+
+    laptop
+        .node()
+        .execute(
+            main_agent.id(),
+            MeshCommand::parse("add Admin --caps all govern").unwrap(),
+        )
+        .await
+        .unwrap();
+    let admin = soon("admin", workers.recv()).await.unwrap();
+    next_turn(&admin).await;
+
+    // Both per-member allow rules must work for the spawned local workers.
+    let direct = deployer
+        .send(to_member(scout.address(), "shipping now"))
+        .await
+        .unwrap();
+    assert_eq!(direct.undelivered(), None, "{direct:?}");
+    let created = laptop
+        .bus()
+        .create_channel(deployer.id(), release.clone(), "".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(created.remote, RemoteDelivery::Relayed);
+    let channel_post = deployer.send(to("#release", "v1.0")).await.unwrap();
+    assert_eq!(channel_post.remote, RemoteDelivery::Relayed);
+    laptop
+        .node()
+        .execute(admin.id(), MeshCommand::parse("policy bump").unwrap())
+        .await
+        .unwrap();
+
+    // Explicit deny on `main` (the spawner) still blocks both local workers.
+    for (target, cap) in [
+        (
+            TargetPattern::Exact(Target::Channel(release)),
+            MeshCap::SEND_A2A,
+        ),
+        (TargetPattern::Exact(Target::Policy), MeshCap::ADMIN_POLICY),
+    ] {
+        control_plane(&home)
+            .add_rule(PolicyRule::deny(
+                SubjectPattern::Member(main_agent.address().clone()),
+                target,
+                cap,
+            ))
+            .await
+            .unwrap();
+    }
+    let rev = control_plane(&home).status().policy.revision;
+    until("deny sync", || {
+        laptop.node().status().policy_revision == rev
+    })
+    .await;
+    let denied_post = deployer.send(to("#release", "blocked")).await.unwrap_err();
+    assert_eq!(denied_post.code(), ErrorCode::Denied, "{denied_post}");
+    let denied_admin = laptop
+        .node()
+        .execute(admin.id(), MeshCommand::parse("policy bump").unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(denied_admin.code(), ErrorCode::Denied, "{denied_admin}");
+}
