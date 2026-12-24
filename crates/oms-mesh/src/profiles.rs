@@ -10,6 +10,7 @@ mod discovery;
 mod frontmatter;
 mod registry;
 mod selectors;
+mod serde_de;
 mod spawn_policy;
 mod yaml;
 
@@ -168,7 +169,7 @@ impl fmt::Display for AgentProfileSource {
 }
 
 /// Tool allowlist policy declared by an [`AgentProfile`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ToolAllowlist {
     /// Inherit the parent's granted tool set (still narrowed by `read_only` and spawn policy).
@@ -207,7 +208,7 @@ impl ToolAllowlist {
 }
 
 /// Child profile targets that an [`AgentProfile`] is permitted to spawn.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum SpawnTargets {
     /// Spawning child agents is disabled.
@@ -291,7 +292,7 @@ impl SpawnTargets {
 }
 
 /// Skill allowlist policy declared by an [`AgentProfile`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum SkillAllowlist {
     /// Inherit all skills granted to the parent.
@@ -356,8 +357,7 @@ impl SkillAllowlist {
 }
 
 /// Typed definition of a named OMS subagent profile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentProfile {
     /// Canonical lowercase profile identifier.
     pub name: AgentProfileName,
@@ -434,51 +434,55 @@ impl AgentProfile {
 }
 
 /// Validate a profile description: non-empty, single-line, bounded, no control or bidi chars.
-pub(crate) fn validate_description(description: &str) -> Result<(), ProfileError> {
-    let trimmed = description.trim();
-    if trimmed.is_empty() {
-        return Err(ProfileError::InvalidField {
-            field: "description",
-            reason: "must not be empty".to_owned(),
-        });
-    }
-    if trimmed.len() > MAX_DESCRIPTION_BYTES {
+///
+/// Validates raw byte length and control/bidi characters before trimming so leading/trailing
+/// control characters and oversized whitespace padding cannot bypass bounds (`CS-34`, `CS-37`).
+fn validate_description(description: &str) -> Result<(), ProfileError> {
+    if description.len() > MAX_DESCRIPTION_BYTES {
         return Err(ProfileError::TooLarge {
             what: "description",
-            size: trimmed.len(),
+            size: description.len(),
             limit: MAX_DESCRIPTION_BYTES,
         });
     }
-    if trimmed
+    if description
         .chars()
-        .any(|ch| ch.is_control() || is_bidi_control(ch))
+        .any(|ch| ch.is_control() || is_bidi_control(ch) || matches!(ch, '\u{2028}' | '\u{2029}'))
     {
         return Err(ProfileError::InvalidField {
             field: "description",
             reason: "must not contain control or bidi-override characters".to_owned(),
         });
     }
+    if description.trim().is_empty() {
+        return Err(ProfileError::InvalidField {
+            field: "description",
+            reason: "must not be empty".to_owned(),
+        });
+    }
     Ok(())
 }
 
 /// Validate a profile system prompt: non-empty, bounded, no NUL bytes.
-pub(crate) fn validate_system_prompt(prompt: &str) -> Result<(), ProfileError> {
-    let trimmed = prompt.trim();
-    if trimmed.is_empty() {
-        return Err(ProfileError::EmptySystemPrompt);
-    }
-    if trimmed.len() > MAX_SYSTEM_PROMPT_BYTES {
+///
+/// Validates raw byte length and NUL bytes before trimming so oversized whitespace padding cannot
+/// bypass `MAX_SYSTEM_PROMPT_BYTES` (`CS-34`, `CS-37`).
+fn validate_system_prompt(prompt: &str) -> Result<(), ProfileError> {
+    if prompt.len() > MAX_SYSTEM_PROMPT_BYTES {
         return Err(ProfileError::TooLarge {
             what: "system_prompt",
-            size: trimmed.len(),
+            size: prompt.len(),
             limit: MAX_SYSTEM_PROMPT_BYTES,
         });
     }
-    if trimmed.bytes().any(|byte| byte == 0) {
+    if prompt.bytes().any(|byte| byte == 0) {
         return Err(ProfileError::InvalidField {
             field: "system_prompt",
             reason: "must not contain NUL bytes".to_owned(),
         });
+    }
+    if prompt.trim().is_empty() {
+        return Err(ProfileError::EmptySystemPrompt);
     }
     Ok(())
 }

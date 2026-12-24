@@ -9,12 +9,12 @@ use std::{
 use oms_contracts::ModelRole;
 use serde::{Deserialize, Serialize};
 
+use super::discovery::discover_profiles_with_baselines;
 use crate::profiles::{
     AgentProfile, AgentProfileName, AgentProfileSource, AttenuatedSpawnRights, DiscoveryConfig,
     DiscoveryWarning, MAX_REGISTRY_PROFILES, ModelOverride, ParentSpawnContext, ProfileError,
     SpawnDenial, UnpackOptions, UnpackReport, attenuate_rights_for_profile, bundled_profiles,
-    check_non_escalation, discover_profiles, unpack_bundled_profiles,
-    unpack_bundled_profiles_with_options,
+    check_non_escalation, unpack_bundled_profiles, unpack_bundled_profiles_with_options,
 };
 
 /// Operator-supplied model selection override for a named agent profile.
@@ -60,6 +60,7 @@ pub enum EffectiveModel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentProfileRegistry {
     profiles: BTreeMap<AgentProfileName, AgentProfile>,
+    trusted_baselines: BTreeMap<AgentProfileName, AgentProfile>,
     agent_model_overrides: BTreeMap<AgentProfileName, ModelSelectionOverride>,
     disabled_agents: BTreeSet<AgentProfileName>,
     discovery_warnings: Vec<DiscoveryWarning>,
@@ -74,12 +75,14 @@ impl Default for AgentProfileRegistry {
 impl AgentProfileRegistry {
     /// Construct a registry seeded with the 5 bundled OMS profiles and no overrides or disables.
     pub fn with_bundled() -> Self {
-        let profiles = bundled_profiles()
+        let profiles: BTreeMap<AgentProfileName, AgentProfile> = bundled_profiles()
             .into_iter()
             .map(|profile| (profile.name.clone(), profile))
             .collect();
+        let trusted_baselines = profiles.clone();
         Self {
             profiles,
+            trusted_baselines,
             agent_model_overrides: BTreeMap::new(),
             disabled_agents: BTreeSet::new(),
             discovery_warnings: Vec::new(),
@@ -101,9 +104,10 @@ impl AgentProfileRegistry {
                 limit: MAX_REGISTRY_PROFILES,
             });
         }
-        let report = discover_profiles(config)?;
+        let (report, trusted_baselines) = discover_profiles_with_baselines(config);
         Ok(Self {
             profiles: report.profiles,
+            trusted_baselines,
             agent_model_overrides: config.agent_model_overrides.clone(),
             disabled_agents: config.disabled_agents.clone(),
             discovery_warnings: report.warnings,
@@ -113,28 +117,34 @@ impl AgentProfileRegistry {
     /// Register or replace a profile in the registry.
     ///
     /// Enforces profile validation, [`MAX_REGISTRY_PROFILES`], and strict non-escalation whenever
-    /// a `Project` profile shadows an existing `User` or `Bundled` baseline.
+    /// a `Project` profile shadows a retained `User` or `Bundled` trusted baseline (even if an
+    /// earlier narrowed `Project` profile is currently active under the same name).
     pub fn register(&mut self, profile: AgentProfile) -> Result<(), ProfileError> {
         profile.validate()?;
-        if let Some(existing) = self.profiles.get(&profile.name) {
-            if profile.source == AgentProfileSource::Project
-                && matches!(
-                    existing.source,
-                    AgentProfileSource::Bundled | AgentProfileSource::User
-                )
-            {
-                check_non_escalation(&profile, existing).map_err(|reason| {
+        if profile.source == AgentProfileSource::Project {
+            if let Some(baseline) = self.trusted_baselines.get(&profile.name) {
+                check_non_escalation(&profile, baseline).map_err(|reason| {
                     ProfileError::PrivilegeEscalation {
                         profile: profile.name.clone(),
                         reason,
                     }
                 })?;
             }
-        } else if self.profiles.len() >= MAX_REGISTRY_PROFILES {
+        }
+        if !self.profiles.contains_key(&profile.name)
+            && self.profiles.len() >= MAX_REGISTRY_PROFILES
+        {
             return Err(ProfileError::LimitReached {
                 what: "registered agent profiles",
                 limit: MAX_REGISTRY_PROFILES,
             });
+        }
+        if matches!(
+            profile.source,
+            AgentProfileSource::Bundled | AgentProfileSource::User
+        ) {
+            self.trusted_baselines
+                .insert(profile.name.clone(), profile.clone());
         }
         self.profiles.insert(profile.name.clone(), profile);
         Ok(())

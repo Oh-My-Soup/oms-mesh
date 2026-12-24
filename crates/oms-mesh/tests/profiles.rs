@@ -237,6 +237,10 @@ fn frontmatter_parser_accepts_canonical_block_lists_flow_lists_csv_and_aliases()
         "Answer directly without invoking tools.\n",
     );
     let empty_tools = parse_profile_markdown(csv_and_empty_doc, AgentProfileSource::User).unwrap();
+    assert!(
+        empty_tools.read_only,
+        "omitted read_only must infer true when explicit tool allowlist is empty"
+    );
     assert_eq!(
         empty_tools.tool_allowlist,
         ToolAllowlist::AllowOnly {

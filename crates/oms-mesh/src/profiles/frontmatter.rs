@@ -75,9 +75,7 @@ pub fn parse_profile_markdown(
     let tool_allowlist = fields.tool_allowlist.unwrap_or_default();
     let read_only = fields.read_only.unwrap_or_else(|| match &tool_allowlist {
         ToolAllowlist::InheritParent => false,
-        ToolAllowlist::AllowOnly { tools } => {
-            !tools.is_empty() && tools.iter().all(is_read_only_tool)
-        }
+        ToolAllowlist::AllowOnly { tools } => tools.iter().all(is_read_only_tool),
     });
     let allowed_spawn_targets = fields.allowed_spawn_targets.unwrap_or_default();
     let max_spawn_depth = fields.max_spawn_depth.unwrap_or_else(|| {

@@ -201,7 +201,8 @@ pub struct AttenuatedSpawnRights {
     pub stripped_tools: BTreeSet<ToolName>,
     /// Effective skills (`⊆ parent.granted_skills`).
     pub skills: BTreeSet<SkillSelector>,
-    /// Spawn depth assigned to this child (`parent.current_depth + 1`).
+    /// Spawn depth assigned to this child
+    /// (`max(parent.current_depth, parent.ancestor_profiles.len()) + 1`).
     pub depth: u8,
     /// Effective absolute maximum spawn depth ceiling (`<= parent.max_spawn_depth`).
     pub max_spawn_depth: u8,
@@ -233,6 +234,9 @@ impl AttenuatedSpawnRights {
     /// Verify the mathematical non-amplification invariant `G_subagent ⊆ G_parent` (`R13`).
     pub fn is_strictly_within(&self, parent: &ParentSpawnContext) -> bool {
         let parent_cap = parent.max_spawn_depth.min(MAX_SPAWN_DEPTH_CAP);
+        let parent_effective_depth = parent
+            .current_depth
+            .max(u8::try_from(parent.ancestor_profiles.len()).unwrap_or(u8::MAX));
         if parent.read_only && !self.read_only {
             return false;
         }
@@ -255,6 +259,12 @@ impl AttenuatedSpawnRights {
             if !READ_ONLY_MESH_CAP_MASK.contains(self.mesh_caps) {
                 return false;
             }
+        }
+        if self.depth <= parent_effective_depth
+            || self.ancestor_profiles.len() > usize::from(MAX_SPAWN_DEPTH_CAP)
+            || usize::from(self.depth) < self.ancestor_profiles.len()
+        {
+            return false;
         }
         if self.max_spawn_depth > parent_cap {
             return false;
@@ -281,8 +291,18 @@ impl AttenuatedSpawnRights {
             return false;
         }
         self.capabilities.iter().all(|child_cap| {
+            if let CapabilitySpec::Delegate { max_depth, .. } = child_cap {
+                if *max_depth == 0 || *max_depth > self.remaining_spawn_depth {
+                    return false;
+                }
+            }
             parent.granted_capabilities.iter().any(|parent_cap| {
-                capability_subsumed_by(child_cap, parent_cap, usize::from(MAX_SPAWN_DEPTH_CAP))
+                capability_subsumed_by(
+                    child_cap,
+                    parent_cap,
+                    DelegateDepthCheck::StrictlyLess,
+                    usize::from(MAX_SPAWN_DEPTH_CAP),
+                )
             })
         })
     }
@@ -293,11 +313,12 @@ impl AttenuatedSpawnRights {
 /// Enforces:
 /// 1. Parent holds [`MeshCap::SPAWN_WORKER`].
 /// 2. No direct or indirect profile recursion cycle in `ancestor_profiles`.
-/// 3. `parent.current_depth < min(parent.max_spawn_depth, MAX_SPAWN_DEPTH_CAP)`.
+/// 3. `max(parent.current_depth, parent.ancestor_profiles.len()) < min(parent.max_spawn_depth, MAX_SPAWN_DEPTH_CAP)`.
 /// 4. `parent.allowed_spawn_targets` permits `profile.name`.
 /// 5. Monotonic `read_only = parent.read_only || profile.read_only`: when `true`, strips all
 ///    write/shell/mutate [`CapabilitySpec`]s, non-read-only tools, and mutating [`MeshCap`]s.
-/// 6. Strict intersection of tools, skills, spawn targets, mesh capabilities, and spawn depth.
+/// 6. Strict intersection of tools, skills, spawn targets, mesh capabilities, and spawn depth,
+///    including decrementing top-level `CapabilitySpec::Delegate.max_depth` on every spawn hop.
 pub fn attenuate_rights_for_profile(
     parent: &ParentSpawnContext,
     profile: &AgentProfile,
@@ -307,9 +328,11 @@ pub fn attenuate_rights_for_profile(
     }
 
     let parent_cap = parent.max_spawn_depth.min(MAX_SPAWN_DEPTH_CAP);
+    let ancestor_depth = u8::try_from(parent.ancestor_profiles.len()).unwrap_or(u8::MAX);
+    let effective_depth = parent.current_depth.max(ancestor_depth);
     if parent.ancestor_profiles.len() > usize::from(MAX_SPAWN_DEPTH_CAP) {
         return Err(SpawnDenial::MaxDepthExceeded {
-            current_depth: parent.current_depth,
+            current_depth: effective_depth,
             max_depth: parent_cap,
         });
     }
@@ -333,9 +356,9 @@ pub fn attenuate_rights_for_profile(
         });
     }
 
-    if parent.current_depth >= parent_cap {
+    if effective_depth >= parent_cap {
         return Err(SpawnDenial::MaxDepthExceeded {
-            current_depth: parent.current_depth,
+            current_depth: effective_depth,
             max_depth: parent_cap,
         });
     }
@@ -347,11 +370,10 @@ pub fn attenuate_rights_for_profile(
         });
     }
 
-    let child_depth = parent
-        .current_depth
+    let child_depth = effective_depth
         .checked_add(1)
         .ok_or(SpawnDenial::MaxDepthExceeded {
-            current_depth: parent.current_depth,
+            current_depth: effective_depth,
             max_depth: parent_cap,
         })?;
     let parent_remaining = parent_cap.saturating_sub(child_depth);
@@ -382,6 +404,7 @@ pub fn attenuate_rights_for_profile(
         effective_read_only,
         can_spawn_further,
         remaining_spawn_depth,
+        DelegateDepthMode::DecrementHop,
         usize::from(MAX_SPAWN_DEPTH_CAP),
     );
 
@@ -446,11 +469,24 @@ fn attenuate_tools(
     (effective, stripped)
 }
 
+#[derive(Clone, Copy)]
+enum DelegateDepthMode {
+    DecrementHop,
+    PreserveNested,
+}
+
+#[derive(Clone, Copy)]
+enum DelegateDepthCheck {
+    StrictlyLess,
+    AtMost,
+}
+
 fn attenuate_capabilities(
     parent_caps: &[CapabilitySpec],
     read_only: bool,
     can_spawn_further: bool,
     remaining_spawn_depth: u8,
+    depth_mode: DelegateDepthMode,
     fuel: usize,
 ) -> Vec<CapabilitySpec> {
     let mut out = Vec::with_capacity(parent_caps.len());
@@ -478,7 +514,16 @@ fn attenuate_capabilities(
                 let Some(next_fuel) = fuel.checked_sub(1) else {
                     continue;
                 };
-                let next_max_depth = (*max_depth).min(remaining_spawn_depth);
+                let effective_max_depth = match depth_mode {
+                    DelegateDepthMode::DecrementHop => {
+                        let Some(after_hop) = max_depth.checked_sub(1) else {
+                            continue;
+                        };
+                        after_hop
+                    }
+                    DelegateDepthMode::PreserveNested => *max_depth,
+                };
+                let next_max_depth = effective_max_depth.min(remaining_spawn_depth);
                 if next_max_depth == 0 {
                     continue;
                 }
@@ -487,6 +532,7 @@ fn attenuate_capabilities(
                     read_only,
                     next_max_depth > 1,
                     next_max_depth.saturating_sub(1),
+                    DelegateDepthMode::PreserveNested,
                     next_fuel,
                 );
                 if !nested.is_empty() {
@@ -517,7 +563,12 @@ fn remove_mesh_cap(set: MeshCap, removed: MeshCap) -> MeshCap {
         .fold(MeshCap::NONE, MeshCap::union)
 }
 
-fn capability_subsumed_by(child: &CapabilitySpec, parent: &CapabilitySpec, fuel: usize) -> bool {
+fn capability_subsumed_by(
+    child: &CapabilitySpec,
+    parent: &CapabilitySpec,
+    depth_check: DelegateDepthCheck,
+    fuel: usize,
+) -> bool {
     match (child, parent) {
         (
             CapabilitySpec::Delegate {
@@ -529,15 +580,32 @@ fn capability_subsumed_by(child: &CapabilitySpec, parent: &CapabilitySpec, fuel:
                 max_depth: parent_depth,
             },
         ) => {
-            if *child_depth > *parent_depth {
+            if *child_depth == 0 {
                 return false;
+            }
+            match depth_check {
+                DelegateDepthCheck::StrictlyLess => {
+                    if *child_depth >= *parent_depth {
+                        return false;
+                    }
+                }
+                DelegateDepthCheck::AtMost => {
+                    if *child_depth > *parent_depth {
+                        return false;
+                    }
+                }
             }
             let Some(next_fuel) = fuel.checked_sub(1) else {
                 return false;
             };
             child_inner.iter().all(|inner_child| {
                 parent_inner.iter().any(|inner_parent| {
-                    capability_subsumed_by(inner_child, inner_parent, next_fuel)
+                    capability_subsumed_by(
+                        inner_child,
+                        inner_parent,
+                        DelegateDepthCheck::AtMost,
+                        next_fuel,
+                    )
                 })
             })
         }

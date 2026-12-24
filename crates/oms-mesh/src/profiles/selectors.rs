@@ -3,7 +3,10 @@
 use std::{fmt, str::FromStr};
 
 use oms_platform_fs_safe::glob_match;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, Visitor},
+};
 
 use crate::{
     address::{MemberId, printable},
@@ -90,7 +93,7 @@ impl AgentProfileName {
     }
 
     /// Construct from a statically verified bundled profile name literal.
-    pub(crate) fn from_bundled_literal(name: &'static str) -> Self {
+    pub(super) fn from_bundled_literal(name: &'static str) -> Self {
         Self(name.to_owned())
     }
 
@@ -140,8 +143,34 @@ impl<'de> Deserialize<'de> for AgentProfileName {
     where
         D: Deserializer<'de>,
     {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
+        struct NameVisitor;
+
+        impl Visitor<'_> for NameVisitor {
+            type Value = AgentProfileName;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    formatter,
+                    "a validated profile name of at most {MAX_PROFILE_NAME_BYTES} bytes"
+                )
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                AgentProfileName::parse(v).map_err(E::custom)
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                AgentProfileName::parse(&v).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(NameVisitor)
     }
 }
 
@@ -201,7 +230,7 @@ impl ToolName {
     }
 
     /// Construct from a statically verified bundled tool name literal.
-    pub(crate) fn from_bundled_literal(name: &'static str) -> Self {
+    pub(super) fn from_bundled_literal(name: &'static str) -> Self {
         Self(name.to_owned())
     }
 
@@ -236,8 +265,34 @@ impl<'de> Deserialize<'de> for ToolName {
     where
         D: Deserializer<'de>,
     {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
+        struct ToolNameVisitor;
+
+        impl Visitor<'_> for ToolNameVisitor {
+            type Value = ToolName;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    formatter,
+                    "a validated tool name of at most {MAX_SELECTOR_BYTES} bytes"
+                )
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                ToolName::parse(v).map_err(E::custom)
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                ToolName::parse(&v).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(ToolNameVisitor)
     }
 }
 
@@ -343,8 +398,34 @@ impl<'de> Deserialize<'de> for SkillSelector {
     where
         D: Deserializer<'de>,
     {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
+        struct SkillSelectorVisitor;
+
+        impl Visitor<'_> for SkillSelectorVisitor {
+            type Value = SkillSelector;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    formatter,
+                    "a validated skill selector of at most {MAX_SELECTOR_BYTES} bytes"
+                )
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                SkillSelector::parse(v).map_err(E::custom)
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                SkillSelector::parse(&v).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(SkillSelectorVisitor)
     }
 }
 
@@ -418,7 +499,33 @@ impl<'de> Deserialize<'de> for ModelOverride {
     where
         D: Deserializer<'de>,
     {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
+        struct ModelOverrideVisitor;
+
+        impl Visitor<'_> for ModelOverrideVisitor {
+            type Value = ModelOverride;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    formatter,
+                    "a validated model override of at most {MAX_MODEL_OVERRIDE_BYTES} bytes"
+                )
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                ModelOverride::parse(v).map_err(E::custom)
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                ModelOverride::parse(&v).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(ModelOverrideVisitor)
     }
 }

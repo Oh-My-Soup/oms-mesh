@@ -164,6 +164,9 @@ pub fn render_profile_markdown(profile: &AgentProfile) -> String {
     match &profile.allowed_spawn_targets {
         SpawnTargets::None => out.push_str("allowed_spawn_targets: none\n"),
         SpawnTargets::Any => out.push_str("allowed_spawn_targets: \"*\"\n"),
+        SpawnTargets::AllowOnly { targets } if targets.is_empty() => {
+            out.push_str("allowed_spawn_targets: none\n");
+        }
         SpawnTargets::AllowOnly { targets } => {
             out.push_str("allowed_spawn_targets:\n");
             for target in targets {

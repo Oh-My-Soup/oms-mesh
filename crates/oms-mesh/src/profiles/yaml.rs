@@ -20,7 +20,7 @@ pub(super) enum YamlValue {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct YamlScalar {
     pub(super) text: String,
-    pub(super) quoted: bool,
+    quoted: bool,
 }
 
 pub(super) fn parse_yaml_entries(

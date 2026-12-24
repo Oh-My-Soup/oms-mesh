@@ -191,6 +191,15 @@ pub fn check_non_escalation(
 /// (`<project>/.oms/agents/*.md`) tiers with deterministic precedence `Project > User > Bundled`
 /// and strict non-escalation for project overrides.
 pub fn discover_profiles(config: &DiscoveryConfig) -> Result<DiscoveryReport, ProfileError> {
+    Ok(discover_profiles_with_baselines(config).0)
+}
+
+/// Internal discovery helper that also returns the trusted `Bundled`/`User` baselines snapshot
+/// prior to overlaying lower-trust `Project` profiles so [`crate::profiles::AgentProfileRegistry`]
+/// can enforce non-escalation across subsequent `register()` calls.
+pub(super) fn discover_profiles_with_baselines(
+    config: &DiscoveryConfig,
+) -> (DiscoveryReport, BTreeMap<AgentProfileName, AgentProfile>) {
     let mut profiles: BTreeMap<AgentProfileName, AgentProfile> = bundled_profiles()
         .into_iter()
         .map(|profile| (profile.name.clone(), profile))
@@ -223,6 +232,8 @@ pub fn discover_profiles(config: &DiscoveryConfig) -> Result<DiscoveryReport, Pr
         }
     }
 
+    let trusted_baselines = profiles.clone();
+
     if let Some(project_root) = &config.project_root {
         let project_dir = project_root.join(".oms").join("agents");
         searched_dirs.insert(0, project_dir);
@@ -233,7 +244,7 @@ pub fn discover_profiles(config: &DiscoveryConfig) -> Result<DiscoveryReport, Pr
             &mut warnings,
         );
         for (file_name, profile) in project_loaded {
-            if let Some(baseline) = profiles.get(&profile.name) {
+            if let Some(baseline) = trusted_baselines.get(&profile.name) {
                 if let Err(reason) = check_non_escalation(&profile, baseline) {
                     push_warning(
                         &mut warnings,
@@ -260,11 +271,14 @@ pub fn discover_profiles(config: &DiscoveryConfig) -> Result<DiscoveryReport, Pr
         }
     }
 
-    Ok(DiscoveryReport {
-        profiles,
-        warnings,
-        searched_dirs,
-    })
+    (
+        DiscoveryReport {
+            profiles,
+            warnings,
+            searched_dirs,
+        },
+        trusted_baselines,
+    )
 }
 
 /// Safely discover and parse all regular `*.md` profile files directly inside `dir` using

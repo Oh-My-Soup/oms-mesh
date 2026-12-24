@@ -432,3 +432,310 @@ fn spawn_policy_enforces_recursion_depth_target_restrictions_and_blocks_cycles()
         })
     );
 }
+
+#[test]
+fn delegate_max_depth_decrements_every_spawn_hop_and_strips_when_exhausted() {
+    let root_handle = ResourceHandleId::new("workspace-root").unwrap();
+    let fs_read = CapabilitySpec::FsRead {
+        root_handle: root_handle.clone(),
+        subpath: None,
+        constraints: FsConstraints::default(),
+    };
+
+    let alpha = custom_profile(
+        "alpha",
+        false,
+        4,
+        SpawnTargets::Any,
+        ToolAllowlist::InheritParent,
+        AgentProfileSource::User,
+    );
+    let beta = custom_profile(
+        "beta",
+        false,
+        4,
+        SpawnTargets::Any,
+        ToolAllowlist::InheritParent,
+        AgentProfileSource::User,
+    );
+    let gamma = custom_profile(
+        "gamma",
+        false,
+        4,
+        SpawnTargets::Any,
+        ToolAllowlist::InheritParent,
+        AgentProfileSource::User,
+    );
+
+    // 1-hop Delegate { max_depth: 1 } under a deep root (max_spawn_depth = 5) is consumed by the
+    // root -> alpha hop and MUST be stripped from alpha, beta, and gamma.
+    let one_hop_root = ParentSpawnContext::root(
+        5,
+        false,
+        vec![
+            fs_read.clone(),
+            CapabilitySpec::Delegate {
+                delegatable: vec![fs_read.clone()],
+                max_depth: 1,
+            },
+        ],
+        tool_set(&["read", "task"]),
+    );
+
+    let alpha_one = attenuate_rights_for_profile(&one_hop_root, &alpha).unwrap();
+    assert!(alpha_one.is_strictly_within(&one_hop_root));
+    assert_eq!(alpha_one.depth, 1);
+    assert_eq!(alpha_one.remaining_spawn_depth, 4);
+    assert!(
+        !alpha_one
+            .capabilities
+            .iter()
+            .any(|cap| matches!(cap, CapabilitySpec::Delegate { .. })),
+        "Delegate with max_depth=1 must be stripped after the first spawn hop"
+    );
+
+    // Forging Delegate with child_depth == parent_depth (or max_depth == 0) fails is_strictly_within.
+    let mut forged_same_depth = alpha_one.clone();
+    forged_same_depth
+        .capabilities
+        .push(CapabilitySpec::Delegate {
+            delegatable: vec![fs_read.clone()],
+            max_depth: 1,
+        });
+    assert!(
+        !forged_same_depth.is_strictly_within(&one_hop_root),
+        "is_strictly_within must reject Delegate with child_depth == parent_depth"
+    );
+
+    let mut forged_zero_depth = alpha_one.clone();
+    forged_zero_depth
+        .capabilities
+        .push(CapabilitySpec::Delegate {
+            delegatable: vec![fs_read.clone()],
+            max_depth: 0,
+        });
+    assert!(
+        !forged_zero_depth.is_strictly_within(&one_hop_root),
+        "is_strictly_within must reject Delegate with max_depth == 0"
+    );
+
+    let beta_one = attenuate_rights_for_profile(&alpha_one.to_child_context(), &beta).unwrap();
+    assert!(beta_one.is_strictly_within(&alpha_one.to_child_context()));
+    assert!(
+        !beta_one
+            .capabilities
+            .iter()
+            .any(|cap| matches!(cap, CapabilitySpec::Delegate { .. }))
+    );
+
+    let gamma_one = attenuate_rights_for_profile(&beta_one.to_child_context(), &gamma).unwrap();
+    assert!(gamma_one.is_strictly_within(&beta_one.to_child_context()));
+    assert!(
+        !gamma_one
+            .capabilities
+            .iter()
+            .any(|cap| matches!(cap, CapabilitySpec::Delegate { .. }))
+    );
+
+    // 2-hop Delegate { max_depth: 2 } drops 2 -> 1 at alpha, then is stripped at beta and gamma.
+    let two_hop_root = ParentSpawnContext::root(
+        5,
+        false,
+        vec![
+            fs_read.clone(),
+            CapabilitySpec::Delegate {
+                delegatable: vec![fs_read.clone()],
+                max_depth: 2,
+            },
+        ],
+        tool_set(&["read", "task"]),
+    );
+
+    let alpha_two = attenuate_rights_for_profile(&two_hop_root, &alpha).unwrap();
+    assert!(alpha_two.is_strictly_within(&two_hop_root));
+    let alpha_delegate_depth = alpha_two
+        .capabilities
+        .iter()
+        .find_map(|cap| match cap {
+            CapabilitySpec::Delegate { max_depth, .. } => Some(*max_depth),
+            _ => None,
+        })
+        .expect("alpha must retain Delegate decremented from max_depth=2 to max_depth=1");
+    assert_eq!(alpha_delegate_depth, 1);
+
+    let mut tampered_alpha = alpha_two.clone();
+    tampered_alpha.capabilities = vec![
+        fs_read.clone(),
+        CapabilitySpec::Delegate {
+            delegatable: vec![fs_read.clone()],
+            max_depth: 2,
+        },
+    ];
+    assert!(
+        !tampered_alpha.is_strictly_within(&two_hop_root),
+        "is_strictly_within must reject undecremented Delegate max_depth=2 under parent max_depth=2"
+    );
+
+    let alpha_two_ctx = alpha_two.to_child_context();
+    let beta_two = attenuate_rights_for_profile(&alpha_two_ctx, &beta).unwrap();
+    assert!(beta_two.is_strictly_within(&alpha_two_ctx));
+    assert_eq!(beta_two.depth, 2);
+    assert_eq!(beta_two.remaining_spawn_depth, 3);
+    assert!(
+        !beta_two
+            .capabilities
+            .iter()
+            .any(|cap| matches!(cap, CapabilitySpec::Delegate { .. })),
+        "Delegate decremented to max_depth=1 at alpha must be stripped at beta"
+    );
+
+    let beta_two_ctx = beta_two.to_child_context();
+    let gamma_two = attenuate_rights_for_profile(&beta_two_ctx, &gamma).unwrap();
+    assert!(gamma_two.is_strictly_within(&beta_two_ctx));
+    assert!(
+        !gamma_two
+            .capabilities
+            .iter()
+            .any(|cap| matches!(cap, CapabilitySpec::Delegate { .. }))
+    );
+
+    // Nested Delegate keeps inner depth bounded while outer depth strictly decrements each hop.
+    let nested_root = ParentSpawnContext::root(
+        5,
+        false,
+        vec![CapabilitySpec::Delegate {
+            delegatable: vec![CapabilitySpec::Delegate {
+                delegatable: vec![fs_read],
+                max_depth: 1,
+            }],
+            max_depth: 3,
+        }],
+        tool_set(&["read", "task"]),
+    );
+    let alpha_nested = attenuate_rights_for_profile(&nested_root, &alpha).unwrap();
+    assert!(alpha_nested.is_strictly_within(&nested_root));
+    assert_eq!(
+        alpha_nested.capabilities,
+        vec![CapabilitySpec::Delegate {
+            delegatable: vec![CapabilitySpec::Delegate {
+                delegatable: vec![CapabilitySpec::FsRead {
+                    root_handle,
+                    subpath: None,
+                    constraints: FsConstraints::default(),
+                }],
+                max_depth: 1,
+            }],
+            max_depth: 2,
+        }]
+    );
+    let beta_nested =
+        attenuate_rights_for_profile(&alpha_nested.to_child_context(), &beta).unwrap();
+    assert!(beta_nested.is_strictly_within(&alpha_nested.to_child_context()));
+    assert!(
+        beta_nested.capabilities.is_empty(),
+        "outer Delegate dropping to max_depth=1 cannot carry a nested Delegate and is stripped"
+    );
+}
+
+#[test]
+fn empty_tool_allowlist_without_read_only_field_attenuates_to_read_only_under_mutable_parent() {
+    let mutable_parent = ParentSpawnContext::root(
+        2,
+        false,
+        full_capabilities(),
+        tool_set(&["read", "write", "shell", "task"]),
+    );
+
+    for (name, tools_line) in [
+        ("zero-flow", "tools: []"),
+        ("zero-none", "tools: none"),
+        ("zero-empty", "tools:"),
+    ] {
+        let doc = format!(
+            "---\nname: {name}\ndescription: Zero-tool specialist\n{tools_line}\n---\nReason without tools.\n"
+        );
+        let profile = parse_profile_markdown(&doc, AgentProfileSource::Project).unwrap();
+        assert!(
+            profile.read_only,
+            "`{tools_line}` without explicit read_only must infer read_only=true"
+        );
+
+        let rights = attenuate_rights_for_profile(&mutable_parent, &profile).unwrap();
+        assert!(rights.is_strictly_within(&mutable_parent));
+        assert!(rights.read_only);
+        assert!(rights.tools.is_empty());
+        assert!(!rights.mesh_caps.contains(MeshCap::INVOKE_TOOL));
+        assert!(!rights.mesh_caps.contains(MeshCap::ADMIN_POLICY));
+        assert!(!rights.mesh_caps.contains(MeshCap::EXPOSE_SERVICE));
+        assert!(!rights.mesh_caps.contains(MeshCap::ROUTE_RELAY));
+        assert!(rights.capabilities.iter().all(is_read_only_capability));
+        assert!(!rights.capabilities.iter().any(|cap| matches!(
+            cap,
+            CapabilitySpec::FsWrite { .. }
+                | CapabilitySpec::ProcessSpawn { .. }
+                | CapabilitySpec::NetworkConnect { .. }
+                | CapabilitySpec::SecretUse { .. }
+                | CapabilitySpec::SessionAppend { .. }
+        )));
+    }
+}
+
+#[test]
+fn spawn_depth_enforcement_clamps_against_effective_ancestor_chain_length() {
+    let cap = oms_mesh::profiles::MAX_SPAWN_DEPTH_CAP;
+    let sixteen_ancestors: Vec<AgentProfileName> = (0..usize::from(cap))
+        .map(|idx| profile_name(&format!("ancestor-{idx}")))
+        .collect();
+    let candidate = custom_profile(
+        "next-child",
+        true,
+        4,
+        SpawnTargets::Any,
+        ToolAllowlist::InheritParent,
+        AgentProfileSource::User,
+    );
+
+    // Caller supplies current_depth = 0 alongside 16 ancestors: effective_depth = 16 >= 16 MUST
+    // deny spawning instead of producing a 17-ancestor chain.
+    let mut sixteen_parent = ParentSpawnContext::root(cap, false, Vec::new(), tool_set(&["read"]));
+    sixteen_parent.current_depth = 0;
+    sixteen_parent.ancestor_profiles = sixteen_ancestors;
+    assert_eq!(
+        attenuate_rights_for_profile(&sixteen_parent, &candidate),
+        Err(SpawnDenial::MaxDepthExceeded {
+            current_depth: cap,
+            max_depth: cap,
+        })
+    );
+
+    // Caller supplies current_depth = 0 alongside 15 ancestors: one spawn is allowed, producing
+    // depth = 16, 16 ancestors, remaining_spawn_depth = 0, and no further spawn authority.
+    let fifteen_ancestors: Vec<AgentProfileName> = (0..usize::from(cap - 1))
+        .map(|idx| profile_name(&format!("ancestor-{idx}")))
+        .collect();
+    let mut fifteen_parent = ParentSpawnContext::root(cap, false, Vec::new(), tool_set(&["read"]));
+    fifteen_parent.current_depth = 0;
+    fifteen_parent.ancestor_profiles = fifteen_ancestors;
+    let leaf_rights = attenuate_rights_for_profile(&fifteen_parent, &candidate).unwrap();
+    assert!(leaf_rights.is_strictly_within(&fifteen_parent));
+    assert_eq!(leaf_rights.depth, cap);
+    assert_eq!(leaf_rights.ancestor_profiles.len(), usize::from(cap));
+    assert_eq!(leaf_rights.remaining_spawn_depth, 0);
+    assert_eq!(leaf_rights.allowed_spawn_targets, SpawnTargets::None);
+    assert!(!leaf_rights.mesh_caps.contains(MeshCap::SPAWN_WORKER));
+
+    // Even if a caller supplies current_depth = 0 with 5 ancestors under max_spawn_depth = 5,
+    // effective_depth = 5 >= 5 blocks the spawn.
+    let mut five_parent = ParentSpawnContext::root(5, false, Vec::new(), tool_set(&["read"]));
+    five_parent.current_depth = 0;
+    five_parent.ancestor_profiles = (0..5)
+        .map(|idx| profile_name(&format!("hop-{idx}")))
+        .collect();
+    assert_eq!(
+        attenuate_rights_for_profile(&five_parent, &candidate),
+        Err(SpawnDenial::MaxDepthExceeded {
+            current_depth: 5,
+            max_depth: 5,
+        })
+    );
+}
