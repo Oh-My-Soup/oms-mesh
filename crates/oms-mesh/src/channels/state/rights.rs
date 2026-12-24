@@ -6,7 +6,7 @@ use super::{BusState, LocalMember, MemberCredential, MemberKey};
 use crate::{
     address::{ChannelName, MemberAddress, MemberId, NodeName},
     caps::MeshCap,
-    channels::{BusMessage, Destination},
+    channels::{BusMessage, Destination, message::same_name},
     error::MeshError,
     identity::{MeshIdentity, NodeId, PublicKey},
     policy::{Access, SharedPolicy, Target},
@@ -30,7 +30,10 @@ impl MemberAuthority {
         let mut delegators = Vec::with_capacity(self.local_ancestors.len().saturating_add(1));
         delegators.push(actor.clone());
         for ancestor in &self.local_ancestors {
-            if !delegators.contains(ancestor) {
+            if !delegators
+                .iter()
+                .any(|existing| same_name(existing, ancestor))
+            {
                 delegators.push(ancestor.clone());
             }
         }
@@ -219,11 +222,11 @@ impl BusState {
         Ok(())
     }
 
-    fn capable(
+    fn capable_member(
         &self,
         id: &MemberId,
         caps: MeshCap,
-    ) -> Result<Option<&Arc<OwnCredential>>, MeshError> {
+    ) -> Result<(&LocalMember, Option<&Arc<OwnCredential>>), MeshError> {
         let member = self
             .members
             .get(id)
@@ -238,7 +241,15 @@ impl BusState {
                 capability: caps.to_string(),
             });
         }
-        Ok(live.credential.as_ref())
+        Ok((member, live.credential.as_ref()))
+    }
+
+    fn capable(
+        &self,
+        id: &MemberId,
+        caps: MeshCap,
+    ) -> Result<Option<&Arc<OwnCredential>>, MeshError> {
+        self.capable_member(id, caps).map(|(_, own)| own)
     }
 
     /// Fails unless a member may use these capabilities on a target.
@@ -255,9 +266,8 @@ impl BusState {
         caps: MeshCap,
         now_ms: u64,
     ) -> Result<(), MeshError> {
-        let own = self.capable(id, caps)?;
-        let ancestors = self.local_ancestors(id);
-        self.check_not_denied(id, &ancestors, target, caps)?;
+        let (member, own) = self.capable_member(id, caps)?;
+        self.check_not_denied(id, &member.ancestry.local_ancestors, target, caps)?;
         match own {
             Some(own) => self.authorize(id, own, target, caps, now_ms),
             None => Ok(()),
@@ -292,10 +302,9 @@ impl BusState {
         now_ms: u64,
     ) -> Result<(), MeshError> {
         let target = Target::Channel(channel.clone());
-        let ancestors = super::local_ancestors_of(&member.controllers);
         self.check_not_denied(
             &member.record.member_id,
-            &ancestors,
+            &member.ancestry.local_ancestors,
             &target,
             MeshCap::SEND_A2A,
         )?;
@@ -352,13 +361,22 @@ impl BusState {
         }
     }
 
-    /// Fails if a member has a credential of its own that is out of date or revoked.
+    /// Fails unless a member runs, and if it has a credential of its own, that credential is not
+    /// out of date or revoked.
     pub(in crate::channels) fn check_credential(
         &self,
         id: &MemberId,
         now_ms: u64,
     ) -> Result<(), MeshError> {
-        match (self.credential(id), &self.policy) {
+        let member = self
+            .members
+            .get(id)
+            .ok_or_else(|| MeshError::not_found("member", id))?;
+        let live = member
+            .live
+            .as_ref()
+            .ok_or_else(|| MeshError::NotRunning(id.to_string()))?;
+        match (&live.credential, &self.policy) {
             (Some(own), Some(policy)) => lock(policy).check_credential(&own.verified, now_ms),
             (Some(_), None) => Err(MeshError::NotConnected),
             (None, _) => Ok(()),
@@ -367,19 +385,22 @@ impl BusState {
 
     /// Whether `viewer` may know that `member` exists.
     ///
-    /// Regular members inherit the node's own view (whose remote roster is already filtered by the
-    /// router). Members with a credential of their own only see themselves and members they may
-    /// `DISCOVER`.
+    /// Every live member sees itself and any member it is permitted to `DISCOVER` under its
+    /// capabilities, policy deny rules (including its local spawn ancestors), and own credential.
     pub(in crate::channels) fn can_discover(
         &self,
         viewer: &MemberId,
         member: &MemberAddress,
         now_ms: u64,
     ) -> bool {
-        if member.node == self.node && member.member == *viewer {
-            return true;
+        let is_live = self
+            .members
+            .get(viewer)
+            .is_some_and(|local| local.live.is_some());
+        if !is_live {
+            return false;
         }
-        if self.credential(viewer).is_none() {
+        if member.node == self.node && member.member == *viewer {
             return true;
         }
         self.check(
@@ -391,10 +412,17 @@ impl BusState {
         .is_ok()
     }
 
-    /// Whether `viewer` may know that another node exists (it can `DISCOVER` at least one member
-    /// there, matching [`Self::visible_nodes`]).
+    /// Whether `viewer` may know that another node exists (it is live and can `DISCOVER` at least
+    /// one member there, matching [`Self::visible_nodes`]).
     pub(super) fn can_discover_node(&self, viewer: &MemberId, node: NodeId, now_ms: u64) -> bool {
-        if node == self.node || self.credential(viewer).is_none() {
+        let is_live = self
+            .members
+            .get(viewer)
+            .is_some_and(|local| local.live.is_some());
+        if !is_live {
+            return false;
+        }
+        if node == self.node {
             return true;
         }
         self.remote.get(&node).is_some_and(|remote| {
@@ -411,12 +439,16 @@ impl BusState {
         viewer: &MemberId,
         now_ms: u64,
     ) -> Vec<MemberRecord> {
-        let own = MemberAddress::new(self.node, viewer.clone());
-        let may = |target: Target, caps| self.check(viewer, &target, caps, now_ms).is_ok();
-        let knows = |member: &MemberAddress| {
-            *member == own || may(Target::Member(member.clone()), MeshCap::DISCOVER)
+        let knows = |member: &MemberAddress| self.can_discover(viewer, member, now_ms);
+        let uses = |channel: &ChannelName| {
+            self.check(
+                viewer,
+                &Target::Channel(channel.clone()),
+                MeshCap::SEND_A2A,
+                now_ms,
+            )
+            .is_ok()
         };
-        let uses = |channel: &ChannelName| may(Target::Channel(channel.clone()), MeshCap::SEND_A2A);
         self.all_records()
             .filter(|record| knows(&record.address()))
             .map(|record| record.shown_to(knows, uses))
@@ -430,18 +462,16 @@ impl BusState {
         viewer: &MemberId,
         now_ms: u64,
     ) -> Result<Vec<(NodeId, NodeName, usize)>, MeshError> {
-        let own = self.capable(viewer, MeshCap::DISCOVER)?;
+        self.capable(viewer, MeshCap::DISCOVER)?;
+        let members = self.visible_members(viewer, now_ms);
         let mut nodes = self.nodes();
-        if own.is_some() {
-            let members = self.visible_members(viewer, now_ms);
-            nodes.retain_mut(|(node, _, count)| {
-                *count = members
-                    .iter()
-                    .filter(|record| record.node_id == *node)
-                    .count();
-                *count > 0
-            });
-        }
+        nodes.retain_mut(|(node, _, count)| {
+            *count = members
+                .iter()
+                .filter(|record| record.node_id == *node)
+                .count();
+            *count > 0
+        });
         Ok(nodes)
     }
 

@@ -17,7 +17,7 @@ use oms_mesh::{
     joined::{JoinConfig, JoinedMesh},
     node::{ServiceCall, ServiceHandler},
     one::{MeshOne, MeshOneConfig},
-    policy::TargetPattern,
+    policy::{PolicyRule, SubjectPattern, TargetPattern},
     protocol::ServiceResponse,
     token::{Attenuation, MeshToken},
 };
@@ -689,4 +689,198 @@ async fn a_guest_cannot_probe_hidden_nodes_or_members_through_resolution_mention
     let receipt = run(desktop, guest, "post lab/Lead hello").await.unwrap();
     assert!(!receipt.text.contains("not found"), "{}", receipt.text);
     drop((anchor, secret, server, butler));
+}
+
+/// Ended/unknown guests, regular members lacking `discover`, and regular members (plus their local
+/// children) denied `discover` must all fail closed across resolution, mentions, `peers`, and
+/// `wait`.
+#[tokio::test]
+async fn ended_guests_and_members_without_discover_cannot_probe_hidden_targets() {
+    use std::time::Duration;
+
+    use oms_mesh::channels::WaitRequest;
+
+    let visit = Visit::begin().await;
+    let Visit {
+        home,
+        desktop,
+        guest,
+        mut workers,
+        ..
+    } = visit;
+    let butler = agent(desktop.bus(), "Butler");
+    let server = join_as_peer(&home, "server").await;
+    let anchor = agent(server.bus(), "Anchor");
+    sees(desktop.bus(), anchor.address()).await;
+
+    let server_hex = server.node().node().to_hex();
+    let dummy_key = MeshIdentity::generate().unwrap().node_id();
+    butler.begin_turn().unwrap();
+    anchor.begin_turn().unwrap();
+
+    // 1. Ended guest and unknown member fail closed without leaking `only server/Anchor` or
+    // distinguishing hidden local members / hidden remote nodes.
+    let ended_id = guest.id().clone();
+    drop(guest);
+    for cmd in [
+        "wait Anchor".to_owned(),
+        "wait Butler".to_owned(),
+        "wait NonExistent".to_owned(),
+        format!("token delegate {dummy_key} --caps send-a2a --scope agent://server/*"),
+        format!("token delegate {dummy_key} --caps send-a2a --scope agent://missing/*"),
+    ] {
+        let err = desktop
+            .node()
+            .execute(&ended_id, MeshCommand::parse(&cmd).unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MeshError::NotRunning(_)),
+            "ended guest {cmd} should fail NotRunning: {err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            !text.contains("server") && !text.contains("only") && !text.contains(&server_hex),
+            "ended guest {cmd} leaked hidden info: {text}"
+        );
+    }
+    let ghost_err = desktop
+        .node()
+        .execute(&id("Ghost"), MeshCommand::parse("wait Anchor").unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(ghost_err, MeshError::NotFound { what: "member", .. }),
+        "unknown member should fail NotFound: {ghost_err:?}"
+    );
+    assert!(
+        !ghost_err.to_string().contains("server") && !ghost_err.to_string().contains("only"),
+        "unknown member leaked hidden remote member: {ghost_err}"
+    );
+
+    // 2. Live regular member lacking MeshCap::DISCOVER fails closed everywhere.
+    let blind = desktop
+        .bus()
+        .register(MemberSpec {
+            capabilities: MeshCap::SEND_A2A,
+            ..MemberSpec::worker(id("Blind"), "worker".parse().unwrap())
+        })
+        .unwrap();
+    blind.begin_turn().unwrap();
+
+    let err_anchor = run(&desktop, &blind, "wait Anchor").await.unwrap_err();
+    assert_eq!(err_anchor.code(), ErrorCode::NotFound, "{err_anchor}");
+    assert!(
+        !err_anchor.to_string().contains("server") && !err_anchor.to_string().contains("only"),
+        "member without DISCOVER leaked remote hint: {err_anchor}"
+    );
+    let err_butler = run(&desktop, &blind, "wait Butler").await.unwrap_err();
+    assert_eq!(err_butler.code(), ErrorCode::NotFound, "{err_butler}");
+    let err_node = run(&desktop, &blind, "wait server/Anchor")
+        .await
+        .unwrap_err();
+    assert_eq!(err_node.code(), ErrorCode::NotFound, "{err_node}");
+    assert!(!err_node.to_string().contains(&server_hex), "{err_node}");
+
+    let err_direct = blind
+        .wait(WaitRequest::for_member(
+            butler.address().clone(),
+            Duration::from_millis(50),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err_direct.code(), ErrorCode::NotFound, "{err_direct}");
+    let err_anyone = blind
+        .wait(WaitRequest::for_anyone(Duration::from_millis(50)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_anyone, MeshError::NoRunnablePeer),
+        "hidden working peers leaked to member without DISCOVER: {err_anyone:?}"
+    );
+    let err_peers = run(&desktop, &blind, "peers").await.unwrap_err();
+    assert!(
+        matches!(err_peers, MeshError::MissingCapability { .. }),
+        "{err_peers:?}"
+    );
+    let receipt = blind
+        .send(to("#main", "ping @Butler @Anchor @server/Anchor"))
+        .await
+        .unwrap();
+    for hidden in ["agent://Butler", "agent://Anchor", "agent://server/Anchor"] {
+        assert!(
+            receipt.unreached.iter().any(|entry| entry == hidden),
+            "member without DISCOVER resolved mention {hidden}: {:?}",
+            receipt.unreached
+        );
+    }
+
+    // 3. Live regular member WITH DISCOVER denied `discover` on `server/*` and `desktop/Butler`,
+    // plus its local child, must also have those targets hidden across peers, waits, and mentions.
+    let filtered = agent(desktop.bus(), "Filtered");
+    run(&desktop, &filtered, "add FilteredChild --caps all work")
+        .await
+        .unwrap();
+    let child = soon("filtered child", workers.recv()).await.unwrap();
+    next_turn(&child).await;
+
+    for target in [
+        TargetPattern::members_of(server.node().node()),
+        TargetPattern::Exact(oms_mesh::policy::Target::Member(butler.address().clone())),
+    ] {
+        control_plane(&home)
+            .add_rule(PolicyRule::deny(
+                SubjectPattern::Member(filtered.address().clone()),
+                target,
+                MeshCap::DISCOVER,
+            ))
+            .await
+            .unwrap();
+    }
+    know_the_policy(&home, &[&desktop]).await;
+
+    for member in [&filtered, &child] {
+        let peers = run(&desktop, member, "peers").await.unwrap().text;
+        assert!(
+            peers.contains("lab") && !peers.contains("server"),
+            "{} saw denied node in peers: {peers}",
+            member.id()
+        );
+        let err_anchor = run(&desktop, member, "wait Anchor").await.unwrap_err();
+        assert_eq!(err_anchor.code(), ErrorCode::NotFound, "{err_anchor}");
+        assert!(
+            !err_anchor.to_string().contains("server") && !err_anchor.to_string().contains("only"),
+            "{} leaked denied remote hint: {err_anchor}",
+            member.id()
+        );
+        let err_node = run(&desktop, member, "wait server/Anchor")
+            .await
+            .unwrap_err();
+        assert_eq!(err_node.code(), ErrorCode::NotFound, "{err_node}");
+        assert!(!err_node.to_string().contains(&server_hex), "{err_node}");
+        let err_butler = run(&desktop, member, "wait Butler").await.unwrap_err();
+        assert_eq!(err_butler.code(), ErrorCode::NotFound, "{err_butler}");
+        let err_direct = member
+            .wait(WaitRequest::for_member(
+                butler.address().clone(),
+                Duration::from_millis(50),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err_direct.code(), ErrorCode::NotFound, "{err_direct}");
+        let receipt = member
+            .send(to("#main", "ping @Butler @server/Anchor"))
+            .await
+            .unwrap();
+        for hidden in ["agent://Butler", "agent://server/Anchor"] {
+            assert!(
+                receipt.unreached.iter().any(|entry| entry == hidden),
+                "{} resolved denied mention {hidden}: {:?}",
+                member.id(),
+                receipt.unreached
+            );
+        }
+    }
+
+    drop((child, filtered, blind, anchor, server, butler));
 }

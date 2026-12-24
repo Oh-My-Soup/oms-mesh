@@ -24,8 +24,8 @@ use crate::{
     identity::NodeId,
     policy::SharedPolicy,
     protocol::{
-        ChannelEvent, CycleEntry, DirectMessage, EnvelopeBody, EnvelopeTarget, MessageFlags,
-        ReplyBody, RosterSync, SpawnWorker, WaitRefusal,
+        ChannelEvent, DirectMessage, EnvelopeBody, EnvelopeTarget, MessageFlags, ReplyBody,
+        RosterSync, SpawnWorker, WaitRefusal,
     },
     roster::{ChannelRecord, MemberRecord},
     runtime::lock,
@@ -238,24 +238,7 @@ impl ChannelBus {
             if !is_current {
                 return;
             }
-            let refusal = match refusal {
-                WaitRefusal::Cycle(entries) if state.credential(member).is_some() => {
-                    WaitRefusal::Cycle(
-                        entries
-                            .into_iter()
-                            .map(|entry| match entry {
-                                CycleEntry::Member(address)
-                                    if !state.can_discover(member, &address, now_ms) =>
-                                {
-                                    CycleEntry::Hidden
-                                }
-                                shown => shown,
-                            })
-                            .collect(),
-                    )
-                }
-                other => other,
-            };
+            let refusal = state.sanitize_wait_refusal(member, refusal, now_ms);
             state.refuse_wait(member, refusal.into(), now_ms);
         });
     }

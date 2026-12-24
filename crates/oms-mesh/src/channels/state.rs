@@ -166,20 +166,23 @@ impl Live {
     }
 }
 
-/// One link in a worker's immutable ownership ancestry captured at registration time.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Controller {
-    /// A specific live generation of a member on this node.
-    Local(MemberKey),
-    /// A member of another node.
-    Remote(MemberAddress),
+/// Immutable ownership and policy ancestry captured when a member is registered.
+#[derive(Debug, Default)]
+struct Ancestry {
+    /// Live generations of local ancestors that may steer or end this worker.
+    local_controllers: Vec<MemberKey>,
+    /// Distinct local member names in the spawn chain, kept even after those generations end so
+    /// per-member deny rules and delegation stamping stay intact without truncation.
+    local_ancestors: Vec<MemberId>,
+    /// The remote member that started this local spawn chain, if any.
+    remote_controller: Option<MemberAddress>,
 }
 
 #[derive(Debug)]
 struct LocalMember {
     record: MemberRecord,
     live: Option<Live>,
-    controllers: Vec<Controller>,
+    ancestry: Ancestry,
 }
 
 /// What this node knows about another one.
@@ -322,9 +325,8 @@ impl BusState {
                 limit: MAX_MEMBERS_PER_NODE,
             });
         }
-        let controllers = self.controllers_for(spec.spawned_by.as_ref());
-        let local_ancestors = local_ancestors_of(&controllers);
-        if local_ancestors.len() >= MAX_DELEGATORS_PER_HOP {
+        let ancestry = self.ancestry_for(spec.spawned_by.as_ref());
+        if ancestry.local_ancestors.len() >= MAX_DELEGATORS_PER_HOP {
             return Err(MeshError::LimitReached {
                 what: "nested local workers",
                 limit: MAX_DELEGATORS_PER_HOP,
@@ -332,7 +334,12 @@ impl BusState {
         }
         let may_use = |channel: &ChannelName| {
             let target = Target::Channel(channel.clone());
-            self.check_not_denied(&spec.id, &local_ancestors, &target, MeshCap::SEND_A2A)?;
+            self.check_not_denied(
+                &spec.id,
+                &ancestry.local_ancestors,
+                &target,
+                MeshCap::SEND_A2A,
+            )?;
             match &credential {
                 Some(own) => self.authorize(&spec.id, own, &target, MeshCap::SEND_A2A, now_ms),
                 None => Ok(()),
@@ -388,43 +395,69 @@ impl BusState {
             LocalMember {
                 record,
                 live: Some(live),
-                controllers,
+                ancestry,
             },
         );
         self.note_change(&id);
         Ok(MemberKey { id, generation })
     }
 
-    /// Captures the immutable ownership ancestry of a newly registered member while its local
-    /// spawner is live, so later name reuse or eviction cannot hijack or break control.
-    fn controllers_for(&self, spawned_by: Option<&MemberAddress>) -> Vec<Controller> {
+    /// Captures the immutable ownership and policy ancestry of a newly registered member while its
+    /// local spawner is live, so later name reuse, eviction, or deep alternating respawns cannot
+    /// hijack control or silently truncate ancestors.
+    fn ancestry_for(&self, spawned_by: Option<&MemberAddress>) -> Ancestry {
         let Some(spawner) = spawned_by else {
-            return Vec::new();
+            return Ancestry::default();
         };
         if spawner.node != self.node {
-            return vec![Controller::Remote(spawner.clone())];
+            return Ancestry {
+                remote_controller: Some(spawner.clone()),
+                ..Ancestry::default()
+            };
         }
         let Some(parent) = self.members.get(&spawner.member) else {
-            return Vec::new();
+            return Ancestry::default();
         };
         let Some(live) = &parent.live else {
-            return Vec::new();
+            return Ancestry::default();
         };
-        let mut controllers = Vec::with_capacity(parent.controllers.len().saturating_add(1));
-        controllers.push(Controller::Local(MemberKey {
+        let parent_key = MemberKey {
             id: spawner.member.clone(),
             generation: live.generation,
-        }));
-        let limit = MAX_MEMBERS_PER_NODE.saturating_add(1);
-        for ancestor in &parent.controllers {
-            if controllers.len() >= limit {
-                break;
-            }
-            if !controllers.contains(ancestor) {
-                controllers.push(ancestor.clone());
+        };
+        // Only live generations can steer or kill this worker later, and at most
+        // `MAX_MEMBERS_PER_NODE` members can be live at once, so pruning ended generations keeps
+        // `local_controllers` bounded without ever dropping a live controller.
+        let mut local_controllers = Vec::with_capacity(
+            parent
+                .ancestry
+                .local_controllers
+                .len()
+                .saturating_add(1)
+                .min(MAX_MEMBERS_PER_NODE),
+        );
+        local_controllers.push(parent_key);
+        for key in &parent.ancestry.local_controllers {
+            if self.is_current(key) && !local_controllers.contains(key) {
+                local_controllers.push(key.clone());
             }
         }
-        controllers
+        let mut local_ancestors =
+            Vec::with_capacity(parent.ancestry.local_ancestors.len().saturating_add(1));
+        local_ancestors.push(spawner.member.clone());
+        for ancestor in &parent.ancestry.local_ancestors {
+            if !local_ancestors
+                .iter()
+                .any(|existing| same_name(existing, ancestor))
+            {
+                local_ancestors.push(ancestor.clone());
+            }
+        }
+        Ancestry {
+            local_controllers,
+            local_ancestors,
+            remote_controller: parent.ancestry.remote_controller.clone(),
+        }
     }
 
     fn forget_oldest_ended(&mut self) -> bool {
@@ -625,19 +658,15 @@ impl BusState {
     pub(super) fn local_ancestors(&self, id: &MemberId) -> Vec<MemberId> {
         self.members
             .get(id)
-            .map_or_else(Vec::new, |member| local_ancestors_of(&member.controllers))
+            .map_or_else(Vec::new, |member| member.ancestry.local_ancestors.clone())
     }
 
     /// Whether a live member of this node may steer and end `id`, because this exact generation
     /// started `id` directly or through other workers here.
     pub(super) fn is_controlled_by_local(&self, id: &MemberId, actor: &MemberKey) -> bool {
-        let Some(member) = self.members.get(id) else {
-            return false;
-        };
-        member
-            .controllers
-            .iter()
-            .any(|controller| matches!(controller, Controller::Local(key) if key == actor))
+        self.members
+            .get(id)
+            .is_some_and(|member| member.ancestry.local_controllers.contains(actor))
     }
 
     /// Whether a member of another node may steer and end `id`: if it has started the member,
@@ -645,18 +674,10 @@ impl BusState {
     /// workers that their node started here.
     pub(super) fn is_controlled_by(&self, id: &MemberId, actor: &MemberAddress) -> bool {
         let leads = [MemberId::main(), MemberId::operator()].contains(&actor.member);
-        let Some(member) = self.members.get(id) else {
-            return false;
-        };
-        member
-            .controllers
-            .iter()
-            .any(|controller| match controller {
-                Controller::Remote(address) => {
-                    address == actor || (leads && address.node == actor.node)
-                }
-                Controller::Local(_) => false,
-            })
+        self.members
+            .get(id)
+            .and_then(|member| member.ancestry.remote_controller.as_ref())
+            .is_some_and(|address| address == actor || (leads && address.node == actor.node))
     }
 
     pub(super) fn take_unread(&mut self, id: &MemberId) -> Result<Unread, MeshError> {
@@ -1034,19 +1055,6 @@ impl BusState {
             None => format!("{}…/{}", address.node.short(), address.member),
         }
     }
-}
-
-/// Distinct members of this node in an immutable controller chain.
-fn local_ancestors_of(controllers: &[Controller]) -> Vec<MemberId> {
-    let mut ancestors = Vec::new();
-    for controller in controllers {
-        if let Controller::Local(key) = controller {
-            if !ancestors.contains(&key.id) {
-                ancestors.push(key.id.clone());
-            }
-        }
-    }
-    ancestors
 }
 
 /// Finds the member with a name. One that has ended counts only if its name was not used again.

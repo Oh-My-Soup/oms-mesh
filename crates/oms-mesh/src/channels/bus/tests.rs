@@ -524,3 +524,407 @@ async fn an_ended_guest_never_relays_with_host_credential_during_finish_turn_or_
         "dropped guest relayed reply to forbidden server/Anchor: {entries:?}"
     );
 }
+
+#[tokio::test]
+async fn alternating_local_respawns_past_node_capacity_preserve_ancestry_and_remote_control() {
+    use crate::policy::{
+        NumberedRule, PolicyRule, PolicySnapshot, PolicyView, SignedPolicy, SubjectPattern,
+        TargetPattern,
+    };
+
+    let control_plane = MeshIdentity::from_secret_bytes(&[11; 32]);
+    let local_node = node(1);
+    let remote_lead = MemberAddress::new(node(2), "Lead".parse().unwrap());
+    let secret_channel: ChannelName = "#secret".parse().unwrap();
+
+    let bus = open(None).await;
+    let mut policy = PolicyView::new(control_plane.public_key());
+    let snapshot = PolicySnapshot {
+        revision: 1,
+        policy_epoch: 1,
+        revocation_epoch: 1,
+        rules: vec![
+            NumberedRule {
+                id: 1,
+                rule: PolicyRule::allow(SubjectPattern::Any, TargetPattern::Any, MeshCap::ALL),
+            },
+            NumberedRule {
+                id: 2,
+                rule: PolicyRule::deny(
+                    SubjectPattern::Member(MemberAddress::new(
+                        local_node,
+                        "Muted".parse().unwrap(),
+                    )),
+                    TargetPattern::Exact(Target::Channel(secret_channel.clone())),
+                    MeshCap::SEND_A2A,
+                ),
+            },
+        ],
+        revocations: Vec::new(),
+    };
+    policy
+        .adopt(&SignedPolicy::sign(snapshot, &control_plane))
+        .unwrap();
+    bus.set_policy(Arc::new(Mutex::new(policy)));
+    bus.adopt_channel(remote_channel("#secret")).await.unwrap();
+
+    // 1. Remote-rooted chain alternating Ping <-> Pong past MAX_MEMBERS_PER_NODE + 1 (257) hops.
+    let guest_root = bus
+        .register(MemberSpec {
+            spawned_by: Some(remote_lead.clone()),
+            ..spec("GuestRoot")
+        })
+        .unwrap();
+    let mut current = bus
+        .register(MemberSpec {
+            spawned_by: Some(guest_root.address().clone()),
+            ..spec("Ping")
+        })
+        .unwrap();
+    for hop in 0..270 {
+        let next_name = if hop % 2 == 0 { "Pong" } else { "Ping" };
+        let next = bus
+            .register(MemberSpec {
+                spawned_by: Some(current.address().clone()),
+                ..spec(next_name)
+            })
+            .unwrap();
+        drop(current);
+        current = next;
+    }
+    current.begin_turn().unwrap();
+    let remote_note = SteerNote {
+        from: remote_lead.clone(),
+        note: "still controlled remotely".parse().unwrap(),
+    };
+    bus.receive_steer(current.id(), remote_note, remote_lead.node)
+        .unwrap();
+    let target: MemberRef = current.address().clone().into();
+    bus.steer(
+        guest_root.id(),
+        &target,
+        "still controlled locally".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    drop((current, guest_root));
+
+    // 2. Local denied root alternating Alpha <-> Beta past 257 hops must never lose Muted's deny.
+    let muted = bus.register(spec("Muted")).unwrap();
+    let mut current = bus
+        .register(MemberSpec {
+            spawned_by: Some(muted.address().clone()),
+            ..spec("Alpha")
+        })
+        .unwrap();
+    for hop in 0..270 {
+        let next_name = if hop % 2 == 0 { "Beta" } else { "Alpha" };
+        let next = bus
+            .register(MemberSpec {
+                spawned_by: Some(current.address().clone()),
+                ..spec(next_name)
+            })
+            .unwrap();
+        drop(current);
+        current = next;
+    }
+    let denied = bus
+        .allows(
+            current.id(),
+            &Target::Channel(secret_channel),
+            MeshCap::SEND_A2A,
+        )
+        .unwrap_err();
+    assert_eq!(denied.code(), ErrorCode::Denied, "{denied}");
+    assert!(denied.to_string().contains("denies"), "{denied}");
+    current.begin_turn().unwrap();
+    let target: MemberRef = current.address().clone().into();
+    bus.steer(muted.id(), &target, "still mine".parse().unwrap())
+        .await
+        .unwrap();
+    drop((current, muted));
+
+    // 3. Exceeding MAX_DELEGATORS_PER_HOP (64) distinct local ancestors is rejected with
+    // LimitReached instead of silently truncating.
+    let mut prev = bus.register(spec("Chain0")).unwrap();
+    for depth in 1..64 {
+        let name = format!("Chain{depth}");
+        let next = bus
+            .register(MemberSpec {
+                spawned_by: Some(prev.address().clone()),
+                ..spec(&name)
+            })
+            .unwrap();
+        drop(prev);
+        prev = next;
+    }
+    let overflow = bus.register(MemberSpec {
+        spawned_by: Some(prev.address().clone()),
+        ..spec("Chain64")
+    });
+    assert!(
+        matches!(overflow, Err(MeshError::LimitReached { limit: 64, .. })),
+        "expected LimitReached at 64 distinct ancestors, got {overflow:?}"
+    );
+}
+
+#[tokio::test]
+async fn hopeless_waits_end_with_sanitized_errors_even_when_targets_are_hidden_or_stale() {
+    use crate::{
+        channels::MemberCredential,
+        policy::{
+            NumberedRule, PolicyRule, PolicySnapshot, PolicyView, SignedPolicy, SubjectPattern,
+            TargetPattern,
+        },
+        protocol::{CycleEntry, WaitRefusal},
+        token::{Attenuation, MeshToken, RootGrant},
+    };
+
+    let control_plane = MeshIdentity::from_secret_bytes(&[12; 32]);
+    let desktop = MeshIdentity::from_secret_bytes(&[1; 32]);
+    let lab = MeshIdentity::from_secret_bytes(&[2; 32]);
+    let bus = open(None).await;
+
+    let policy = Arc::new(Mutex::new(PolicyView::new(control_plane.public_key())));
+    let adopt = |revision: u64, policy_epoch: u64, extra_rules: Vec<NumberedRule>| {
+        let mut rules = vec![
+            NumberedRule {
+                id: 1,
+                rule: PolicyRule::allow(
+                    SubjectPattern::Node(desktop.node_id()),
+                    TargetPattern::Any,
+                    MeshCap::ALL,
+                ),
+            },
+            NumberedRule {
+                id: 2,
+                rule: PolicyRule::allow(
+                    SubjectPattern::Node(lab.node_id()),
+                    TargetPattern::members_of(desktop.node_id()),
+                    MeshCap::worker(),
+                ),
+            },
+        ];
+        rules.extend(extra_rules);
+        let snapshot = PolicySnapshot {
+            revision,
+            policy_epoch,
+            revocation_epoch: 1,
+            rules,
+            revocations: Vec::new(),
+        };
+        lock(&policy)
+            .adopt(&SignedPolicy::sign(snapshot, &control_plane))
+            .unwrap();
+    };
+    adopt(1, 1, Vec::new());
+    bus.set_policy(Arc::clone(&policy));
+
+    let lab_root = MeshToken::issue(
+        RootGrant {
+            issuer: control_plane.node_id(),
+            subject: lab.node_id(),
+            name: "lab".parse().unwrap(),
+            caps: MeshCap::ALL,
+            scope: vec![TargetPattern::Any],
+            not_before_ms: 0,
+            not_after_ms: u64::MAX,
+            policy_epoch: 1,
+            revocation_epoch: 1,
+            max_hops: 4,
+        },
+        &control_plane,
+    );
+    let guest_token = lab_root
+        .attenuate(
+            &lab,
+            Attenuation {
+                delegate: desktop.node_id(),
+                agent: None,
+                caps: MeshCap::worker(),
+                scope: vec![TargetPattern::members_of(desktop.node_id())],
+                not_after_ms: u64::MAX,
+            },
+        )
+        .unwrap();
+
+    // (a) Guest waits on local Peer; policy epoch bumps (credential becomes StaleCredential)
+    // before Peer stops. Guest's wait MUST still be refused instead of hanging.
+    let visitor = Arc::new(
+        bus.register(MemberSpec {
+            credential: Some(MemberCredential {
+                token: guest_token,
+                identity: None,
+            }),
+            ..spec("Visitor")
+        })
+        .unwrap(),
+    );
+    let peer = bus.register(spec("Peer")).unwrap();
+    visitor.begin_turn().unwrap();
+    peer.begin_turn().unwrap();
+
+    let wait_req = WaitRequest::for_member(peer.address().clone(), Duration::from_secs(60));
+    let waiting = {
+        let visitor = Arc::clone(&visitor);
+        tokio::spawn(async move { visitor.wait(wait_req).await })
+    };
+    while bus.member(visitor.id()).unwrap().state != MemberState::Waiting {
+        sleep(Duration::from_millis(5)).await;
+    }
+    adopt(2, 2, Vec::new());
+    drop(peer);
+
+    let ended = timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("guest wait hung when credential was stale")
+        .unwrap();
+    assert!(
+        matches!(ended, Err(MeshError::NotRunning(_))),
+        "expected NotRunning refusal, got {ended:?}"
+    );
+
+    // (b) Regular member waits on Partner; a deny rule hides Partner before Partner stops.
+    // Wait MUST still end with NotRunning instead of hanging.
+    let watcher = Arc::new(bus.register(spec("Watcher")).unwrap());
+    let partner = bus.register(spec("Partner")).unwrap();
+    watcher.begin_turn().unwrap();
+    partner.begin_turn().unwrap();
+    let wait_req = WaitRequest::for_member(partner.address().clone(), Duration::from_secs(60));
+    let waiting = {
+        let watcher = Arc::clone(&watcher);
+        tokio::spawn(async move { watcher.wait(wait_req).await })
+    };
+    while bus.member(watcher.id()).unwrap().state != MemberState::Waiting {
+        sleep(Duration::from_millis(5)).await;
+    }
+    adopt(
+        3,
+        2,
+        vec![NumberedRule {
+            id: 3,
+            rule: PolicyRule::deny(
+                SubjectPattern::Member(watcher.address().clone()),
+                TargetPattern::Exact(Target::Member(partner.address().clone())),
+                MeshCap::DISCOVER,
+            ),
+        }],
+    );
+    drop(partner);
+
+    let ended = timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("watcher wait hung after deny hid target")
+        .unwrap();
+    assert!(
+        matches!(ended, Err(MeshError::NotRunning(_))),
+        "expected NotRunning refusal, got {ended:?}"
+    );
+
+    // (c) Wait cycle through a hidden member (`Alpha -> Beta -> Secret -> Alpha` where `Alpha` is
+    // denied DISCOVER on `Secret` and has the lowest address) must refuse `Alpha` and sanitize
+    // `Secret` to "a hidden member", both locally via `end_hanging_waits` and via `refuse_wait`.
+    let alpha = Arc::new(bus.register(spec("Alpha")).unwrap());
+    let beta = Arc::new(bus.register(spec("Beta")).unwrap());
+    let secret = Arc::new(bus.register(spec("Secret")).unwrap());
+    let trigger = bus.register(spec("Trigger")).unwrap();
+    for member in [alpha.as_ref(), beta.as_ref(), secret.as_ref(), &trigger] {
+        member.begin_turn().unwrap();
+    }
+    adopt(
+        4,
+        2,
+        vec![NumberedRule {
+            id: 4,
+            rule: PolicyRule::deny(
+                SubjectPattern::Member(alpha.address().clone()),
+                TargetPattern::Exact(Target::Member(secret.address().clone())),
+                MeshCap::DISCOVER,
+            ),
+        }],
+    );
+    // Beta waits on Secret, Secret waits on Alpha; Alpha cannot discover Secret so shown_to masks
+    // Beta's wait edge as Independent and admits Alpha waiting on Beta, forming the hidden cycle.
+    let wait_beta = {
+        let beta = Arc::clone(&beta);
+        let req = WaitRequest::for_member(secret.address().clone(), Duration::from_secs(60));
+        tokio::spawn(async move { beta.wait(req).await })
+    };
+    while bus.member(beta.id()).unwrap().state != MemberState::Waiting {
+        sleep(Duration::from_millis(5)).await;
+    }
+    let wait_secret = {
+        let secret = Arc::clone(&secret);
+        let req = WaitRequest::for_member(alpha.address().clone(), Duration::from_secs(60));
+        tokio::spawn(async move { secret.wait(req).await })
+    };
+    while bus.member(secret.id()).unwrap().state != MemberState::Waiting {
+        sleep(Duration::from_millis(5)).await;
+    }
+    let wait_alpha = {
+        let alpha = Arc::clone(&alpha);
+        let req = WaitRequest::for_member(beta.address().clone(), Duration::from_secs(60));
+        tokio::spawn(async move { alpha.wait(req).await })
+    };
+    while bus.member(alpha.id()).unwrap().state != MemberState::Waiting {
+        sleep(Duration::from_millis(5)).await;
+    }
+    // Dropping Trigger invokes end_hanging_waits locally, which detects Alpha -> Beta -> Secret -> Alpha.
+    drop(trigger);
+
+    let ended = timeout(Duration::from_secs(5), wait_alpha)
+        .await
+        .expect("hidden cycle wait hung")
+        .unwrap();
+    let Err(MeshError::WaitCycle(cycle)) = ended else {
+        panic!("expected sanitized WaitCycle, got {ended:?}");
+    };
+    assert!(
+        cycle.cycle.iter().any(|entry| entry == "a hidden member"),
+        "hidden cycle entry was not sanitized: {cycle:?}"
+    );
+    assert!(
+        cycle.cycle.iter().all(|entry| !entry.contains("Secret")),
+        "hidden member leaked in cycle error: {cycle:?}"
+    );
+    wait_beta.abort();
+    wait_secret.abort();
+
+    // (d) ChannelBus::refuse_wait also sanitizes hidden cycle entries for regular members
+    // (credential == None) denied DISCOVER.
+    let helper = bus.register(spec("Helper")).unwrap();
+    helper.begin_turn().unwrap();
+    let req = WaitRequest::for_member(helper.address().clone(), Duration::from_secs(60));
+    let waiting = {
+        let alpha = Arc::clone(&alpha);
+        tokio::spawn(async move { alpha.wait(req).await })
+    };
+    while bus.member(alpha.id()).unwrap().state != MemberState::Waiting {
+        sleep(Duration::from_millis(5)).await;
+    }
+    let updated_at_ms = bus.member(alpha.id()).unwrap().updated_at_ms;
+    bus.refuse_wait(
+        alpha.id(),
+        updated_at_ms,
+        WaitRefusal::Cycle(vec![
+            CycleEntry::Member(alpha.address().clone()),
+            CycleEntry::Member(secret.address().clone()),
+            CycleEntry::Member(alpha.address().clone()),
+        ]),
+    );
+    let ended = timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("refuse_wait did not end wait")
+        .unwrap();
+    let Err(MeshError::WaitCycle(cycle)) = ended else {
+        panic!("expected sanitized WaitCycle from refuse_wait, got {ended:?}");
+    };
+    assert_eq!(
+        cycle.cycle,
+        vec![
+            alpha.address().to_string(),
+            "a hidden member".to_owned(),
+            alpha.address().to_string(),
+        ]
+    );
+}

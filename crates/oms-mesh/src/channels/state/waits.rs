@@ -10,6 +10,7 @@ use crate::{
     channels::{BusMessage, WaitRequest},
     error::MeshError,
     identity::NodeId,
+    protocol::{CycleEntry, WaitRefusal},
     roster::MemberState,
     waiting::WaitView,
 };
@@ -66,12 +67,8 @@ impl BusState {
             }
         }
         let target = request.target();
-        if self.credential(id).is_some() {
-            let visible = self.visible_members(id, now_ms);
-            WaitView::of_node(self.node, visible.iter()).admit(&address, &target)?;
-        } else {
-            WaitView::of_node(self.node, self.all_records()).admit(&address, &target)?;
-        }
+        let visible = self.visible_members(id, now_ms);
+        WaitView::of_node(self.node, visible.iter()).admit(&address, &target)?;
         let ticket = self.next_number()?;
         let (resolve, result) = oneshot::channel();
         let (_, live) = self.live(id)?;
@@ -130,6 +127,32 @@ impl BusState {
         self.enqueue(id, message, true, false, wake_source);
     }
 
+    /// Hides members in a wait cycle that `viewer` may not `DISCOVER`, matching how the router
+    /// sanitizes cross-node wait refusals.
+    pub(in crate::channels) fn sanitize_wait_refusal(
+        &self,
+        viewer: &MemberId,
+        refusal: WaitRefusal,
+        now_ms: u64,
+    ) -> WaitRefusal {
+        match refusal {
+            WaitRefusal::Cycle(entries) => WaitRefusal::Cycle(
+                entries
+                    .into_iter()
+                    .map(|entry| match entry {
+                        CycleEntry::Member(address)
+                            if !self.can_discover(viewer, &address, now_ms) =>
+                        {
+                            CycleEntry::Hidden
+                        }
+                        shown => shown,
+                    })
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+
     /// Ends each wait on this node that nobody can end any more. Has to be called whenever a member
     /// stops running.
     pub(in crate::channels) fn end_hanging_waits(&mut self, now_ms: u64) {
@@ -138,18 +161,13 @@ impl BusState {
             if address.node != self.node {
                 continue;
             }
-            if self.credential(&address.member).is_some() {
-                let visible = self.visible_members(&address.member, now_ms);
-                let own_hopeless = WaitView::of_node(self.node, visible.iter())
-                    .hopeless()
-                    .into_iter()
-                    .find(|(who, _)| *who == address);
-                if let Some((_, sanitized)) = own_hopeless {
-                    self.refuse_wait(&address.member, sanitized, now_ms);
-                }
-            } else {
-                self.refuse_wait(&address.member, reason, now_ms);
-            }
+            let sanitized = match WaitRefusal::of(&reason) {
+                Some(refusal) => self
+                    .sanitize_wait_refusal(&address.member, refusal, now_ms)
+                    .into(),
+                None => reason,
+            };
+            self.refuse_wait(&address.member, sanitized, now_ms);
         }
     }
 }
