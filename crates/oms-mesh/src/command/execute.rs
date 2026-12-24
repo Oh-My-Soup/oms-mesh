@@ -32,6 +32,7 @@ fn unexpected() -> MeshError {
 struct Names<'a> {
     bus: &'a ChannelBus,
     registry: Option<&'a ControlPlaneStatus>,
+    viewer: Option<&'a MemberId>,
 }
 
 impl Names<'_> {
@@ -45,7 +46,10 @@ impl Names<'_> {
         });
         match registered {
             Some(entry) => Ok(entry.node),
-            None => self.bus.resolve_node(node),
+            None => match self.viewer {
+                Some(viewer) => self.bus.resolve_node_for_now(viewer, node),
+                None => self.bus.resolve_node(node),
+            },
         }
     }
 
@@ -276,7 +280,10 @@ impl MeshNode {
                 channel,
                 timeout,
             } => {
-                let from = from.map(|member| bus.resolve(&member)).transpose()?;
+                let from = match from {
+                    Some(member) => Some(bus.resolve_for(by, &member).await?),
+                    None => None,
+                };
                 let request = WaitRequest {
                     from,
                     channel,
@@ -366,6 +373,7 @@ impl MeshNode {
                 let names = Names {
                     bus: self.bus(),
                     registry: Some(&registry),
+                    viewer: Some(by),
                 };
                 let (subject, target) = (names.subject(&subject)?, names.target(&target)?);
                 AdminCommand::AddRule(match effect {
@@ -406,9 +414,11 @@ impl MeshNode {
                 scope,
                 lifetime,
             } => {
+                self.bus().await_credential(by).await?;
                 let names = Names {
                     bus: self.bus(),
                     registry: None,
+                    viewer: Some(by),
                 };
                 let own_end = self.credential_of(by).not_after_ms();
                 let lifetime_ms = u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX);
@@ -435,6 +445,7 @@ impl MeshNode {
                     let names = Names {
                         bus: self.bus(),
                         registry: Some(&registry),
+                        viewer: Some(by),
                     };
                     names
                         .scope(&scope)?

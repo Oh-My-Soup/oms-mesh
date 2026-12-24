@@ -365,6 +365,46 @@ impl BusState {
         }
     }
 
+    /// Whether `viewer` may know that `member` exists.
+    ///
+    /// Regular members inherit the node's own view (whose remote roster is already filtered by the
+    /// router). Members with a credential of their own only see themselves and members they may
+    /// `DISCOVER`.
+    pub(in crate::channels) fn can_discover(
+        &self,
+        viewer: &MemberId,
+        member: &MemberAddress,
+        now_ms: u64,
+    ) -> bool {
+        if member.node == self.node && member.member == *viewer {
+            return true;
+        }
+        if self.credential(viewer).is_none() {
+            return true;
+        }
+        self.check(
+            viewer,
+            &Target::Member(member.clone()),
+            MeshCap::DISCOVER,
+            now_ms,
+        )
+        .is_ok()
+    }
+
+    /// Whether `viewer` may know that another node exists (it can `DISCOVER` at least one member
+    /// there, matching [`Self::visible_nodes`]).
+    pub(super) fn can_discover_node(&self, viewer: &MemberId, node: NodeId, now_ms: u64) -> bool {
+        if node == self.node || self.credential(viewer).is_none() {
+            return true;
+        }
+        self.remote.get(&node).is_some_and(|remote| {
+            remote
+                .members
+                .values()
+                .any(|record| self.can_discover(viewer, &record.address(), now_ms))
+        })
+    }
+
     /// `viewer` itself and the members that it may know about.
     pub(in crate::channels) fn visible_members(
         &self,

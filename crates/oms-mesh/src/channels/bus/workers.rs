@@ -29,7 +29,10 @@ impl ChannelBus {
     ) -> Result<MemberAddress, MeshError> {
         let by = &self.key(by)?;
         self.require(&by.id, request.capabilities)?;
-        let node = self.with_state(|state, _| state.resolve_node(request.member.node.as_ref()))?;
+        self.await_credential(&by.id).await?;
+        let node = self.with_member(by, |state, now_ms| {
+            state.resolve_node_for(&by.id, request.member.node.as_ref(), now_ms)
+        })?;
         let worker = MemberAddress::new(node, request.member.member);
         let target = Target::Member(worker.clone());
         self.check_as(by, &target, MeshCap::SPAWN_WORKER).await?;
@@ -175,13 +178,20 @@ impl ChannelBus {
         by: &MemberKey,
         target: &MemberRef,
     ) -> Result<(MemberAddress, Option<MemberKey>, MemberAuthority), MeshError> {
-        let actor = self.address(&by.id);
-        let (address, own) = self.with_member(by, |state, _| {
+        self.await_credential(&by.id).await?;
+        let address = self.with_member(by, |state, now_ms| {
             state.require(&by.id, MeshCap::SPAWN_WORKER)?;
-            let address = state.resolve(target)?;
+            state.target_for_auth(&by.id, target, now_ms)
+        })?;
+        self.check_as(by, &Target::Member(address.clone()), MeshCap::SPAWN_WORKER)
+            .await?;
+        let actor = self.address(&by.id);
+        let (address, own, authority) = self.with_member(by, |state, now_ms| {
+            let authority = state.authority_of(by)?;
             if address.node != self.0.node {
-                return Ok((address, None));
+                return Ok((address, None, authority));
             }
+            let address = state.resolve_authorized(&by.id, target, now_ms)?;
             let leads = [MemberId::main(), MemberId::operator()].contains(&by.id);
             let is_other = address != actor && address.member != MemberId::operator();
             if !(is_other && (leads || state.is_controlled_by_local(&address.member, by))) {
@@ -191,11 +201,8 @@ impl ChannelBus {
                 });
             }
             let key = state.key(&address.member)?;
-            Ok((address, Some(key)))
+            Ok((address, Some(key), authority))
         })?;
-        let target = Target::Member(address.clone());
-        self.check_as(by, &target, MeshCap::SPAWN_WORKER).await?;
-        let authority = self.with_state(|state, _| state.authority_of(by))?;
         Ok((address, own, authority))
     }
 

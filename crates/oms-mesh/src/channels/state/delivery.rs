@@ -170,7 +170,7 @@ impl BusState {
                 Destination::Channel(ChannelName::main())
             }
             Recipient::Member(member) => {
-                let address = self.resolve(&member)?;
+                let address = self.resolve_authorized(from, &member, now_ms)?;
                 if address.node == self.node && address.member == *from {
                     return Err(MeshError::invalid(
                         "recipient",
@@ -322,7 +322,9 @@ impl BusState {
             |target: Target| self.check(from, &target, MeshCap::SEND_A2A, now_ms).is_ok();
         let call_outsider = |other: &LocalMember| {
             let address = other.record.address();
-            let can_come = other.live.is_some() && self.may_read(other, channel, now_ms).is_ok();
+            let can_come = other.live.is_some()
+                && self.can_discover(from, &address, now_ms)
+                && self.may_read(other, channel, now_ms).is_ok();
             (can_come && may_write(Target::Member(address.clone())))
                 .then_some(Mention::Member(address))
         };
@@ -336,6 +338,7 @@ impl BusState {
                     record.channels.contains(channel)
                         && !record.state.has_ended()
                         && same_name(&record.member_id, &member.member)
+                        && self.can_discover(from, &record.address(), now_ms)
                 });
                 if in_channel {
                     return Some(Mention::Name(member.member.clone()));
@@ -346,10 +349,12 @@ impl BusState {
                     .find_map(call_outsider)
             }
             WrittenMention::Member(member) => {
-                let address = self.resolve(member).ok()?;
-                let in_channel = self
-                    .all_records()
-                    .any(|record| record.address() == address && record.channels.contains(channel));
+                let address = self.resolve_for(from, member, now_ms).ok()?;
+                let in_channel = self.all_records().any(|record| {
+                    record.address() == address
+                        && record.channels.contains(channel)
+                        && self.can_discover(from, &record.address(), now_ms)
+                });
                 if in_channel {
                     return Some(Mention::Member(address));
                 }

@@ -485,8 +485,13 @@ impl ChannelBus {
             Recipient::Channel(channel) => Target::Channel(channel.clone()),
             Recipient::Everyone => Target::Channel(ChannelName::main()),
             Recipient::Member(member) => {
-                // The name must not mean somebody else after the check.
-                let address = self.resolve(member)?;
+                // Ensure a stale restricted credential is renewed before filtering node names.
+                self.await_credential(&from.id).await?;
+                // Check authorization before revealing whether a hidden local member exists;
+                // hidden remote node names fail with NotFound here.
+                let address = self.with_member(from, |state, now_ms| {
+                    state.target_for_auth(&from.id, member, now_ms)
+                })?;
                 message.to = Recipient::Member(address.clone().into());
                 Target::Member(address)
             }

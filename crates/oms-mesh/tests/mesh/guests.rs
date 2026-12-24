@@ -188,6 +188,8 @@ async fn a_guest_cannot_borrow_the_rights_of_the_node_that_runs_it() {
     ] {
         run(desktop, &butler, command).await.unwrap();
     }
+    let server_post = format!("post {}Anchor hello", members_of(&server));
+    let server_add = format!("add {}Visitor help me", members_of(&server));
     for command in [
         "policy show",
         "policy allow * all *",
@@ -201,8 +203,8 @@ async fn a_guest_cannot_borrow_the_rights_of_the_node_that_runs_it() {
         "steer Butler stop",
         "kill Butler",
         "add Helper help me",
-        "post server/Anchor hello",
-        "add server/Visitor help me",
+        server_post.as_str(),
+        server_add.as_str(),
         "expose svc://files",
         "expose svc://files --withdraw",
         "call svc://files list",
@@ -211,6 +213,16 @@ async fn a_guest_cannot_borrow_the_rights_of_the_node_that_runs_it() {
             Err(error) => assert_eq!(error.code(), ErrorCode::Denied, "{command}: {error}"),
             Ok(output) => panic!("{command} should have been refused: {}", output.text),
         }
+    }
+    // Hidden remote node names must not even resolve to a node ID.
+    let server_hex = server.node().node().to_hex();
+    for command in ["post server/Anchor hello", "add server/Visitor help me"] {
+        let error = run(desktop, guest, command).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::NotFound, "{command}: {error}");
+        assert!(
+            !error.to_string().contains(&server_hex),
+            "{command} leaked node ID: {error}"
+        );
     }
 
     let status = run(desktop, guest, "status").await.unwrap().text;
@@ -569,4 +581,112 @@ async fn an_ended_guest_never_answers_forbidden_targets_with_host_rights() {
         "ended guest escalated to desktop's credential and reached server/Anchor"
     );
     drop((desktop, guest, anchor, server, lab, home));
+}
+
+/// Without `discover`, a guest must not learn about hidden local/remote members or remote nodes
+/// through name resolution, mentions, or `wait`.
+#[tokio::test]
+async fn a_guest_cannot_probe_hidden_nodes_or_members_through_resolution_mentions_or_waits() {
+    use std::time::Duration;
+
+    use oms_mesh::channels::WaitRequest;
+
+    let visit = Visit::begin().await;
+    let Visit {
+        home,
+        desktop,
+        lead,
+        guest,
+        ..
+    } = &visit;
+    let butler = agent(desktop.bus(), "Butler");
+    let server = join_as_peer(home, "server").await;
+    let anchor = agent(server.bus(), "Anchor");
+    let secret = agent(server.bus(), "Secret");
+    sees(desktop.bus(), anchor.address()).await;
+    sees(desktop.bus(), secret.address()).await;
+
+    let lab_channel = "#lab".parse().unwrap();
+    desktop.bus().join(butler.id(), &lab_channel).unwrap();
+    server.bus().join(secret.id(), &lab_channel).unwrap();
+    until("secret in #lab on desktop", || {
+        desktop.bus().members().iter().any(|record| {
+            record.address() == *secret.address() && record.channels.contains(&lab_channel)
+        })
+    })
+    .await;
+
+    let server_hex = server.node().node().to_hex();
+
+    // 1. Bare hidden remote member name must not produce an `only server/Anchor` hint.
+    let err = run(desktop, guest, "post Anchor hi").await.unwrap_err();
+    let text = err.to_string();
+    assert!(
+        !text.contains("server") && !text.contains("only"),
+        "bare name leaked hidden remote member: {text}"
+    );
+
+    // 2. Hidden remote node name must not resolve to its 64-hex NodeId in any command.
+    let dummy_key = MeshIdentity::generate().unwrap().node_id();
+    for cmd in [
+        "post server/Anchor hi".to_owned(),
+        "add server/Helper hi".to_owned(),
+        "wait server/Anchor".to_owned(),
+        format!("token delegate {dummy_key} --caps send-a2a --scope agent://server/*"),
+    ] {
+        let err = run(desktop, guest, &cmd).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NotFound, "{cmd}: {err}");
+        assert!(
+            !err.to_string().contains(&server_hex),
+            "{cmd} leaked hidden node ID: {err}"
+        );
+    }
+
+    // 3. `wait` must not leak existence or Working vs Idle state of hidden members.
+    butler.begin_turn().unwrap();
+    anchor.begin_turn().unwrap();
+    let err_working = run(desktop, guest, "wait Butler").await.unwrap_err();
+    assert_eq!(err_working.code(), ErrorCode::NotFound, "{err_working}");
+    let err_direct = guest
+        .wait(WaitRequest::for_member(
+            butler.address().clone(),
+            Duration::from_millis(50),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err_direct.code(), ErrorCode::NotFound, "{err_direct}");
+
+    // `wait` for anyone must not treat hidden working members (Butler / server/Anchor) as runnable.
+    let err_anyone = guest
+        .wait(WaitRequest::for_anyone(Duration::from_millis(50)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_anyone, MeshError::NoRunnablePeer),
+        "hidden working members leaked through wait-for-anyone: {err_anyone:?}"
+    );
+
+    // 4. Mentions in `#lab` must not resolve hidden local or remote members in `#lab`.
+    let receipt = guest
+        .send(to("#lab", "ping @Secret @server/Secret @Butler @Lead"))
+        .await
+        .unwrap();
+    for hidden in ["agent://Secret", "agent://server/Secret", "agent://Butler"] {
+        assert!(
+            receipt.unreached.iter().any(|entry| entry == hidden),
+            "hidden member {hidden} was resolved in mention: {:?}",
+            receipt.unreached
+        );
+    }
+    assert!(
+        !receipt.unreached.iter().any(|entry| entry.contains("Lead")),
+        "visible member Lead should be reached: {:?}",
+        receipt.unreached
+    );
+
+    // Control: visible lab/Lead is still resolvable and waitable when working.
+    lead.begin_turn().unwrap();
+    let receipt = run(desktop, guest, "post lab/Lead hello").await.unwrap();
+    assert!(!receipt.text.contains("not found"), "{}", receipt.text);
+    drop((anchor, secret, server, butler));
 }

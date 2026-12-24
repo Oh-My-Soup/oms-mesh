@@ -14,7 +14,7 @@ use tokio::{
 
 use super::{ChannelBus, SETTLING_TIME};
 use crate::{
-    address::{ChannelName, MemberAddress, MemberId, NodeName, NodeRef},
+    address::{ChannelName, MemberAddress, MemberId, MemberRef, NodeName, NodeRef},
     caps::MeshCap,
     channels::{
         DeliveryOutcome, Destination, MemberCredential, MemberSpec, SteerNote,
@@ -24,8 +24,8 @@ use crate::{
     identity::NodeId,
     policy::SharedPolicy,
     protocol::{
-        ChannelEvent, DirectMessage, EnvelopeBody, EnvelopeTarget, MessageFlags, ReplyBody,
-        RosterSync, SpawnWorker, WaitRefusal,
+        ChannelEvent, CycleEntry, DirectMessage, EnvelopeBody, EnvelopeTarget, MessageFlags,
+        ReplyBody, RosterSync, SpawnWorker, WaitRefusal,
     },
     roster::{ChannelRecord, MemberRecord},
     runtime::lock,
@@ -116,6 +116,32 @@ impl ChannelBus {
         self.with_state(|state, _| state.resolve_node(Some(node)))
     }
 
+    pub(crate) fn resolve_node_for_now(
+        &self,
+        viewer: &MemberId,
+        node: &NodeRef,
+    ) -> Result<NodeId, MeshError> {
+        self.with_state(|state, now_ms| state.resolve_node_for(viewer, Some(node), now_ms))
+    }
+
+    pub(crate) async fn resolve_node_for(
+        &self,
+        viewer: &MemberId,
+        node: &NodeRef,
+    ) -> Result<NodeId, MeshError> {
+        self.await_credential(viewer).await?;
+        self.resolve_node_for_now(viewer, node)
+    }
+
+    pub(crate) async fn resolve_for(
+        &self,
+        viewer: &MemberId,
+        member: &MemberRef,
+    ) -> Result<MemberAddress, MeshError> {
+        self.await_credential(viewer).await?;
+        self.with_state(|state, now_ms| state.resolve_for(viewer, member, now_ms))
+    }
+
     pub(crate) fn set_node_name(&self, name: NodeName) {
         self.with_state(|state, _| state.set_node_name(name));
     }
@@ -199,9 +225,28 @@ impl ChannelBus {
             let is_current = state
                 .record(member)
                 .is_ok_and(|record| record.updated_at_ms == updated_at_ms);
-            if is_current {
-                state.refuse_wait(member, refusal.into(), now_ms);
+            if !is_current {
+                return;
             }
+            let refusal = match refusal {
+                WaitRefusal::Cycle(entries) if state.credential(member).is_some() => {
+                    WaitRefusal::Cycle(
+                        entries
+                            .into_iter()
+                            .map(|entry| match entry {
+                                CycleEntry::Member(address)
+                                    if !state.can_discover(member, &address, now_ms) =>
+                                {
+                                    CycleEntry::Hidden
+                                }
+                                shown => shown,
+                            })
+                            .collect(),
+                    )
+                }
+                other => other,
+            };
+            state.refuse_wait(member, refusal.into(), now_ms);
         });
     }
 

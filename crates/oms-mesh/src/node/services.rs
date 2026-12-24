@@ -242,7 +242,7 @@ impl MeshNode {
             .check_authority(by, &target, MeshCap::INVOKE_TOOL)
             .await?;
         let node = if let Some(node) = node {
-            self.inner.bus.resolve_node(node)?
+            self.inner.bus.resolve_node_for(by, node).await?
         } else {
             let pattern = TargetPattern::Exact(Target::Service(service.clone()));
             match &self.discover(by, pattern).await?[..] {

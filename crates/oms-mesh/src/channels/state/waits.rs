@@ -66,7 +66,12 @@ impl BusState {
             }
         }
         let target = request.target();
-        WaitView::of_node(self.node, self.all_records()).admit(&address, &target)?;
+        if self.credential(id).is_some() {
+            let visible = self.visible_members(id, now_ms);
+            WaitView::of_node(self.node, visible.iter()).admit(&address, &target)?;
+        } else {
+            WaitView::of_node(self.node, self.all_records()).admit(&address, &target)?;
+        }
         let ticket = self.next_number()?;
         let (resolve, result) = oneshot::channel();
         let (_, live) = self.live(id)?;
@@ -130,7 +135,19 @@ impl BusState {
     pub(in crate::channels) fn end_hanging_waits(&mut self, now_ms: u64) {
         let hopeless = WaitView::of_node(self.node, self.all_records()).hopeless();
         for (address, reason) in hopeless {
-            if address.node == self.node {
+            if address.node != self.node {
+                continue;
+            }
+            if self.credential(&address.member).is_some() {
+                let visible = self.visible_members(&address.member, now_ms);
+                let own_hopeless = WaitView::of_node(self.node, visible.iter())
+                    .hopeless()
+                    .into_iter()
+                    .find(|(who, _)| *who == address);
+                if let Some((_, sanitized)) = own_hopeless {
+                    self.refuse_wait(&address.member, sanitized, now_ms);
+                }
+            } else {
                 self.refuse_wait(&address.member, reason, now_ms);
             }
         }
