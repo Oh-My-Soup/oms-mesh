@@ -157,13 +157,15 @@ impl BusState {
         }
     }
 
-    /// Replaces the credential of a member that another node has started, and that of the workers
-    /// which the member has started here in turn. Returns all of them with their live generations.
+    /// Replaces the credential of a member that another node has started, and that of the live
+    /// local descendants which the member has started here in turn. Returns all of them with their
+    /// live generations.
     pub(in crate::channels) fn renew_credential(
         &mut self,
         id: &MemberId,
         renewed: &Arc<OwnCredential>,
     ) -> Result<Vec<MemberKey>, MeshError> {
+        let target_key = self.key(id)?;
         let old = self
             .credential(id)
             .filter(|old| old.token.grant().subject == renewed.token.grant().subject)
@@ -176,6 +178,11 @@ impl BusState {
             })?;
         let mut members = Vec::new();
         for (member_id, member) in &mut self.members {
+            let is_target_or_descendant =
+                member_id == id || member.ancestry.local_controllers.contains(&target_key);
+            if !is_target_or_descendant {
+                continue;
+            }
             let Some(live) = member.live.as_mut() else {
                 continue;
             };

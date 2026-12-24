@@ -985,3 +985,295 @@ async fn replacing_a_denied_guest_with_the_same_name_cannot_strip_its_deny_from_
     assert!(still_denied.contains("denies"), "{still_denied}");
     assert_eq!(lab.bus().unread_count(vault.id()), 2);
 }
+
+/// Renewing a sibling remote worker or a replacement generation with a byte-identical token must
+/// never bypass `deny ... spawn-worker` on a denied sibling or renew orphaned local descendants of
+/// an ended guest generation (nor their remote workers).
+#[tokio::test]
+async fn renewing_a_sibling_or_replacement_worker_cannot_bypass_spawn_deny_or_renew_orphans() {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use oms_mesh::{channels::WorkerHost, command::MeshCommand, joined::JoinConfig};
+    use tokio::sync::mpsc;
+
+    #[derive(Clone)]
+    struct Stage(mpsc::UnboundedSender<MemberHandle>);
+
+    #[async_trait]
+    impl WorkerHost for Stage {
+        async fn start(&self, worker: MemberHandle) -> Result<(), MeshError> {
+            self.0.send(worker).map_err(|_| MeshError::Closed)
+        }
+    }
+
+    let home = home().await;
+    let (sender, mut workers) = mpsc::unbounded_channel();
+    let stage = Stage(sender);
+    let lab = join_with(JoinConfig {
+        host: Some(Arc::new(stage.clone())),
+        ..join_config(&home, invite(&home, "lab", &[("*", MeshCap::ALL)]).await)
+    })
+    .await;
+    let desktop = join_with(JoinConfig {
+        host: Some(Arc::new(stage)),
+        ..join_config(
+            &home,
+            invite(&home, "desktop", &[("*", MeshCap::ALL)]).await,
+        )
+    })
+    .await;
+
+    let lead = agent(lab.bus(), "Lead");
+    let butler = agent(desktop.bus(), "Butler");
+    lead.begin_turn().unwrap();
+    butler.begin_turn().unwrap();
+    crate::support::sees(lab.bus(), butler.address()).await;
+    crate::support::sees(desktop.bus(), lead.address()).await;
+
+    // 1. Sibling remote workers with identical caps and channels receive byte-identical tokens.
+    lab.node()
+        .execute(
+            lead.id(),
+            MeshCommand::parse("add desktop/WorkerA --caps all work").unwrap(),
+        )
+        .await
+        .unwrap();
+    let alpha = crate::support::soon("worker A", workers.recv())
+        .await
+        .unwrap();
+    next_turn(&alpha).await;
+
+    lab.node()
+        .execute(
+            lead.id(),
+            MeshCommand::parse("add desktop/WorkerB --caps all work").unwrap(),
+        )
+        .await
+        .unwrap();
+    let beta = crate::support::soon("worker B", workers.recv())
+        .await
+        .unwrap();
+    next_turn(&beta).await;
+
+    // WorkerB spawns a remote worker back on lab so we also verify transitive renewal isolation.
+    desktop
+        .node()
+        .execute(
+            beta.id(),
+            MeshCommand::parse("add lab/WorkerBRemote --caps all leaf").unwrap(),
+        )
+        .await
+        .unwrap();
+    let beta_remote = crate::support::soon("worker B remote", workers.recv())
+        .await
+        .unwrap();
+    next_turn(&beta_remote).await;
+
+    // Deny lab/Lead SPAWN_WORKER specifically on desktop/WorkerB, then bump policy epoch.
+    control_plane(&home)
+        .add_rule(PolicyRule::deny(
+            SubjectPattern::Member(lead.address().clone()),
+            TargetPattern::Exact(oms_mesh::policy::Target::Member(beta.address().clone())),
+            MeshCap::SPAWN_WORKER,
+        ))
+        .await
+        .unwrap();
+    let epoch_two = control_plane(&home).bump_policy_epoch().await.unwrap();
+    let rev = control_plane(&home).status().policy.revision;
+    until("nodes sync epoch two", || {
+        lab.node().status().policy_revision == rev
+            && desktop.node().status().policy_revision == rev
+            && lab.node().credential().grant().policy_epoch == epoch_two
+            && desktop.node().credential().grant().policy_epoch == epoch_two
+    })
+    .await;
+
+    // Control: WorkerA MUST be renewed to epoch_two.
+    let receipt = alpha
+        .send(to_member(lead.address(), "worker A renewed"))
+        .await
+        .unwrap();
+    assert_eq!(receipt.undelivered(), None);
+    assert_eq!(
+        desktop
+            .node()
+            .execute(alpha.id(), MeshCommand::parse("token show").unwrap())
+            .await
+            .unwrap()
+            .data["policy_epoch"]
+            .as_u64()
+            .unwrap(),
+        epoch_two
+    );
+
+    // Wait for any rogue propagation to WorkerB or WorkerBRemote.
+    tokio::time::sleep(crate::support::QUIET).await;
+    assert!(
+        desktop
+            .node()
+            .execute(beta.id(), MeshCommand::parse("token show").unwrap())
+            .await
+            .unwrap()
+            .data["policy_epoch"]
+            .as_u64()
+            .unwrap()
+            < epoch_two,
+        "renewing sibling WorkerA bypassed deny SPAWN_WORKER on WorkerB"
+    );
+    assert!(
+        lab.node()
+            .execute(beta_remote.id(), MeshCommand::parse("token show").unwrap())
+            .await
+            .unwrap()
+            .data["policy_epoch"]
+            .as_u64()
+            .unwrap()
+            < epoch_two,
+        "renewing sibling WorkerA transitively renewed WorkerB's remote worker"
+    );
+    let err = beta
+        .send(to_member(lead.address(), "worker B stale"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::StaleCredential, "{err}");
+
+    // 2. Orphaned child of an ended guest generation must NOT be renewed when a replacement
+    // generation with the same name and identical rights is renewed.
+    lab.node()
+        .execute(
+            lead.id(),
+            MeshCommand::parse("add desktop/Visitor --caps all first").unwrap(),
+        )
+        .await
+        .unwrap();
+    let visitor_one = crate::support::soon("visitor first", workers.recv())
+        .await
+        .unwrap();
+    next_turn(&visitor_one).await;
+
+    desktop
+        .node()
+        .execute(
+            visitor_one.id(),
+            MeshCommand::parse("add Orphan --caps all child").unwrap(),
+        )
+        .await
+        .unwrap();
+    let orphan = crate::support::soon("orphan", workers.recv())
+        .await
+        .unwrap();
+    next_turn(&orphan).await;
+
+    desktop
+        .node()
+        .execute(
+            orphan.id(),
+            MeshCommand::parse("add lab/OrphanRemote --caps all leaf").unwrap(),
+        )
+        .await
+        .unwrap();
+    let orphan_remote = crate::support::soon("orphan remote", workers.recv())
+        .await
+        .unwrap();
+    next_turn(&orphan_remote).await;
+
+    // End Visitor (first generation) and replace it with identical rights from lab/Lead.
+    let visitor_id = visitor_one.id().clone();
+    drop(visitor_one);
+    until("visitor first ended", || {
+        desktop
+            .bus()
+            .member(&visitor_id)
+            .is_ok_and(|record| record.state.has_ended())
+    })
+    .await;
+
+    lab.node()
+        .execute(
+            lead.id(),
+            MeshCommand::parse("add desktop/Visitor --caps all replacement").unwrap(),
+        )
+        .await
+        .unwrap();
+    let visitor_two = crate::support::soon("visitor replacement", workers.recv())
+        .await
+        .unwrap();
+    next_turn(&visitor_two).await;
+
+    desktop
+        .node()
+        .execute(
+            visitor_two.id(),
+            MeshCommand::parse("add LiveChild --caps all live").unwrap(),
+        )
+        .await
+        .unwrap();
+    let live_child = crate::support::soon("live child", workers.recv())
+        .await
+        .unwrap();
+    next_turn(&live_child).await;
+
+    // Bump policy epoch to epoch_three so lab renews Visitor (replacement).
+    let epoch_three = control_plane(&home).bump_policy_epoch().await.unwrap();
+    let rev = control_plane(&home).status().policy.revision;
+    until("nodes sync epoch three", || {
+        lab.node().status().policy_revision == rev
+            && desktop.node().status().policy_revision == rev
+            && lab.node().credential().grant().policy_epoch == epoch_three
+            && desktop.node().credential().grant().policy_epoch == epoch_three
+    })
+    .await;
+
+    // Control: Visitor (replacement) and its own LiveChild MUST renew to epoch_three.
+    let receipt = live_child
+        .send(to_member(lead.address(), "live child renewed"))
+        .await
+        .unwrap();
+    assert_eq!(receipt.undelivered(), None);
+    assert_eq!(
+        desktop
+            .node()
+            .execute(live_child.id(), MeshCommand::parse("token show").unwrap())
+            .await
+            .unwrap()
+            .data["policy_epoch"]
+            .as_u64()
+            .unwrap(),
+        epoch_three
+    );
+
+    // Wait for any rogue propagation to dead first generation's Orphan or OrphanRemote.
+    tokio::time::sleep(crate::support::QUIET).await;
+    assert!(
+        desktop
+            .node()
+            .execute(orphan.id(), MeshCommand::parse("token show").unwrap())
+            .await
+            .unwrap()
+            .data["policy_epoch"]
+            .as_u64()
+            .unwrap()
+            < epoch_three,
+        "renewing replacement Visitor renewed dead generation's orphaned child"
+    );
+    assert!(
+        lab.node()
+            .execute(
+                orphan_remote.id(),
+                MeshCommand::parse("token show").unwrap()
+            )
+            .await
+            .unwrap()
+            .data["policy_epoch"]
+            .as_u64()
+            .unwrap()
+            < epoch_three,
+        "renewing replacement Visitor transitively renewed orphan's remote worker"
+    );
+    let err = orphan
+        .send(to_member(lead.address(), "orphan stale"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::StaleCredential, "{err}");
+}

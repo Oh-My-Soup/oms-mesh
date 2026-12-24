@@ -1361,3 +1361,174 @@ async fn wait_awaits_credential_renewal_on_stale_credential_and_returns_ready_me
     .unwrap_err();
     assert_eq!(err.code(), ErrorCode::StaleCredential, "{err}");
 }
+
+#[tokio::test]
+async fn renew_credential_only_propagates_to_the_target_and_its_live_local_descendants() {
+    use crate::{
+        channels::MemberCredential,
+        policy::{
+            NumberedRule, PolicyRule, PolicySnapshot, PolicyView, SignedPolicy, SubjectPattern,
+            TargetPattern,
+        },
+        token::{Attenuation, MeshToken, RootGrant},
+    };
+
+    let control_plane = MeshIdentity::from_secret_bytes(&[16; 32]);
+    let desktop = MeshIdentity::from_secret_bytes(&[1; 32]);
+    let lab = MeshIdentity::from_secret_bytes(&[2; 32]);
+    let bus = open(None).await;
+
+    let policy = Arc::new(Mutex::new(PolicyView::new(control_plane.public_key())));
+    let snapshot = PolicySnapshot {
+        revision: 1,
+        policy_epoch: 1,
+        revocation_epoch: 1,
+        rules: vec![
+            NumberedRule {
+                id: 1,
+                rule: PolicyRule::allow(
+                    SubjectPattern::Node(desktop.node_id()),
+                    TargetPattern::Any,
+                    MeshCap::ALL,
+                ),
+            },
+            NumberedRule {
+                id: 2,
+                rule: PolicyRule::allow(
+                    SubjectPattern::Node(lab.node_id()),
+                    TargetPattern::members_of(desktop.node_id()),
+                    MeshCap::worker(),
+                ),
+            },
+        ],
+        revocations: Vec::new(),
+    };
+    lock(&policy)
+        .adopt(&SignedPolicy::sign(snapshot, &control_plane))
+        .unwrap();
+    bus.set_policy(Arc::clone(&policy));
+
+    let guest_token_for = |epoch: u64| {
+        let lab_root = MeshToken::issue(
+            RootGrant {
+                issuer: control_plane.node_id(),
+                subject: lab.node_id(),
+                name: "lab".parse().unwrap(),
+                caps: MeshCap::ALL,
+                scope: vec![TargetPattern::Any],
+                not_before_ms: 0,
+                not_after_ms: u64::MAX,
+                policy_epoch: epoch,
+                revocation_epoch: 1,
+                max_hops: 4,
+            },
+            &control_plane,
+        );
+        lab_root
+            .attenuate(
+                &lab,
+                Attenuation {
+                    delegate: desktop.node_id(),
+                    agent: None,
+                    caps: MeshCap::worker(),
+                    scope: vec![TargetPattern::members_of(desktop.node_id())],
+                    not_after_ms: u64::MAX,
+                },
+            )
+            .unwrap()
+    };
+
+    let epoch_one = guest_token_for(1);
+    let epoch_two = guest_token_for(2);
+    assert_eq!(epoch_one, guest_token_for(1));
+    let remote_lead = MemberAddress::new(lab.node_id(), "Lead".parse().unwrap());
+
+    let register_guest = |name: &str, spawned_by: MemberAddress, token: &MeshToken| {
+        bus.register(MemberSpec {
+            spawned_by: Some(spawned_by),
+            credential: Some(MemberCredential {
+                token: token.clone(),
+                identity: None,
+            }),
+            ..spec(name)
+        })
+        .unwrap()
+    };
+
+    // Two identical siblings WorkerA and WorkerB (same byte-equal token), plus local descendants.
+    let alpha = register_guest("WorkerA", remote_lead.clone(), &epoch_one);
+    let alpha_child = register_guest("WorkerAChild", alpha.address().clone(), &epoch_one);
+    let alpha_grandchild = register_guest(
+        "WorkerAGrandchild",
+        alpha_child.address().clone(),
+        &epoch_one,
+    );
+    // Ending the intermediate child must not sever WorkerA's live controller link to grandchild.
+    drop(alpha_child);
+
+    let beta = register_guest("WorkerB", remote_lead.clone(), &epoch_one);
+    let beta_child = register_guest("WorkerBChild", beta.address().clone(), &epoch_one);
+
+    // Visitor (first generation) spawns OrphanChild, then ends and is replaced by Visitor (second
+    // generation) holding the exact same token.
+    let visitor_one = register_guest("Visitor", remote_lead.clone(), &epoch_one);
+    let orphan_child = register_guest("OrphanChild", visitor_one.address().clone(), &epoch_one);
+    drop(visitor_one);
+    let visitor_two = register_guest("Visitor", remote_lead, &epoch_one);
+    let visitor_two_child =
+        register_guest("VisitorTwoChild", visitor_two.address().clone(), &epoch_one);
+
+    // 1. Renewing WorkerA propagates ONLY to WorkerA and its live descendant WorkerAGrandchild —
+    // never to sibling WorkerB, WorkerBChild, Visitor, VisitorTwoChild, or OrphanChild.
+    let renewed_alpha = bus.renew_credential(alpha.id(), epoch_two.clone()).unwrap();
+    assert_eq!(
+        renewed_alpha.len(),
+        2,
+        "unexpected renewed set: {renewed_alpha:?}"
+    );
+    assert!(renewed_alpha.contains(alpha.key()));
+    assert!(renewed_alpha.contains(alpha_grandchild.key()));
+    assert_eq!(bus.credential(alpha.id()).unwrap().token, epoch_two);
+    assert_eq!(
+        bus.credential(alpha_grandchild.id()).unwrap().token,
+        epoch_two
+    );
+    for untouched in [
+        beta.id(),
+        beta_child.id(),
+        visitor_two.id(),
+        visitor_two_child.id(),
+        orphan_child.id(),
+    ] {
+        assert_eq!(
+            bus.credential(untouched).unwrap().token,
+            epoch_one,
+            "renewing WorkerA unexpectedly updated `{untouched}`"
+        );
+    }
+
+    // 2. Renewing Visitor (second generation) propagates ONLY to Visitor (second generation) and
+    // its own live child VisitorTwoChild — never to dead first generation's OrphanChild or WorkerB.
+    let renewed_visitor = bus
+        .renew_credential(visitor_two.id(), epoch_two.clone())
+        .unwrap();
+    assert_eq!(
+        renewed_visitor.len(),
+        2,
+        "unexpected renewed set: {renewed_visitor:?}"
+    );
+    assert!(renewed_visitor.contains(visitor_two.key()));
+    assert!(renewed_visitor.contains(visitor_two_child.key()));
+    assert_eq!(bus.credential(visitor_two.id()).unwrap().token, epoch_two);
+    assert_eq!(
+        bus.credential(visitor_two_child.id()).unwrap().token,
+        epoch_two
+    );
+    for untouched in [orphan_child.id(), beta.id(), beta_child.id()] {
+        assert_eq!(
+            bus.credential(untouched).unwrap().token,
+            epoch_one,
+            "renewing Visitor (second generation) unexpectedly updated `{untouched}`"
+        );
+    }
+}
