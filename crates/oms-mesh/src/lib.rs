@@ -58,6 +58,7 @@ pub mod joined;
 pub mod node;
 pub mod one;
 pub mod policy;
+pub mod profiles;
 pub mod protocol;
 pub mod report;
 pub mod roster;
