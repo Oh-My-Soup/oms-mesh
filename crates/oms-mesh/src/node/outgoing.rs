@@ -14,12 +14,12 @@ use tokio::{
 use super::{Inner, State};
 use crate::{
     address::{ChannelName, MemberAddress, MemberId},
-    channels::{Outgoing, OwnCredential, RelayTicket, Uplink, WorkerRights},
+    channels::{Outgoing, OwnCredential, RelayTicket, RemoteSpawn, Uplink, WorkerRights},
     error::{ErrorCode, MeshError},
     policy::{Target, TargetPattern},
     protocol::{
         EnvelopeBody, EnvelopeHeader, EnvelopeTarget, Frame, OpenedReply, REPLY_DEADLINE,
-        RelayEnvelope, RelayReply, ReplyBody,
+        RelayEnvelope, RelayReply, ReplyBody, SpawnWorker,
     },
     runtime::lock,
     token::{Attenuation, MeshToken},
@@ -45,11 +45,23 @@ enum Interest {
     Node,
 }
 
+/// Metadata for an unconfirmed `SpawnWorker` envelope so it is promoted into `State::workers`
+/// only once `ReplyBody::Spawned` arrives, and its inner credential can be re-narrowed on retry.
+#[derive(Debug, Clone)]
+struct PendingSpawn {
+    worker: MemberAddress,
+    rights: WorkerRights,
+    /// The parent token used to mint the embedded `SpawnWorker.credential`, so we can tell on
+    /// confirmation whether a credential rotation happened while the spawn was in flight.
+    parent_token: MeshToken,
+}
+
 /// The content of an envelope, kept until it is answered, because it may have to be signed again.
 #[derive(Debug)]
 pub(super) struct Letter {
     outgoing: Outgoing,
     interest: Interest,
+    spawn: Option<PendingSpawn>,
     attempts: u8,
     /// The run of the receiving node that the last attempt was made out to. No run accepts an
     /// envelope that names none.
@@ -65,11 +77,16 @@ impl Letter {
         Box::new(Self {
             outgoing,
             interest,
+            spawn: None,
             attempts: 0,
             to_session: None,
             named_session: None,
             written_at: Instant::now(),
         })
+    }
+
+    pub(super) fn has_node_credential(&self) -> bool {
+        self.outgoing.credential.is_none()
     }
 
     /// Whether it can be sent again after the node has answered that it is in another run. The
@@ -125,11 +142,7 @@ impl Uplink for NodeUplink {
         node.await_credential().await
     }
 
-    fn delegate(
-        &self,
-        worker: &MemberAddress,
-        rights: WorkerRights,
-    ) -> Result<MeshToken, MeshError> {
+    fn spawn_worker(&self, spawn: RemoteSpawn) -> Result<RelayTicket, MeshError> {
         let node = self.0.upgrade().ok_or(MeshError::NotConnected)?;
         let running: BTreeSet<_> = node
             .bus
@@ -139,26 +152,68 @@ impl Uplink for NodeUplink {
             .map(|record| record.address())
             .collect();
         let mut state = lock(&node.state);
-        if state.workers.len() >= MAX_WORKERS {
+        let in_flight = state.pending_spawn_count();
+        if state.workers.len().saturating_add(in_flight) >= MAX_WORKERS {
             state.workers.retain(|worker, _| running.contains(worker));
         }
-        if !state.workers.contains_key(worker) && state.workers.len() >= MAX_WORKERS {
+        let in_flight = state.pending_spawn_count();
+        if !state.workers.contains_key(&spawn.worker)
+            && state.workers.len().saturating_add(in_flight) >= MAX_WORKERS
+        {
             return Err(MeshError::LimitReached {
                 what: "workers on other nodes",
                 limit: MAX_WORKERS,
             });
         }
-        let (token, _) = node.narrow(&state, worker, &rights)?;
-        // If somebody has this name already, the other node refuses the new worker, and the old one
-        // keeps its rights.
-        if !running.contains(worker) {
-            state.workers.insert(worker.clone(), rights);
-        }
-        Ok(token)
+        let (credential, parent_token, _) = node.narrow(
+            &state,
+            &spawn.worker,
+            &spawn.rights,
+            spawn.credential.as_ref(),
+        )?;
+        let body = EnvelopeBody::SpawnWorker(Box::new(SpawnWorker {
+            role: spawn.role,
+            model: spawn.model,
+            task: spawn.task,
+            channels: spawn.rights.channels.iter().cloned().collect(),
+            capabilities: spawn.rights.caps,
+            credential,
+        }));
+        let deadline = body.deadline();
+        let outgoing = Outgoing {
+            from: spawn.from,
+            credential: spawn.credential,
+            local_ancestors: spawn.local_ancestors,
+            to: EnvelopeTarget::Member(spawn.worker.clone()),
+            body,
+        };
+        let (caller, answer) = oneshot::channel();
+        let mut letter = Letter::new(outgoing, Interest::Caller(caller));
+        letter.spawn = Some(PendingSpawn {
+            worker: spawn.worker,
+            rights: spawn.rights,
+            parent_token,
+        });
+        node.post(&mut state, letter).map_err(|(_, error)| error)?;
+        Ok(RelayTicket { answer, deadline })
     }
 }
 
 impl State {
+    fn pending_spawn_count(&self) -> usize {
+        let in_pending = self
+            .pending
+            .values()
+            .filter(|pending| matches!(pending, Pending::Letter(letter) if letter.spawn.is_some()))
+            .count();
+        let in_stalled = self
+            .stalled
+            .iter()
+            .filter(|letter| letter.spawn.is_some())
+            .count();
+        in_pending.saturating_add(in_stalled)
+    }
+
     /// Fails if no more requests can wait for an answer.
     fn make_room(&mut self) -> Result<(), MeshError> {
         if self.link.is_none() {
@@ -402,6 +457,17 @@ impl Inner {
     /// Tells whoever is interested what became of a letter.
     fn settle(&self, state: &mut State, letter: Letter, answer: Answer) {
         let is_refused = matches!(answer, Ok(Some(ReplyBody::Refused { .. })));
+        if let (Some(pending_spawn), Ok(Some(ReplyBody::Spawned(member)))) = (letter.spawn, &answer)
+        {
+            let confirmed = MemberAddress::new(pending_spawn.worker.node, member.clone());
+            let rotated = self.parent_token_changed(state, &pending_spawn);
+            state
+                .workers
+                .insert(confirmed.clone(), pending_spawn.rights);
+            if rotated {
+                self.renew_workers(state, |worker, _| *worker == confirmed);
+            }
+        }
         let answer = match answer {
             Ok(Some(ReplyBody::Refused { code, message })) => {
                 Err(MeshError::Remote { code, message })
@@ -429,6 +495,16 @@ impl Inner {
         }
     }
 
+    fn parent_token_changed(&self, state: &State, pending: &PendingSpawn) -> bool {
+        match &pending.rights.giver {
+            None => state.token != pending.parent_token,
+            Some(giver) => self
+                .bus
+                .credential(giver)
+                .is_some_and(|own| own.token != pending.parent_token),
+        }
+    }
+
     /// Sends envelopes again whose credentials have been renewed.
     pub(super) fn resend_stalled(&self, state: &mut State) {
         for mut letter in std::mem::take(&mut state.stalled) {
@@ -448,6 +524,44 @@ impl Inner {
                 }
                 letter.outgoing.credential = current;
             }
+            if let (Some(pending_spawn), EnvelopeBody::SpawnWorker(request)) =
+                (&mut letter.spawn, &mut letter.outgoing.body)
+            {
+                match self.narrow(
+                    state,
+                    &pending_spawn.worker,
+                    &pending_spawn.rights,
+                    letter.outgoing.credential.as_ref(),
+                ) {
+                    Ok((delegated, parent_token, _)) => {
+                        request.credential = delegated;
+                        pending_spawn.parent_token = parent_token;
+                    }
+                    Err(error) => {
+                        self.settle(state, letter, Err(error));
+                        continue;
+                    }
+                }
+            }
+            if let (Interest::Worker(worker), EnvelopeBody::RenewCredential(token)) =
+                (&letter.interest, &mut letter.outgoing.body)
+            {
+                let Some(rights) = state.workers.get(worker).cloned() else {
+                    continue;
+                };
+                match self.narrow(state, worker, &rights, letter.outgoing.credential.as_ref()) {
+                    Ok((delegated, _, _)) => **token = delegated,
+                    Err(MeshError::NotRunning(_)) => {
+                        state.workers.remove(worker);
+                        continue;
+                    }
+                    Err(error) => {
+                        self.report
+                            .problem("the credential of a worker was not renewed", &error);
+                        continue;
+                    }
+                }
+            }
             self.repeat(state, Box::new(letter));
         }
     }
@@ -456,20 +570,22 @@ impl Inner {
 
     /// The part of a credential that a worker on another node gets. It is good for the channels of
     /// the worker, and as far as the credential itself is, for `#main` and the members of both
-    /// nodes. Also returns the giver's own credential (if any) captured atomically.
+    /// nodes. Also returns the parent token narrowed from and the giver's own credential (if any).
     fn narrow(
         &self,
         state: &State,
         worker: &MemberAddress,
         rights: &WorkerRights,
-    ) -> Result<(MeshToken, Option<Arc<OwnCredential>>), MeshError> {
-        let own = match &rights.giver {
-            Some(giver) => Some(
+        captured: Option<&Arc<OwnCredential>>,
+    ) -> Result<(MeshToken, MeshToken, Option<Arc<OwnCredential>>), MeshError> {
+        let own = match (captured, &rights.giver) {
+            (Some(own), _) => Some(Arc::clone(own)),
+            (None, Some(giver)) => Some(
                 self.bus
                     .credential(giver)
                     .ok_or_else(|| MeshError::NotRunning(giver.to_string()))?,
             ),
-            None => None,
+            (None, None) => None,
         };
         let (token, holder, node_signed) = match &own {
             Some(own) => match &own.identity {
@@ -523,7 +639,7 @@ impl Inner {
         } else {
             token.attenuate(holder, attenuation)?
         };
-        Ok((delegated, own))
+        Ok((delegated, token.clone(), own))
     }
 
     /// Gives workers on other nodes new credentials. `is_affected` gets the worker, and the member
@@ -537,7 +653,7 @@ impl Inner {
             if !is_affected(&worker, rights.giver.as_ref()) {
                 continue;
             }
-            let (token, credential) = match self.narrow(state, &worker, &rights) {
+            let (token, _, credential) = match self.narrow(state, &worker, &rights, None) {
                 Ok(narrowed) => narrowed,
                 // Nobody can renew the rights of a member that has ended.
                 Err(MeshError::NotRunning(_)) => {
@@ -563,5 +679,323 @@ impl Inner {
                     .problem("the credential of a worker was not renewed", &error);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use oms_sdk::SystemClock;
+    use tokio::time::Duration;
+
+    use super::*;
+    use crate::{
+        caps::MeshCap,
+        channels::{MemberSpec, SpawnRequest},
+        identity::MeshIdentity,
+        node::{
+            RouterChoice,
+            test_mesh::{TestMesh, identity},
+        },
+        policy::{PolicyRule, SubjectPattern},
+        protocol::{
+            Attached, Connection, IDLE_DEADLINE, RelayEnvelope, RelayReply, RouterAddress, accept,
+        },
+        text::Label,
+        transport::{Endpoint, MeshListener},
+    };
+
+    const SOON: Duration = Duration::from_secs(10);
+
+    /// A router controlled by the test so in-flight `SpawnWorker` races are deterministic.
+    struct SpawnRouter {
+        mesh: TestMesh,
+        router: MeshIdentity,
+        lab: MeshIdentity,
+        desktop: MeshIdentity,
+        listener: MeshListener,
+        endpoint: Endpoint,
+    }
+
+    impl SpawnRouter {
+        async fn start() -> Self {
+            let [router, lab, desktop] = [2, 3, 4].map(identity);
+            let everything =
+                PolicyRule::allow(SubjectPattern::Any, TargetPattern::Any, MeshCap::ALL);
+            let mesh = TestMesh::start(
+                Arc::new(SystemClock),
+                &[(&router, "router"), (&lab, "lab"), (&desktop, "desktop")],
+                vec![everything],
+            )
+            .await;
+            let listener = MeshListener::bind(&Endpoint::Tcp("127.0.0.1:0".into()))
+                .await
+                .unwrap();
+            Self {
+                mesh,
+                router,
+                lab,
+                desktop,
+                endpoint: listener.endpoint().unwrap(),
+                listener,
+            }
+        }
+
+        async fn connect_lab(&mut self) -> (crate::node::MeshNode, Connection) {
+            let choice = RouterChoice::Fixed(RouterAddress {
+                node: self.router.node_id(),
+                endpoint: self.endpoint.clone(),
+            });
+            let node = self.mesh.node(&self.lab, choice).await;
+            let mut connection = timeout(SOON, async {
+                loop {
+                    let stream = self.listener.accept().await.unwrap();
+                    let Ok(mut conn) = accept(stream, &self.router).await else {
+                        continue;
+                    };
+                    let Ok(Some(Frame::Attach { request, .. })) =
+                        conn.reader.receive(IDLE_DEADLINE).await
+                    else {
+                        continue;
+                    };
+                    let attached = Attached {
+                        credential: Some(self.mesh.token_of(&self.router)),
+                        channels: Vec::new(),
+                    };
+                    conn.writer
+                        .send(&Frame::Attached {
+                            request,
+                            attached: Box::new(attached),
+                        })
+                        .await
+                        .unwrap();
+                    return conn;
+                }
+            })
+            .await
+            .unwrap();
+            node.connected(SOON).await.unwrap();
+            // Drain initial RosterSync.
+            let _ = timeout(SOON, connection.reader.receive(IDLE_DEADLINE)).await;
+            (node, connection)
+        }
+
+        fn reply_from_desktop(&self, envelope: &RelayEnvelope, body: &ReplyBody) -> Frame {
+            let token = self.mesh.token_of(&self.desktop);
+            let reply = RelayReply::seal(envelope.header.id(), token, body, &self.desktop).unwrap();
+            Frame::RelayReply(Box::new(reply))
+        }
+
+        fn spawn_request(&self) -> SpawnRequest {
+            let worker =
+                MemberAddress::new(self.desktop.node_id(), "Visitor".parse().unwrap()).into();
+            SpawnRequest {
+                member: worker,
+                role: "guest".parse().unwrap(),
+                model: None,
+                task: "hello".parse().unwrap(),
+                channels: BTreeSet::new(),
+                capabilities: MeshCap::worker(),
+            }
+        }
+    }
+
+    async fn next_envelope(conn: &mut Connection) -> Box<RelayEnvelope> {
+        timeout(SOON, async {
+            loop {
+                match conn.reader.receive(IDLE_DEADLINE).await.unwrap().unwrap() {
+                    Frame::RelayEnvelope(envelope)
+                        if matches!(envelope.header.to, EnvelopeTarget::Channel(_)) =>
+                    {
+                        conn.writer
+                            .send(&Frame::Ack {
+                                request: envelope.header.seq,
+                            })
+                            .await
+                            .unwrap();
+                    }
+                    Frame::RelayEnvelope(envelope) => return envelope,
+                    Frame::Renew { request, .. } => {
+                        conn.writer.send(&Frame::Ack { request }).await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_stalled_spawn_worker_re_narrows_its_inner_credential_after_epoch_bump() {
+        let mut harness = SpawnRouter::start().await;
+        let (lab, mut conn) = harness.connect_lab().await;
+        let lead = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let req = harness.spawn_request();
+        let bus = lab.bus().clone();
+        let lead_id = lead.id().clone();
+        let mut spawning = tokio::spawn(async move { bus.spawn(&lead_id, req).await });
+
+        let first = next_envelope(&mut conn).await;
+        let opened = first
+            .open(&harness.mesh.control_plane.trust_root(), lab.bus().now_ms())
+            .unwrap();
+        let EnvelopeBody::SpawnWorker(first_spawn) = opened.body else {
+            panic!("expected SpawnWorker, got {:?}", opened.body);
+        };
+        assert_eq!(first_spawn.credential.grant().policy_epoch, 1);
+
+        // Bump policy epoch before desktop admits attempt #1, refuse attempt #1 as StaleCredential,
+        // and deliver RevokeEpoch so lab refreshes and retries the stalled SpawnWorker.
+        let new_epoch = harness
+            .mesh
+            .control_plane
+            .bump_policy_epoch()
+            .await
+            .unwrap();
+        let refused = harness.reply_from_desktop(
+            &first,
+            &ReplyBody::Refused {
+                code: ErrorCode::StaleCredential,
+                message: "it was issued before the policy changed".into(),
+            },
+        );
+        conn.writer.send(&refused).await.unwrap();
+        let signed_policy = harness.mesh.control_plane.watch_policy().borrow().clone();
+        conn.writer
+            .send(&Frame::RevokeEpoch(Box::new((*signed_policy).clone())))
+            .await
+            .unwrap();
+
+        // Attempt #2 must carry the renewed epoch on BOTH the outer envelope AND inner credential.
+        let second = next_envelope(&mut conn).await;
+        let opened = second
+            .open(&harness.mesh.control_plane.trust_root(), lab.bus().now_ms())
+            .unwrap();
+        let EnvelopeBody::SpawnWorker(second_spawn) = opened.body else {
+            panic!("expected retried SpawnWorker, got {:?}", opened.body);
+        };
+        assert_eq!(second.token.grant().policy_epoch, new_epoch);
+        assert_eq!(
+            second_spawn.credential.grant().policy_epoch,
+            new_epoch,
+            "stalled SpawnWorker kept stale epoch in inner credential"
+        );
+
+        let ok =
+            harness.reply_from_desktop(&second, &ReplyBody::Spawned("Visitor".parse().unwrap()));
+        conn.writer.send(&ok).await.unwrap();
+        let spawned = timeout(SOON, &mut spawning)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(spawned.member.as_str(), "Visitor");
+    }
+
+    #[tokio::test]
+    async fn a_refresh_while_spawn_is_in_flight_does_not_evict_the_worker_from_renewals() {
+        let mut harness = SpawnRouter::start().await;
+        let (lab, mut conn) = harness.connect_lab().await;
+        let lead = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let req = harness.spawn_request();
+        let bus = lab.bus().clone();
+        let lead_id = lead.id().clone();
+        let mut spawning = tokio::spawn(async move { bus.spawn(&lead_id, req).await });
+
+        // Capture SpawnWorker in flight (before desktop has created Visitor).
+        let spawn_env = next_envelope(&mut conn).await;
+        let worker_addr = MemberAddress::new(harness.desktop.node_id(), "Visitor".parse().unwrap());
+
+        // Trigger a policy bump and send RevokeEpoch to lab while SpawnWorker is still in flight.
+        let epoch2 = harness
+            .mesh
+            .control_plane
+            .bump_policy_epoch()
+            .await
+            .unwrap();
+        let signed_policy = harness.mesh.control_plane.watch_policy().borrow().clone();
+        conn.writer
+            .send(&Frame::RevokeEpoch(Box::new((*signed_policy).clone())))
+            .await
+            .unwrap();
+
+        // Wait until lab refreshes its credential to epoch 2, then give any premature
+        // RenewCredential a moment to arrive while SpawnWorker is still unconfirmed.
+        let mut saw_renew = false;
+        let premature_window = Duration::from_millis(100);
+        loop {
+            let wait = if saw_renew { premature_window } else { SOON };
+            match timeout(wait, conn.reader.receive(IDLE_DEADLINE)).await {
+                Err(_) if saw_renew => break,
+                Err(_) => panic!("timed out waiting for lab to renew to epoch {epoch2}"),
+                Ok(frame) => match frame.unwrap().unwrap() {
+                    Frame::Renew { request, token } => {
+                        conn.writer.send(&Frame::Ack { request }).await.unwrap();
+                        if token.grant().policy_epoch == epoch2 {
+                            saw_renew = true;
+                        }
+                    }
+                    Frame::RelayEnvelope(env) => {
+                        let opened = env
+                            .open(&harness.mesh.control_plane.trust_root(), lab.bus().now_ms())
+                            .unwrap();
+                        if matches!(opened.body, EnvelopeBody::RenewCredential(_)) {
+                            let not_found = harness.reply_from_desktop(
+                                &env,
+                                &ReplyBody::Refused {
+                                    code: ErrorCode::NotFound,
+                                    message: "there is no member `Visitor`".into(),
+                                },
+                            );
+                            conn.writer.send(&not_found).await.unwrap();
+                            panic!(
+                                "lab sent premature RenewCredential before SpawnWorker was confirmed"
+                            );
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+
+        // Now desktop finishes SpawnWorker and replies Spawned.
+        let spawned_reply =
+            harness.reply_from_desktop(&spawn_env, &ReplyBody::Spawned("Visitor".parse().unwrap()));
+        conn.writer.send(&spawned_reply).await.unwrap();
+        timeout(SOON, &mut spawning)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // Because lab rotated to epoch 2 while SpawnWorker was in flight, lab must immediately
+        // promote Visitor into state.workers and send an epoch-2 RenewCredential.
+        assert!(lock(&lab.inner.state).workers.contains_key(&worker_addr));
+        let renew_env = next_envelope(&mut conn).await;
+        let opened = renew_env
+            .open(&harness.mesh.control_plane.trust_root(), lab.bus().now_ms())
+            .unwrap();
+        let EnvelopeBody::RenewCredential(renewed) = opened.body else {
+            panic!("expected immediate RenewCredential, got {:?}", opened.body);
+        };
+        assert_eq!(renewed.grant().policy_epoch, epoch2);
+        conn.writer
+            .send(&harness.reply_from_desktop(&renew_env, &ReplyBody::Done))
+            .await
+            .unwrap();
     }
 }

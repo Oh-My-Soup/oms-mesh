@@ -23,7 +23,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-pub(crate) use self::remote::{Outgoing, RelayTicket, Uplink, WorkerRights};
+pub(crate) use self::remote::{Outgoing, RelayTicket, RemoteSpawn, Uplink, WorkerRights};
 use super::{
     BusEvent, BusMessage, ChannelPage, DeliveryOutcome, DeliveryReceipt, MemberHandle, MemberSpec,
     OutgoingMessage, PostReceipt, RemoteDelivery, TurnOutcome, Unread, WaitRequest,

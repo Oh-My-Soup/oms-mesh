@@ -333,11 +333,7 @@ impl Uplink for RecordingUplink {
         Ok(())
     }
 
-    fn delegate(
-        &self,
-        _worker: &MemberAddress,
-        _rights: WorkerRights,
-    ) -> Result<crate::token::MeshToken, MeshError> {
+    fn spawn_worker(&self, _spawn: RemoteSpawn) -> Result<RelayTicket, MeshError> {
         Err(MeshError::NotConnected)
     }
 }

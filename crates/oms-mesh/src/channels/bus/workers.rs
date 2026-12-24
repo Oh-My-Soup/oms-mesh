@@ -2,7 +2,7 @@
 
 use tokio::time::timeout;
 
-use super::{ChannelBus, SpawnRequest, WorkerRights, unexpected};
+use super::{ChannelBus, RemoteSpawn, SpawnRequest, WorkerRights, unexpected};
 use crate::{
     address::{MemberAddress, MemberId, MemberRef, Recipient},
     caps::MeshCap,
@@ -13,10 +13,7 @@ use crate::{
     },
     error::MeshError,
     policy::Target,
-    protocol::{
-        EnvelopeBody, EnvelopeTarget, ReplyBody, SpawnWorker, SteerMember, StopMember,
-        WORK_DEADLINE,
-    },
+    protocol::{EnvelopeBody, EnvelopeTarget, ReplyBody, SteerMember, StopMember, WORK_DEADLINE},
     text::{Body, Label},
 };
 
@@ -53,18 +50,19 @@ impl ChannelBus {
                 giver: authority.credential.as_ref().map(|_| by.id.clone()),
                 delegators: authority.delegators(&by.id),
                 caps: request.capabilities,
-                channels: request.channels.clone(),
+                channels: request.channels,
             };
-            let body = EnvelopeBody::SpawnWorker(Box::new(SpawnWorker {
+            let spawn = RemoteSpawn {
+                from: by.id.clone(),
+                credential: authority.credential,
+                local_ancestors: authority.local_ancestors,
+                worker,
                 role: request.role,
                 model: request.model,
                 task: request.task,
-                channels: request.channels.into_iter().collect(),
-                capabilities: request.capabilities,
-                credential: uplink.delegate(&worker, rights)?,
-            }));
-            let to = EnvelopeTarget::Member(worker);
-            return match self.relay(&by.id, authority, to, body)?.outcome().await? {
+                rights,
+            };
+            return match uplink.spawn_worker(spawn)?.outcome().await? {
                 Some(ReplyBody::Spawned(member)) => Ok(MemberAddress::new(node, member)),
                 _ => Err(unexpected()),
             };

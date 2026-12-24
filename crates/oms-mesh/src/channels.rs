@@ -30,7 +30,7 @@ pub use self::{
     state::{MemberCredential, MemberSpec},
 };
 pub(crate) use self::{
-    bus::{Outgoing, RelayTicket, Uplink, WorkerRights},
+    bus::{Outgoing, RelayTicket, RemoteSpawn, Uplink, WorkerRights},
     state::OwnCredential,
 };
 

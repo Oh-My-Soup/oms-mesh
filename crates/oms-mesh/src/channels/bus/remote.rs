@@ -29,7 +29,7 @@ use crate::{
     },
     roster::{ChannelRecord, MemberRecord},
     runtime::lock,
-    text::Label,
+    text::{Body, Label},
     token::MeshToken,
 };
 
@@ -42,12 +42,22 @@ pub(crate) trait Uplink: Send + Sync {
     /// Waits until the credential of this node is good.
     async fn await_credential(&self) -> Result<(), MeshError>;
 
-    /// Passes rights on to a worker on another node.
-    fn delegate(
-        &self,
-        worker: &MemberAddress,
-        rights: WorkerRights,
-    ) -> Result<MeshToken, MeshError>;
+    /// Attenuates a worker's credential and sends `SpawnWorker` atomically. The worker is only
+    /// registered for credential renewals once `ReplyBody::Spawned` confirms it is running.
+    fn spawn_worker(&self, spawn: RemoteSpawn) -> Result<RelayTicket, MeshError>;
+}
+
+/// Everything the uplink needs to narrow a worker's credential and send `SpawnWorker`.
+#[derive(Debug)]
+pub(crate) struct RemoteSpawn {
+    pub(crate) from: MemberId,
+    pub(crate) credential: Option<Arc<OwnCredential>>,
+    pub(crate) local_ancestors: Vec<MemberId>,
+    pub(crate) worker: MemberAddress,
+    pub(crate) role: Label,
+    pub(crate) model: Option<Label>,
+    pub(crate) task: Body,
+    pub(crate) rights: WorkerRights,
 }
 
 /// The content of an envelope that is not signed yet.

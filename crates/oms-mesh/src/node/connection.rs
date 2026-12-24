@@ -415,7 +415,13 @@ impl Inner {
             };
             let is_good = {
                 let state = lock(&self.state);
-                self.check_own_credential(&state).is_ok() && !self.precedes_revocation(&state)
+                let has_stalled_own = state
+                    .stalled
+                    .iter()
+                    .any(|letter| letter.has_node_credential());
+                !has_stalled_own
+                    && self.check_own_credential(&state).is_ok()
+                    && !self.precedes_revocation(&state)
             };
             if is_good && !is_due {
                 self.resend_stalled(&mut lock(&self.state));
