@@ -198,7 +198,7 @@ impl BusState {
     /// The authority to use when sending an automatic reply: the member's live credential (so a
     /// renewal is picked up) while it still runs, or the authority captured when the reply was
     /// created once it has ended.
-    pub(in crate::channels) fn authority_for_reply(
+    pub(super) fn authority_for_reply(
         &self,
         key: &MemberKey,
         captured: &MemberAuthority,
@@ -483,7 +483,7 @@ impl BusState {
     ///
     /// Every live member sees itself and any member it is permitted to `DISCOVER` under its
     /// capabilities, policy deny rules (including its local spawn ancestors), and own credential.
-    pub(in crate::channels) fn can_discover(
+    pub(super) fn can_discover(
         &self,
         viewer: &MemberId,
         member: &MemberAddress,

@@ -42,15 +42,15 @@ type Answer = Result<Option<ReplyBody>, MeshError>;
 /// Identifies one confirmed remote-worker registration in [`State::workers`], distinguishing it
 /// from any earlier or later worker registered under the same [`MemberAddress`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct WorkerEntryId(u64);
+struct WorkerEntryId(u64);
 
 /// A confirmed worker on another node tracked for credential renewals.
 #[derive(Debug, Clone)]
 pub(super) struct TrackedWorker {
-    pub(super) id: WorkerEntryId,
+    id: WorkerEntryId,
     /// Sequence number (`EnvelopeHeader::seq`) of the confirmed `SpawnWorker` envelope.
-    pub(super) spawn_seq: u64,
-    pub(super) rights: WorkerRights,
+    spawn_seq: u64,
+    rights: WorkerRights,
 }
 
 /// Who wants to know what became of an envelope.

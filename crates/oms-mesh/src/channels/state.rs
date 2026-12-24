@@ -662,7 +662,7 @@ impl BusState {
     }
 
     /// Distinct members of this node in `id`'s immutable spawn ancestry.
-    pub(super) fn local_ancestors(&self, id: &MemberId) -> Vec<MemberId> {
+    fn local_ancestors(&self, id: &MemberId) -> Vec<MemberId> {
         self.members
             .get(id)
             .map_or_else(Vec::new, |member| member.ancestry.local_ancestors.clone())

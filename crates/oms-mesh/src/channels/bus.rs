@@ -315,7 +315,7 @@ impl ChannelBus {
         self.register_with_spawner(spec, None)
     }
 
-    pub(super) fn register_with_spawner(
+    fn register_with_spawner(
         &self,
         mut spec: MemberSpec,
         spawner: Option<&MemberKey>,
