@@ -167,7 +167,7 @@ impl From<FrameFlags> for MessageFlags {
 }
 
 /// Mentions ignore upper and lower case, as people do.
-pub(super) fn same_name(left: &MemberId, right: &MemberId) -> bool {
+pub(crate) fn same_name(left: &MemberId, right: &MemberId) -> bool {
     left.as_str().eq_ignore_ascii_case(right.as_str())
 }
 

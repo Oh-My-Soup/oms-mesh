@@ -14,7 +14,9 @@ use tokio::{
 use super::{Inner, State};
 use crate::{
     address::{ChannelName, MemberAddress, MemberId},
-    channels::{Outgoing, OwnCredential, RelayTicket, RemoteSpawn, Uplink, WorkerRights},
+    channels::{
+        Outgoing, OwnCredential, RelayTicket, RemoteSpawn, Uplink, WorkerRights, same_name,
+    },
     error::{ErrorCode, MeshError},
     policy::{Target, TargetPattern},
     protocol::{
@@ -157,9 +159,10 @@ impl Uplink for NodeUplink {
             state.workers.retain(|worker, _| running.contains(worker));
         }
         let in_flight = state.pending_spawn_count();
-        if !state.workers.contains_key(&spawn.worker)
-            && state.workers.len().saturating_add(in_flight) >= MAX_WORKERS
-        {
+        let replaces_existing = state.workers.keys().any(|existing| {
+            existing.node == spawn.worker.node && same_name(&existing.member, &spawn.worker.member)
+        });
+        if !replaces_existing && state.workers.len().saturating_add(in_flight) >= MAX_WORKERS {
             return Err(MeshError::LimitReached {
                 what: "workers on other nodes",
                 limit: MAX_WORKERS,
@@ -455,17 +458,52 @@ impl Inner {
     }
 
     /// Tells whoever is interested what became of a letter.
-    fn settle(&self, state: &mut State, letter: Letter, answer: Answer) {
+    fn settle(&self, state: &mut State, letter: Letter, mut answer: Answer) {
         let is_refused = matches!(answer, Ok(Some(ReplyBody::Refused { .. })));
         if let (Some(pending_spawn), Ok(Some(ReplyBody::Spawned(member)))) = (letter.spawn, &answer)
         {
-            let confirmed = MemberAddress::new(pending_spawn.worker.node, member.clone());
-            let rotated = self.parent_token_changed(state, &pending_spawn);
-            state
-                .workers
-                .insert(confirmed.clone(), pending_spawn.rights);
-            if rotated {
-                self.renew_workers(state, |worker, _| *worker == confirmed);
+            if same_name(member, &pending_spawn.worker.member) {
+                let confirmed = MemberAddress::new(pending_spawn.worker.node, member.clone());
+                let prior = (!state.workers.contains_key(&confirmed))
+                    .then(|| {
+                        state
+                            .workers
+                            .keys()
+                            .find(|existing| {
+                                existing.node == confirmed.node
+                                    && same_name(&existing.member, &confirmed.member)
+                            })
+                            .cloned()
+                    })
+                    .flatten();
+                let fits = state.workers.contains_key(&confirmed)
+                    || prior.is_some()
+                    || state.workers.len() < MAX_WORKERS;
+                if fits {
+                    if let Some(prior) = prior {
+                        state.workers.remove(&prior);
+                    }
+                    let rotated = self.parent_token_changed(state, &pending_spawn);
+                    state
+                        .workers
+                        .insert(confirmed.clone(), pending_spawn.rights);
+                    if rotated {
+                        self.renew_workers(state, |worker, _| *worker == confirmed);
+                    }
+                } else {
+                    answer = Err(MeshError::LimitReached {
+                        what: "workers on other nodes",
+                        limit: MAX_WORKERS,
+                    });
+                }
+            } else {
+                answer = Err(MeshError::malformed(
+                    "reply",
+                    &format!(
+                        "expected spawned worker `{}`, got `{member}`",
+                        pending_spawn.worker.member
+                    ),
+                ));
             }
         }
         let answer = match answer {
@@ -1002,5 +1040,214 @@ mod tests {
             .send(&harness.reply_from_desktop(&renew_env, &ReplyBody::Done))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_mismatched_spawn_reply_is_rejected_without_growing_or_overwriting_workers() {
+        let mut harness = SpawnRouter::start().await;
+        let (lab, mut conn) = harness.connect_lab().await;
+        let lead = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+
+        let spawn_named = |name: &str, caps: MeshCap| SpawnRequest {
+            member: MemberAddress::new(harness.desktop.node_id(), name.parse().unwrap()).into(),
+            role: "guest".parse().unwrap(),
+            model: None,
+            task: "hello".parse().unwrap(),
+            channels: BTreeSet::new(),
+            capabilities: caps,
+        };
+
+        // Legitimately confirm `Visitor` and `Existing` with distinct rights.
+        for (name, caps) in [
+            ("Visitor", MeshCap::worker()),
+            ("Existing", MeshCap::SEND_A2A),
+        ] {
+            let bus = lab.bus().clone();
+            let lead_id = lead.id().clone();
+            let req = spawn_named(name, caps);
+            let mut spawning = tokio::spawn(async move { bus.spawn(&lead_id, req).await });
+            let env = next_envelope(&mut conn).await;
+            conn.writer
+                .send(&harness.reply_from_desktop(&env, &ReplyBody::Spawned(name.parse().unwrap())))
+                .await
+                .unwrap();
+            timeout(SOON, &mut spawning)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+        let existing_addr =
+            MemberAddress::new(harness.desktop.node_id(), "Existing".parse().unwrap());
+        let visitor_addr =
+            MemberAddress::new(harness.desktop.node_id(), "Visitor".parse().unwrap());
+        assert_eq!(
+            lock(&lab.inner.state)
+                .workers
+                .get(&existing_addr)
+                .unwrap()
+                .caps,
+            MeshCap::SEND_A2A
+        );
+
+        // Malicious peer replies with arbitrary mismatched names on repeated spawns of `Visitor`:
+        // neither inserts new entries nor overwrites `Existing`.
+        for forged in ["Bogus1", "Bogus2", "Existing"] {
+            let bus = lab.bus().clone();
+            let lead_id = lead.id().clone();
+            let req = spawn_named("Visitor", MeshCap::ALL);
+            let mut spawning = tokio::spawn(async move { bus.spawn(&lead_id, req).await });
+            let env = next_envelope(&mut conn).await;
+            conn.writer
+                .send(
+                    &harness.reply_from_desktop(&env, &ReplyBody::Spawned(forged.parse().unwrap())),
+                )
+                .await
+                .unwrap();
+            let outcome = timeout(SOON, &mut spawning).await.unwrap().unwrap();
+            assert!(
+                matches!(outcome, Err(MeshError::Malformed { .. })),
+                "mismatched Spawned({forged}) should fail Malformed, got {outcome:?}"
+            );
+        }
+        {
+            let state = lock(&lab.inner.state);
+            assert_eq!(state.workers.len(), 2);
+            assert_eq!(
+                state.workers.get(&existing_addr).unwrap().caps,
+                MeshCap::SEND_A2A,
+                "mismatched reply overwrote unrelated worker's rights"
+            );
+        }
+
+        // Fill `state.workers` (and `lab`'s view of desktop's live roster) to MAX_WORKERS so
+        // `spawn_worker` cannot GC them, then verify:
+        // 1. A case-variant reply (`visitor` for `Visitor`) replaces `Visitor` without exceeding MAX_WORKERS.
+        // 2. `settle` refuses inserting a new key when `state.workers` is already full.
+        let mut live_records = Vec::with_capacity(MAX_WORKERS);
+        {
+            let mut state = lock(&lab.inner.state);
+            let template = state.workers.get(&visitor_addr).unwrap().clone();
+            for index in 0..MAX_WORKERS {
+                if state.workers.len() >= MAX_WORKERS {
+                    break;
+                }
+                let addr = MemberAddress::new(
+                    harness.desktop.node_id(),
+                    format!("Filler{index}").parse().unwrap(),
+                );
+                state
+                    .workers
+                    .entry(addr)
+                    .or_insert_with(|| template.clone());
+            }
+            assert_eq!(state.workers.len(), MAX_WORKERS);
+            for addr in state.workers.keys() {
+                live_records.push(crate::roster::MemberRecord {
+                    member_id: addr.member.clone(),
+                    node_id: addr.node,
+                    role: Label::default(),
+                    model: None,
+                    state: crate::roster::MemberState::Idle,
+                    channels: BTreeSet::new(),
+                    capabilities: MeshCap::worker(),
+                    waiting_for: None,
+                    spawned_by: None,
+                    updated_at_ms: 1,
+                });
+            }
+        }
+        let desktop_cert = harness
+            .mesh
+            .control_plane
+            .issue(harness.desktop.node_id())
+            .unwrap()
+            .certificate;
+        lab.bus()
+            .apply_roster(crate::protocol::RosterSync {
+                node: desktop_cert,
+                session: 1,
+                complete: true,
+                members: live_records,
+                removed: Vec::new(),
+                left: false,
+            })
+            .unwrap();
+        let bus = lab.bus().clone();
+        let lead_id = lead.id().clone();
+        let req = spawn_named("Visitor", MeshCap::worker());
+        let mut spawning = tokio::spawn(async move { bus.spawn(&lead_id, req).await });
+        let env = next_envelope(&mut conn).await;
+        conn.writer
+            .send(
+                &harness.reply_from_desktop(&env, &ReplyBody::Spawned("visitor".parse().unwrap())),
+            )
+            .await
+            .unwrap();
+        let confirmed = timeout(SOON, &mut spawning)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(confirmed.member.as_str(), "visitor");
+        {
+            let state = lock(&lab.inner.state);
+            assert_eq!(state.workers.len(), MAX_WORKERS);
+            assert!(!state.workers.contains_key(&visitor_addr));
+            assert!(state.workers.contains_key(&confirmed));
+        }
+
+        // Directly verify settle enforces MAX_WORKERS when a new key arrives at capacity.
+        let overflow_addr =
+            MemberAddress::new(harness.desktop.node_id(), "Overflow".parse().unwrap());
+        let (tx, rx) = oneshot::channel();
+        let template_rights = lock(&lab.inner.state)
+            .workers
+            .get(&existing_addr)
+            .unwrap()
+            .clone();
+        let parent_token = lock(&lab.inner.state).token.clone();
+        let mut letter = Letter::new(
+            Outgoing {
+                from: lead.id().clone(),
+                credential: None,
+                local_ancestors: Vec::new(),
+                to: EnvelopeTarget::Member(overflow_addr.clone()),
+                body: EnvelopeBody::RenewCredential(Box::new(parent_token.clone())),
+            },
+            Interest::Caller(tx),
+        );
+        letter.spawn = Some(PendingSpawn {
+            worker: overflow_addr.clone(),
+            rights: template_rights,
+            parent_token,
+        });
+        {
+            let mut state = lock(&lab.inner.state);
+            lab.inner.settle(
+                &mut state,
+                *letter,
+                Ok(Some(ReplyBody::Spawned("Overflow".parse().unwrap()))),
+            );
+            assert_eq!(state.workers.len(), MAX_WORKERS);
+            assert!(!state.workers.contains_key(&overflow_addr));
+        }
+        let settled = rx.await.unwrap();
+        assert!(
+            matches!(
+                settled,
+                Err(MeshError::LimitReached {
+                    limit: MAX_WORKERS,
+                    ..
+                })
+            ),
+            "settle at capacity should fail LimitReached, got {settled:?}"
+        );
     }
 }
