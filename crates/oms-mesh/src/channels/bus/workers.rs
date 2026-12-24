@@ -48,7 +48,7 @@ impl ChannelBus {
             }
             let rights = WorkerRights {
                 spawner: by.id.clone(),
-                giver: authority.credential.as_ref().map(|_| by.id.clone()),
+                giver: authority.credential.as_ref().map(|_| by.clone()),
                 local_ancestors: authority.local_ancestors.clone(),
                 delegators: authority.delegators(&by.id),
                 caps: request.capabilities,
@@ -218,7 +218,7 @@ impl ChannelBus {
         body: EnvelopeBody,
     ) -> Result<MemberAddress, MeshError> {
         let to = EnvelopeTarget::Member(target.clone());
-        match self.relay(&by.id, authority, to, body)?.outcome().await? {
+        match self.relay(by, authority, to, body)?.outcome().await? {
             Some(ReplyBody::Done) => Ok(target),
             _ => Err(unexpected()),
         }

@@ -596,7 +596,7 @@ impl ChannelBus {
             ),
         };
         match (
-            self.relay(&sender.key.id, sender.authority.clone(), to, body),
+            self.relay(&sender.key, sender.authority.clone(), to, body),
             &route,
         ) {
             // Without a connection, a channel has members on this node only.
@@ -608,7 +608,7 @@ impl ChannelBus {
     /// Sends a request using authority already captured for `from`.
     pub(crate) fn relay_with(
         &self,
-        from: &MemberId,
+        from: &MemberKey,
         authority: MemberAuthority,
         to: EnvelopeTarget,
         body: EnvelopeBody,
@@ -618,14 +618,16 @@ impl ChannelBus {
 
     fn relay(
         &self,
-        from: &MemberId,
+        from: &MemberKey,
         authority: MemberAuthority,
         to: EnvelopeTarget,
         body: EnvelopeBody,
     ) -> Result<RelayTicket, MeshError> {
         let uplink = self.uplink().ok_or(MeshError::NotConnected)?;
+        let from_key = authority.credential.is_some().then(|| from.clone());
         uplink.relay(Outgoing {
-            from: from.clone(),
+            from: from.id.clone(),
+            from_key,
             credential: authority.credential,
             local_ancestors: authority.local_ancestors,
             to,
@@ -636,6 +638,12 @@ impl ChannelBus {
     /// The credential of a member that has one of its own.
     pub(crate) fn credential(&self, member: &MemberId) -> Option<Arc<OwnCredential>> {
         self.with_state(|state, _| state.credential(member))
+    }
+
+    /// The credential of a specific live member generation, or `None` if it has ended or uses the
+    /// credential of this node.
+    pub(crate) fn credential_of_key(&self, key: &MemberKey) -> Option<Arc<OwnCredential>> {
+        self.with_state(|state, _| state.credential_of_key(key))
     }
 
     /// Fails unless a member may use these capabilities on a target at this moment.
@@ -672,18 +680,20 @@ impl ChannelBus {
         .await
     }
 
-    /// Like [`Self::check`], and atomically returns the live member's authority (credential and
-    /// local spawn ancestry) so callers cannot fall back to the node's credential or drop local
-    /// ancestors if the member ends immediately afterward.
+    /// Like [`Self::check`], and atomically returns the live member's generation key and authority
+    /// (credential and local spawn ancestry) so callers cannot fall back to the node's credential,
+    /// borrow a later generation's credential, or drop local ancestors if the member ends
+    /// immediately afterward.
     pub(crate) async fn check_authority(
         &self,
         member: &MemberId,
         target: &Target,
         caps: MeshCap,
-    ) -> Result<MemberAuthority, MeshError> {
+    ) -> Result<(MemberKey, MemberAuthority), MeshError> {
         let key = self.key(member)?;
         self.check_as(&key, target, caps).await?;
-        self.with_state(|state, _| state.authority_of(&key))
+        let authority = self.with_state(|state, _| state.authority_of(&key))?;
+        Ok((key, authority))
     }
 
     /// Repeats a check that fails because a credential is out of date, until a new one is there.
@@ -866,7 +876,7 @@ impl ChannelBus {
             let plan = plan(state, &by, now_ms)?;
             Ok((plan, authority))
         })?;
-        let changed = self.change_channel(publishing, plan, Some((by.id, authority, event)));
+        let changed = self.change_channel(publishing, plan, Some((by, authority, event)));
         let Changed { channel, relayed } = changed.await?;
         let remote = match relayed {
             None | Some(Err(MeshError::NotConnected)) => RemoteDelivery::None,
@@ -888,7 +898,7 @@ impl ChannelBus {
         &self,
         publishing: Publishing,
         plan: ChannelPlan,
-        news: Option<(MemberId, MemberAuthority, ChannelEvent)>,
+        news: Option<(MemberKey, MemberAuthority, ChannelEvent)>,
     ) -> Result<Changed, MeshError> {
         let is_stored = publishing.transcript.is_some();
         let bus = self.clone();
@@ -904,7 +914,7 @@ impl ChannelBus {
         &self,
         mut publishing: Publishing,
         plan: ChannelPlan,
-        news: Option<(MemberId, MemberAuthority, ChannelEvent)>,
+        news: Option<(MemberKey, MemberAuthority, ChannelEvent)>,
     ) -> Result<Changed, MeshError> {
         if let Some(transcript) = publishing.transcript.as_mut() {
             transcript.save_channel(&plan.record, &plan.forgotten)?;

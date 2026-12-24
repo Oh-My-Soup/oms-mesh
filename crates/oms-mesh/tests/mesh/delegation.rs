@@ -759,3 +759,229 @@ async fn per_member_spawn_deny_blocks_remote_worker_credential_renewals() {
         "denied guest ancestor renewed its local child's remote worker"
     );
 }
+
+/// Replacing an ended guest (`desktop/Visitor`) with a new generation spawned by an un-denied
+/// principal (`lab/Lead`) must never renew the first generation's remote worker (`lab/Helper`) or
+/// strip `deny lab/Muted` from its credential.
+#[tokio::test]
+async fn replacing_a_denied_guest_with_the_same_name_cannot_strip_its_deny_from_remote_workers() {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use oms_mesh::{channels::WorkerHost, command::MeshCommand, joined::JoinConfig};
+    use tokio::sync::mpsc;
+
+    #[derive(Clone)]
+    struct Stage(mpsc::UnboundedSender<MemberHandle>);
+
+    #[async_trait]
+    impl WorkerHost for Stage {
+        async fn start(&self, worker: MemberHandle) -> Result<(), MeshError> {
+            self.0.send(worker).map_err(|_| MeshError::Closed)
+        }
+    }
+
+    let home = home().await;
+    let (sender, mut workers) = mpsc::unbounded_channel();
+    let stage = Stage(sender);
+    let lab = join_with(JoinConfig {
+        host: Some(Arc::new(stage.clone())),
+        ..join_config(&home, invite(&home, "lab", &[("*", MeshCap::ALL)]).await)
+    })
+    .await;
+    let desktop = join_with(JoinConfig {
+        host: Some(Arc::new(stage)),
+        ..join_config(
+            &home,
+            invite(&home, "desktop", &[("*", MeshCap::ALL)]).await,
+        )
+    })
+    .await;
+
+    let lead = agent(lab.bus(), "Lead");
+    let muted = agent(lab.bus(), "Muted");
+    let vault = agent(lab.bus(), "Vault");
+    let butler = agent(desktop.bus(), "Butler");
+    vault.begin_turn().unwrap();
+    crate::support::sees(lab.bus(), butler.address()).await;
+    crate::support::sees(desktop.bus(), lead.address()).await;
+    crate::support::sees(desktop.bus(), vault.address()).await;
+
+    // Deny `lab/Muted` from messaging `lab/Vault`.
+    control_plane(&home)
+        .add_rule(PolicyRule::deny(
+            SubjectPattern::Member(muted.address().clone()),
+            TargetPattern::Exact(oms_mesh::policy::Target::Member(vault.address().clone())),
+            MeshCap::SEND_A2A,
+        ))
+        .await
+        .unwrap();
+    let rev = control_plane(&home).status().policy.revision;
+    until("deny synced", || {
+        lab.node().status().policy_revision == rev && desktop.node().status().policy_revision == rev
+    })
+    .await;
+
+    // `lab/Muted` spawns `desktop/Visitor` (gen1), which spawns `lab/Helper`.
+    lab.node()
+        .execute(
+            muted.id(),
+            MeshCommand::parse("add desktop/Visitor --caps all visit").unwrap(),
+        )
+        .await
+        .unwrap();
+    let visitor_one = crate::support::soon("visitor gen1", workers.recv())
+        .await
+        .unwrap();
+    next_turn(&visitor_one).await;
+
+    desktop
+        .node()
+        .execute(
+            visitor_one.id(),
+            MeshCommand::parse("add lab/Helper --caps all help").unwrap(),
+        )
+        .await
+        .unwrap();
+    let helper = crate::support::soon("lab helper", workers.recv())
+        .await
+        .unwrap();
+    next_turn(&helper).await;
+
+    // `lab/Helper` inherits `delegators = ["Muted"]` and is denied on `lab/Vault`.
+    let denied = refusal(&helper, to_member(vault.address(), "before replacement")).await;
+    assert!(denied.contains("denies"), "{denied}");
+
+    // End `desktop/Visitor` (gen1) and have un-denied `lab/Lead` spawn `desktop/Visitor` (gen2).
+    let visitor_id = visitor_one.id().clone();
+    drop(visitor_one);
+    until("visitor gen1 ended", || {
+        desktop
+            .bus()
+            .member(&visitor_id)
+            .is_ok_and(|record| record.state.has_ended())
+    })
+    .await;
+
+    lab.node()
+        .execute(
+            lead.id(),
+            MeshCommand::parse("add desktop/Visitor --caps all replacement").unwrap(),
+        )
+        .await
+        .unwrap();
+    let visitor_two = crate::support::soon("visitor gen2", workers.recv())
+        .await
+        .unwrap();
+    next_turn(&visitor_two).await;
+
+    // Control: `desktop/Visitor` (gen2) has `lab/Lead`'s un-denied rights and can message Vault.
+    let receipt = visitor_two
+        .send(to_member(vault.address(), "from gen2"))
+        .await
+        .unwrap();
+    assert_eq!(receipt.undelivered(), None);
+    until("vault got gen2 message", || {
+        lab.bus().unread_count(vault.id()) == 1
+    })
+    .await;
+
+    // Bump policy epoch so `lab` renews `desktop/Visitor` (gen2) via `RenewCredential`.
+    let epoch_two = control_plane(&home).bump_policy_epoch().await.unwrap();
+    let rev = control_plane(&home).status().policy.revision;
+    until("gen2 renewed to epoch2", || {
+        lab.node().status().policy_revision == rev
+            && desktop.node().status().policy_revision == rev
+            && lab.node().credential().grant().policy_epoch == epoch_two
+            && desktop.node().credential().grant().policy_epoch == epoch_two
+    })
+    .await;
+    let receipt = visitor_two
+        .send(to_member(vault.address(), "from gen2 after bump"))
+        .await
+        .unwrap();
+    assert_eq!(receipt.undelivered(), None);
+    until("vault got gen2 epoch2 message", || {
+        lab.bus().unread_count(vault.id()) == 2
+    })
+    .await;
+
+    // Wait for any rogue RenewCredential aimed at `lab/Helper`.
+    tokio::time::sleep(crate::support::QUIET).await;
+    let helper_epoch = lab
+        .node()
+        .execute(helper.id(), MeshCommand::parse("token show").unwrap())
+        .await
+        .unwrap()
+        .data["policy_epoch"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        helper_epoch < epoch_two,
+        "lab/Helper was renewed from replacement desktop/Visitor (gen2) to epoch {helper_epoch}"
+    );
+    let err = helper
+        .send(to_member(vault.address(), "bypass deny"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        ErrorCode::StaleCredential,
+        "lab/Helper unexpectedly renewed or bypassed deny after replacement: {err}"
+    );
+    assert_eq!(lab.bus().unread_count(vault.id()), 2);
+
+    // Control: a LIVE guest (`desktop/ActiveVisitor` spawned by `lab/Muted`) that stays alive
+    // across an epoch bump still renews its own `lab/ActiveHelper`, while preserving `deny Muted`.
+    lab.node()
+        .execute(
+            muted.id(),
+            MeshCommand::parse("add desktop/ActiveVisitor --caps all live").unwrap(),
+        )
+        .await
+        .unwrap();
+    let active_visitor = crate::support::soon("active visitor", workers.recv())
+        .await
+        .unwrap();
+    next_turn(&active_visitor).await;
+    desktop
+        .node()
+        .execute(
+            active_visitor.id(),
+            MeshCommand::parse("add lab/ActiveHelper --caps all live helper").unwrap(),
+        )
+        .await
+        .unwrap();
+    let active_helper = crate::support::soon("active helper", workers.recv())
+        .await
+        .unwrap();
+    next_turn(&active_helper).await;
+
+    let epoch_three = control_plane(&home).bump_policy_epoch().await.unwrap();
+    until("nodes synced epoch3", || {
+        lab.node().credential().grant().policy_epoch == epoch_three
+            && desktop.node().credential().grant().policy_epoch == epoch_three
+    })
+    .await;
+    let receipt = active_helper
+        .send(to_member(lead.address(), "live renewal works"))
+        .await
+        .unwrap();
+    assert_eq!(receipt.undelivered(), None);
+    assert_eq!(
+        lab.node()
+            .execute(
+                active_helper.id(),
+                MeshCommand::parse("token show").unwrap()
+            )
+            .await
+            .unwrap()
+            .data["policy_epoch"]
+            .as_u64()
+            .unwrap(),
+        epoch_three
+    );
+    let still_denied = refusal(&active_helper, to_member(vault.address(), "still denied")).await;
+    assert!(still_denied.contains("denies"), "{still_denied}");
+    assert_eq!(lab.bus().unread_count(vault.id()), 2);
+}

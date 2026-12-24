@@ -236,7 +236,7 @@ impl MeshNode {
         payload: Value,
     ) -> Result<ServiceResponse, MeshError> {
         let target = Target::Service(service.clone());
-        let authority = self
+        let (caller_key, authority) = self
             .inner
             .bus
             .check_authority(by, &target, MeshCap::INVOKE_TOOL)
@@ -274,10 +274,12 @@ impl MeshNode {
             node,
             service: service.clone(),
         };
-        let ticket =
-            self.inner
-                .bus
-                .relay_with(by, authority, to, EnvelopeBody::InvokeService(call))?;
+        let ticket = self.inner.bus.relay_with(
+            &caller_key,
+            authority,
+            to,
+            EnvelopeBody::InvokeService(call),
+        )?;
         match ticket.outcome().await? {
             Some(ReplyBody::ServiceResponse(response)) => Ok(response),
             _ => Err(MeshError::malformed("reply", "it does not fit the request")),

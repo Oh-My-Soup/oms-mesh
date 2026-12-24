@@ -13,9 +13,10 @@ use tokio::{
 
 use super::{Inner, State};
 use crate::{
-    address::{ChannelName, MemberAddress, MemberId},
+    address::{ChannelName, MemberAddress},
     channels::{
-        Outgoing, OwnCredential, RelayTicket, RemoteSpawn, Uplink, WorkerRights, same_name,
+        MemberKey, Outgoing, OwnCredential, RelayTicket, RemoteSpawn, Uplink, WorkerRights,
+        same_name,
     },
     error::{ErrorCode, MeshError},
     policy::{Target, TargetPattern},
@@ -186,6 +187,7 @@ impl Uplink for NodeUplink {
         let deadline = body.deadline();
         let outgoing = Outgoing {
             from: spawn.from,
+            from_key: spawn.rights.giver.clone(),
             credential: spawn.credential,
             local_ancestors: spawn.local_ancestors,
             to: EnvelopeTarget::Member(spawn.worker.clone()),
@@ -448,6 +450,17 @@ impl Inner {
     fn fail(&self, state: &mut State, letter: Letter, error: MeshError) {
         let can_help = error.code() == ErrorCode::StaleCredential;
         if can_help && letter.attempts < MAX_ATTEMPTS {
+            if letter.outgoing.credential.is_some() {
+                let is_current = letter
+                    .outgoing
+                    .from_key
+                    .as_ref()
+                    .is_some_and(|key| self.bus.credential_of_key(key).is_some());
+                if !is_current {
+                    self.abandon_ended_guest(state, letter);
+                    return;
+                }
+            }
             if state.stalled.len() >= MAX_PENDING {
                 state.stalled.retain(|stalled| !stalled.is_over());
             }
@@ -458,6 +471,28 @@ impl Inner {
             }
         }
         self.settle(state, letter, Err(error));
+    }
+
+    /// Settles or drops a guest letter whose original member generation has ended, so it never
+    /// stays stalled or borrows a later generation's credential.
+    fn abandon_ended_guest(&self, state: &mut State, letter: Letter) {
+        match &letter.interest {
+            Interest::Worker(worker) => {
+                let is_same_giver = letter.outgoing.from_key.as_ref().is_some_and(|key| {
+                    state
+                        .workers
+                        .get(worker)
+                        .is_some_and(|rights| rights.giver.as_ref() == Some(key))
+                });
+                if is_same_giver {
+                    state.workers.remove(worker);
+                }
+            }
+            Interest::Caller(_) | Interest::Node => {
+                let name = letter.outgoing.from.to_string();
+                self.settle(state, letter, Err(MeshError::NotRunning(name)));
+            }
+        }
     }
 
     fn repeat(&self, state: &mut State, letter: Box<Letter>) {
@@ -488,25 +523,30 @@ impl Inner {
                             .cloned()
                     })
                     .flatten();
-                let fits = state.workers.contains_key(&confirmed)
-                    || prior.is_some()
-                    || state.workers.len() < MAX_WORKERS;
-                if fits {
-                    if let Some(prior) = prior {
-                        state.workers.remove(&prior);
+                if let Some(prior) = prior {
+                    state.workers.remove(&prior);
+                }
+                match self.parent_token_changed(state, &pending_spawn) {
+                    None => {
+                        state.workers.remove(&confirmed);
                     }
-                    let rotated = self.parent_token_changed(state, &pending_spawn);
-                    state
-                        .workers
-                        .insert(confirmed.clone(), pending_spawn.rights);
-                    if rotated {
-                        self.renew_workers(state, |worker, _| *worker == confirmed);
+                    Some(rotated) => {
+                        let fits = state.workers.contains_key(&confirmed)
+                            || state.workers.len() < MAX_WORKERS;
+                        if fits {
+                            state
+                                .workers
+                                .insert(confirmed.clone(), pending_spawn.rights);
+                            if rotated {
+                                self.renew_workers(state, |worker, _| *worker == confirmed);
+                            }
+                        } else {
+                            answer = Err(MeshError::LimitReached {
+                                what: "workers on other nodes",
+                                limit: MAX_WORKERS,
+                            });
+                        }
                     }
-                } else {
-                    answer = Err(MeshError::LimitReached {
-                        what: "workers on other nodes",
-                        limit: MAX_WORKERS,
-                    });
                 }
             } else {
                 answer = Err(MeshError::malformed(
@@ -545,13 +585,15 @@ impl Inner {
         }
     }
 
-    fn parent_token_changed(&self, state: &State, pending: &PendingSpawn) -> bool {
+    /// Returns `None` if a guest giver's generation has already ended, `Some(true)` if the parent
+    /// credential rotated while the spawn was in flight, and `Some(false)` otherwise.
+    fn parent_token_changed(&self, state: &State, pending: &PendingSpawn) -> Option<bool> {
         match &pending.rights.giver {
-            None => state.token != pending.parent_token,
+            None => Some(state.token != pending.parent_token),
             Some(giver) => self
                 .bus
-                .credential(giver)
-                .is_some_and(|own| own.token != pending.parent_token),
+                .credential_of_key(giver)
+                .map(|own| own.token != pending.parent_token),
         }
     }
 
@@ -562,17 +604,22 @@ impl Inner {
                 continue;
             }
             if let Some(used) = letter.outgoing.credential.take() {
-                let current = self.bus.credential(&letter.outgoing.from);
-                let is_renewed = current
+                let current = letter
+                    .outgoing
+                    .from_key
                     .as_ref()
-                    .is_some_and(|current| current.token != used.token);
-                letter.outgoing.credential = Some(used);
-                if !is_renewed {
+                    .and_then(|key| self.bus.credential_of_key(key));
+                let Some(current) = current else {
+                    self.abandon_ended_guest(state, letter);
+                    continue;
+                };
+                if current.token == used.token {
                     // The node that started the worker will send a new one.
+                    letter.outgoing.credential = Some(used);
                     state.stalled.push(letter);
                     continue;
                 }
-                letter.outgoing.credential = current;
+                letter.outgoing.credential = Some(current);
             }
             if let (Some(pending_spawn), EnvelopeBody::SpawnWorker(request)) =
                 (&mut letter.spawn, &mut letter.outgoing.body)
@@ -599,6 +646,11 @@ impl Inner {
                 let Some(rights) = state.workers.get(worker).cloned() else {
                     continue;
                 };
+                if rights.giver != letter.outgoing.from_key
+                    || rights.spawner != letter.outgoing.from
+                {
+                    continue;
+                }
                 match self.narrow(state, worker, &rights, letter.outgoing.credential.as_ref()) {
                     Ok((delegated, _, _)) => **token = delegated,
                     Err(MeshError::NotRunning(_)) => {
@@ -632,8 +684,8 @@ impl Inner {
             (Some(own), _) => Some(Arc::clone(own)),
             (None, Some(giver)) => Some(
                 self.bus
-                    .credential(giver)
-                    .ok_or_else(|| MeshError::NotRunning(giver.to_string()))?,
+                    .credential_of_key(giver)
+                    .ok_or_else(|| MeshError::NotRunning(giver.id.to_string()))?,
             ),
             (None, None) => None,
         };
@@ -693,11 +745,12 @@ impl Inner {
     }
 
     /// Gives workers on other nodes new credentials. `is_affected` gets the worker, and the member
-    /// whose own credential it has a part of, or `None` if that is the credential of this node.
+    /// generation whose own credential it has a part of, or `None` if that is the credential of
+    /// this node.
     pub(super) fn renew_workers(
         &self,
         state: &mut State,
-        is_affected: impl Fn(&MemberAddress, Option<&MemberId>) -> bool,
+        is_affected: impl Fn(&MemberAddress, Option<&MemberKey>) -> bool,
     ) {
         for (worker, rights) in state.workers.clone() {
             if !is_affected(&worker, rights.giver.as_ref()) {
@@ -718,6 +771,7 @@ impl Inner {
             };
             let outgoing = Outgoing {
                 from: rights.spawner,
+                from_key: rights.giver,
                 credential,
                 local_ancestors: rights.local_ancestors,
                 to: EnvelopeTarget::Member(worker.clone()),
@@ -741,8 +795,9 @@ mod tests {
 
     use super::*;
     use crate::{
+        address::{MemberId, NodeRef, Recipient},
         caps::MeshCap,
-        channels::{MemberSpec, SpawnRequest},
+        channels::{DeliveryOutcome, MemberCredential, MemberSpec, OutgoingMessage, SpawnRequest},
         identity::MeshIdentity,
         node::{
             RouterChoice,
@@ -764,18 +819,24 @@ mod tests {
         router: MeshIdentity,
         lab: MeshIdentity,
         desktop: MeshIdentity,
+        server: MeshIdentity,
         listener: MeshListener,
         endpoint: Endpoint,
     }
 
     impl SpawnRouter {
         async fn start() -> Self {
-            let [router, lab, desktop] = [2, 3, 4].map(identity);
+            let [router, lab, desktop, server] = [2, 3, 4, 5].map(identity);
             let everything =
                 PolicyRule::allow(SubjectPattern::Any, TargetPattern::Any, MeshCap::ALL);
             let mesh = TestMesh::start(
                 Arc::new(SystemClock),
-                &[(&router, "router"), (&lab, "lab"), (&desktop, "desktop")],
+                &[
+                    (&router, "router"),
+                    (&lab, "lab"),
+                    (&desktop, "desktop"),
+                    (&server, "server"),
+                ],
                 vec![everything],
             )
             .await;
@@ -787,17 +848,21 @@ mod tests {
                 router,
                 lab,
                 desktop,
+                server,
                 endpoint: listener.endpoint().unwrap(),
                 listener,
             }
         }
 
-        async fn connect_lab(&mut self) -> (crate::node::MeshNode, Connection) {
+        async fn connect_node(
+            &mut self,
+            node_identity: &MeshIdentity,
+        ) -> (crate::node::MeshNode, Connection) {
             let choice = RouterChoice::Fixed(RouterAddress {
                 node: self.router.node_id(),
                 endpoint: self.endpoint.clone(),
             });
-            let node = self.mesh.node(&self.lab, choice).await;
+            let node = self.mesh.node(node_identity, choice).await;
             let mut connection = timeout(SOON, async {
                 loop {
                     let stream = self.listener.accept().await.unwrap();
@@ -834,10 +899,54 @@ mod tests {
             (node, connection)
         }
 
-        fn reply_from_desktop(&self, envelope: &RelayEnvelope, body: &ReplyBody) -> Frame {
-            let token = self.mesh.token_of(&self.desktop);
-            let reply = RelayReply::seal(envelope.header.id(), token, body, &self.desktop).unwrap();
+        async fn connect_lab(&mut self) -> (crate::node::MeshNode, Connection) {
+            let lab = self.lab.clone();
+            self.connect_node(&lab).await
+        }
+
+        async fn connect_desktop(&mut self) -> (crate::node::MeshNode, Connection) {
+            let desktop = self.desktop.clone();
+            self.connect_node(&desktop).await
+        }
+
+        fn reply_from(
+            &self,
+            sender: &MeshIdentity,
+            envelope: &RelayEnvelope,
+            body: &ReplyBody,
+        ) -> Frame {
+            let token = self.mesh.token_of(sender);
+            let reply = RelayReply::seal(envelope.header.id(), token, body, sender).unwrap();
             Frame::RelayReply(Box::new(reply))
+        }
+
+        fn reply_from_desktop(&self, envelope: &RelayEnvelope, body: &ReplyBody) -> Frame {
+            self.reply_from(&self.desktop, envelope, body)
+        }
+
+        fn delegate_guest(
+            &self,
+            from: &MeshIdentity,
+            to: &MeshIdentity,
+            delegators: &[&str],
+        ) -> MeshToken {
+            let root = self.mesh.token_of(from);
+            let attenuation = Attenuation {
+                delegate: to.node_id(),
+                agent: None,
+                caps: MeshCap::ALL,
+                scope: vec![TargetPattern::Any],
+                not_after_ms: root.not_after_ms(),
+            };
+            if delegators.is_empty() {
+                root.attenuate(from, attenuation).unwrap()
+            } else {
+                let delegators = delegators
+                    .iter()
+                    .map(|name| name.parse().unwrap())
+                    .collect();
+                root.attenuate_as(from, delegators, attenuation).unwrap()
+            }
         }
 
         fn spawn_request(&self) -> SpawnRequest {
@@ -1228,6 +1337,7 @@ mod tests {
         let mut letter = Letter::new(
             Outgoing {
                 from: lead.id().clone(),
+                from_key: None,
                 credential: None,
                 local_ancestors: Vec::new(),
                 to: EnvelopeTarget::Member(overflow_addr.clone()),
@@ -1310,6 +1420,7 @@ mod tests {
                 let mut letter = Letter::new(
                     Outgoing {
                         from: lead.id().clone(),
+                        from_key: None,
                         credential: None,
                         local_ancestors: Vec::new(),
                         to: EnvelopeTarget::Member(worker.clone()),
@@ -1448,5 +1559,515 @@ mod tests {
             .flat_map(|block| block.delegators().iter().map(MemberId::as_str))
             .collect();
         assert_eq!(recorded_delegators, vec!["Muted"]);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_guest_letter_never_borrows_a_replacement_generations_credential() {
+        let mut harness = SpawnRouter::start().await;
+        let (desktop, mut conn) = harness.connect_desktop().await;
+        let desktop = Arc::new(desktop);
+        let lab_id = harness.lab.node_id();
+        let server_id = harness.server.node_id();
+
+        let lead = desktop
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let gen_one_token = harness.delegate_guest(&harness.lab, &harness.desktop, &["Muted"]);
+        let visitor_one = desktop
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                spawned_by: Some(MemberAddress::new(lab_id, "Muted".parse().unwrap())),
+                credential: Some(MemberCredential {
+                    token: gen_one_token,
+                    identity: None,
+                }),
+                ..MemberSpec::worker("Visitor".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let visitor_one_key = visitor_one.key().clone();
+        let visitor_one_cred = desktop.bus().credential_of_key(&visitor_one_key).unwrap();
+
+        let old_guest_worker = MemberAddress::new(lab_id, "OldWorker".parse().unwrap());
+        let node_worker = MemberAddress::new(lab_id, "NodeWorker".parse().unwrap());
+        {
+            let mut state = lock(&desktop.inner.state);
+            state.workers.insert(
+                old_guest_worker.clone(),
+                WorkerRights {
+                    spawner: visitor_one.id().clone(),
+                    giver: Some(visitor_one_key.clone()),
+                    local_ancestors: Vec::new(),
+                    delegators: vec![visitor_one.id().clone()],
+                    caps: MeshCap::worker(),
+                    channels: BTreeSet::new(),
+                },
+            );
+            state.workers.insert(
+                node_worker.clone(),
+                WorkerRights {
+                    spawner: lead.id().clone(),
+                    giver: None,
+                    local_ancestors: Vec::new(),
+                    delegators: vec![lead.id().clone()],
+                    caps: MeshCap::worker(),
+                    channels: BTreeSet::new(),
+                },
+            );
+        }
+
+        // Start a DirectMessage, InvokeService, and SpawnWorker from Visitor (gen1).
+        let dm_task = {
+            let bus = desktop.bus().clone();
+            let from = visitor_one.id().clone();
+            let to = MemberAddress::new(lab_id, "Lead".parse().unwrap());
+            tokio::spawn(async move {
+                bus.send(
+                    &from,
+                    OutgoingMessage::new(Recipient::Member(to.into()), "gen1 dm".parse().unwrap()),
+                )
+                .await
+            })
+        };
+        let call_task = {
+            let node = Arc::clone(&desktop);
+            let from = visitor_one.id().clone();
+            let service = "svc://files".parse().unwrap();
+            tokio::spawn(async move {
+                node.call(
+                    &from,
+                    Some(&NodeRef::Id(lab_id)),
+                    &service,
+                    "read".parse().unwrap(),
+                    serde_json::Value::Null,
+                )
+                .await
+            })
+        };
+        let spawn_task = {
+            let bus = desktop.bus().clone();
+            let from = visitor_one.id().clone();
+            let req = SpawnRequest {
+                member: MemberAddress::new(lab_id, "Helper".parse().unwrap()).into(),
+                role: "guest".parse().unwrap(),
+                model: None,
+                task: "hello".parse().unwrap(),
+                channels: BTreeSet::new(),
+                capabilities: MeshCap::worker(),
+            };
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+
+        // Refuse all 3 envelopes from lab as StaleCredential so they stall in state.stalled.
+        let mut envelopes = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let env = next_envelope(&mut conn).await;
+            assert_eq!(env.token.grant().subject, lab_id);
+            envelopes.push(env);
+        }
+        for env in &envelopes {
+            let stale = harness.reply_from(
+                &harness.lab,
+                env,
+                &ReplyBody::Refused {
+                    code: ErrorCode::StaleCredential,
+                    message: "stale".into(),
+                },
+            );
+            conn.writer.send(&stale).await.unwrap();
+        }
+        // Also stall an Interest::Worker renewal for OldWorker belonging to Visitor (gen1).
+        {
+            let mut state = lock(&desktop.inner.state);
+            let stale_worker_letter = Letter::new(
+                Outgoing {
+                    from: visitor_one.id().clone(),
+                    from_key: Some(visitor_one_key.clone()),
+                    credential: Some(Arc::clone(&visitor_one_cred)),
+                    local_ancestors: Vec::new(),
+                    to: EnvelopeTarget::Member(old_guest_worker.clone()),
+                    body: EnvelopeBody::RenewCredential(Box::new(visitor_one_cred.token.clone())),
+                },
+                Interest::Worker(old_guest_worker.clone()),
+            );
+            state.stalled.push(*stale_worker_letter);
+        }
+        timeout(SOON, async {
+            while lock(&desktop.inner.state).stalled.len() < 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Bump epoch to 2, end Visitor (gen1), and register Visitor (gen2) under a DIFFERENT
+        // enrolled root subject (`server`) with an epoch-2 credential.
+        let epoch_two = harness
+            .mesh
+            .control_plane
+            .bump_policy_epoch()
+            .await
+            .unwrap();
+        drop(visitor_one);
+        let gen_two_token = harness.delegate_guest(&harness.server, &harness.desktop, &["Boss"]);
+        assert_eq!(gen_two_token.grant().policy_epoch, epoch_two);
+        let visitor_two = desktop
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                spawned_by: Some(MemberAddress::new(server_id, "Boss".parse().unwrap())),
+                credential: Some(MemberCredential {
+                    token: gen_two_token,
+                    identity: None,
+                }),
+                ..MemberSpec::worker("Visitor".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+
+        // Trigger refresh + resend_stalled via RevokeEpoch.
+        let signed_policy = harness.mesh.control_plane.watch_policy().borrow().clone();
+        conn.writer
+            .send(&Frame::RevokeEpoch(Box::new((*signed_policy).clone())))
+            .await
+            .unwrap();
+
+        // All 3 gen1 callers must settle immediately with NotRunning rather than borrowing gen2's
+        // server credential.
+        let dm_receipt = timeout(SOON, dm_task).await.unwrap().unwrap().unwrap();
+        assert!(
+            matches!(
+                dm_receipt.deliveries.as_slice(),
+                [delivery]
+                    if matches!(
+                        &delivery.outcome,
+                        DeliveryOutcome::Failed { reason } if reason.contains("not running")
+                    )
+            ),
+            "expected NotRunning delivery failure for gen1 DirectMessage, got {dm_receipt:?}"
+        );
+        let call_err = timeout(SOON, call_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(call_err, MeshError::NotRunning(_)),
+            "expected NotRunning for gen1 InvokeService, got {call_err:?}"
+        );
+        let spawn_err = timeout(SOON, spawn_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(spawn_err, MeshError::NotRunning(_)),
+            "expected NotRunning for gen1 SpawnWorker, got {spawn_err:?}"
+        );
+
+        // No stalled entries may remain; OldWorker must be evicted while NodeWorker remains.
+        {
+            let state = lock(&desktop.inner.state);
+            assert!(
+                state.stalled.is_empty(),
+                "ended guest letters remained stalled: {:?}",
+                state.stalled
+            );
+            assert!(!state.workers.contains_key(&old_guest_worker));
+            assert!(state.workers.contains_key(&node_worker));
+        }
+
+        // Drain wire frames during a quiet window: only NodeWorker's renewal (under desktop's own
+        // subject) and Frame::Renew may appear — NEVER any gen1 retry or server-signed envelope.
+        let quiet = Duration::from_millis(120);
+        while let Ok(Ok(Some(frame))) = timeout(quiet, conn.reader.receive(IDLE_DEADLINE)).await {
+            match frame {
+                Frame::Renew { request, .. } => {
+                    conn.writer.send(&Frame::Ack { request }).await.unwrap();
+                }
+                Frame::RelayEnvelope(env) => {
+                    assert_ne!(
+                        env.token.grant().subject,
+                        server_id,
+                        "stalled gen1 letter hijacked gen2's server credential: {:?}",
+                        env.header
+                    );
+                    let opened = env
+                        .open(
+                            &harness.mesh.control_plane.trust_root(),
+                            desktop.bus().now_ms(),
+                        )
+                        .unwrap();
+                    assert!(
+                        matches!(opened.body, EnvelopeBody::RenewCredential(_))
+                            && opened.header.to == EnvelopeTarget::Member(node_worker.clone()),
+                        "unexpected envelope after ended guest stalled letters: {:?}",
+                        opened.header
+                    );
+                    conn.writer
+                        .send(&harness.reply_from(&harness.lab, &env, &ReplyBody::Done))
+                        .await
+                        .unwrap();
+                }
+                _ => {}
+            }
+        }
+
+        // Also cover the in-flight end path (e.g., send_replies_later): Visitor (gen2) sends a DM,
+        // ends before StaleCredential returns, and gen3 takes its name before fail() runs.
+        let dm_in_flight = {
+            let bus = desktop.bus().clone();
+            let from = visitor_two.id().clone();
+            let to = MemberAddress::new(server_id, "Boss".parse().unwrap());
+            tokio::spawn(async move {
+                bus.send(
+                    &from,
+                    OutgoingMessage::new(Recipient::Member(to.into()), "gen2 dm".parse().unwrap()),
+                )
+                .await
+            })
+        };
+        let gen_two_env = next_envelope(&mut conn).await;
+        assert_eq!(gen_two_env.token.grant().subject, server_id);
+        drop(visitor_two);
+        let gen_three_token = harness.delegate_guest(&harness.lab, &harness.desktop, &["Lead"]);
+        let visitor_three = desktop
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                spawned_by: Some(MemberAddress::new(lab_id, "Lead".parse().unwrap())),
+                credential: Some(MemberCredential {
+                    token: gen_three_token,
+                    identity: None,
+                }),
+                ..MemberSpec::worker("Visitor".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &gen_two_env,
+                &ReplyBody::Refused {
+                    code: ErrorCode::StaleCredential,
+                    message: "stale".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let dm_two_receipt = timeout(SOON, dm_in_flight).await.unwrap().unwrap().unwrap();
+        assert!(
+            matches!(
+                dm_two_receipt.deliveries.as_slice(),
+                [delivery]
+                    if matches!(
+                        &delivery.outcome,
+                        DeliveryOutcome::Failed { reason } if reason.contains("not running")
+                    )
+            ),
+            "expected NotRunning when gen2 ended before StaleCredential, got {dm_two_receipt:?}"
+        );
+        assert!(lock(&desktop.inner.state).stalled.is_empty());
+
+        // Control: a LIVE guest generation (`visitor_three`) that stalls SpawnWorker and receives
+        // a genuine renewal for its own generation still re-narrows and succeeds.
+        let live_spawn = {
+            let bus = desktop.bus().clone();
+            let from = visitor_three.id().clone();
+            let req = SpawnRequest {
+                member: MemberAddress::new(lab_id, "LiveHelper".parse().unwrap()).into(),
+                role: "guest".parse().unwrap(),
+                model: None,
+                task: "hello".parse().unwrap(),
+                channels: BTreeSet::new(),
+                capabilities: MeshCap::worker(),
+            };
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let first_live = next_envelope(&mut conn).await;
+        let epoch_three = harness
+            .mesh
+            .control_plane
+            .bump_policy_epoch()
+            .await
+            .unwrap();
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.lab,
+                &first_live,
+                &ReplyBody::Refused {
+                    code: ErrorCode::StaleCredential,
+                    message: "stale".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, async {
+            while lock(&desktop.inner.state).stalled.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let renewed_gen_three = harness.delegate_guest(&harness.lab, &harness.desktop, &["Lead"]);
+        assert_eq!(renewed_gen_three.grant().policy_epoch, epoch_three);
+        let renew_header = EnvelopeHeader {
+            from: MemberAddress::new(lab_id, "Lead".parse().unwrap()),
+            to: EnvelopeTarget::Member(visitor_three.address().clone()),
+            session: 1,
+            seq: 1,
+            to_session: Some(desktop.bus().session()),
+            sent_at_ms: desktop.bus().now_ms(),
+        };
+        let renew_env = RelayEnvelope::seal(
+            renew_header,
+            harness.mesh.token_of(&harness.lab),
+            &EnvelopeBody::RenewCredential(Box::new(renewed_gen_three)),
+            &harness.lab,
+        )
+        .unwrap();
+        conn.writer
+            .send(&Frame::RelayEnvelope(Box::new(renew_env)))
+            .await
+            .unwrap();
+
+        let retried = next_envelope(&mut conn).await;
+        let opened = retried
+            .open(
+                &harness.mesh.control_plane.trust_root(),
+                desktop.bus().now_ms(),
+            )
+            .unwrap();
+        let EnvelopeBody::SpawnWorker(retried_spawn) = opened.body else {
+            panic!("expected retried SpawnWorker, got {:?}", opened.body);
+        };
+        assert_eq!(retried.token.grant().policy_epoch, epoch_three);
+        assert_eq!(retried_spawn.credential.grant().policy_epoch, epoch_three);
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.lab,
+                &retried,
+                &ReplyBody::Spawned("LiveHelper".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        let spawned = timeout(SOON, live_spawn).await.unwrap().unwrap().unwrap();
+        assert_eq!(spawned.member.as_str(), "LiveHelper");
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_guest_spawn_never_renews_under_a_replacement_generations_credential() {
+        let mut harness = SpawnRouter::start().await;
+        let (desktop, mut conn) = harness.connect_desktop().await;
+        let lab_id = harness.lab.node_id();
+        let helper_addr = MemberAddress::new(lab_id, "Helper".parse().unwrap());
+
+        let muted_token = harness.delegate_guest(&harness.lab, &harness.desktop, &["Muted"]);
+        let lead_token = harness.delegate_guest(&harness.lab, &harness.desktop, &["Lead"]);
+        assert_ne!(muted_token, lead_token);
+
+        let visitor_one = desktop
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                spawned_by: Some(MemberAddress::new(lab_id, "Muted".parse().unwrap())),
+                credential: Some(MemberCredential {
+                    token: muted_token,
+                    identity: None,
+                }),
+                ..MemberSpec::worker("Visitor".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+
+        let bus = desktop.bus().clone();
+        let from = visitor_one.id().clone();
+        let req = SpawnRequest {
+            member: helper_addr.clone().into(),
+            role: "guest".parse().unwrap(),
+            model: None,
+            task: "work".parse().unwrap(),
+            channels: BTreeSet::new(),
+            capabilities: MeshCap::worker(),
+        };
+        let mut spawning = tokio::spawn(async move { bus.spawn(&from, req).await });
+
+        // Capture SpawnWorker while still in flight (no policy epoch bump!).
+        let spawn_env = next_envelope(&mut conn).await;
+        let opened = spawn_env
+            .open(
+                &harness.mesh.control_plane.trust_root(),
+                desktop.bus().now_ms(),
+            )
+            .unwrap();
+        let EnvelopeBody::SpawnWorker(spawn_req) = opened.body else {
+            panic!("expected SpawnWorker, got {:?}", opened.body);
+        };
+        let initial_delegators: Vec<_> = spawn_req
+            .credential
+            .blocks()
+            .iter()
+            .flat_map(|block| block.delegators().iter().map(MemberId::as_str))
+            .collect();
+        assert!(
+            initial_delegators.contains(&"Muted"),
+            "expected Muted in initial delegators: {initial_delegators:?}"
+        );
+
+        // End Visitor (gen1) and replace it with Visitor (gen2) backed by lab/Lead's token
+        // while SpawnWorker(lab/Helper) is still in flight.
+        drop(visitor_one);
+        let _visitor_two = desktop
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                spawned_by: Some(MemberAddress::new(lab_id, "Lead".parse().unwrap())),
+                credential: Some(MemberCredential {
+                    token: lead_token,
+                    identity: None,
+                }),
+                ..MemberSpec::worker("Visitor".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+
+        // Confirm Spawned("Helper"): settle must NOT treat Visitor (gen2)'s token as a rotation
+        // of Visitor (gen1), must NOT record dead rights, and must NOT send RenewCredential.
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.lab,
+                &spawn_env,
+                &ReplyBody::Spawned("Helper".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        let confirmed = timeout(SOON, &mut spawning)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(confirmed, helper_addr);
+        assert!(
+            !lock(&desktop.inner.state)
+                .workers
+                .contains_key(&helper_addr),
+            "ended giver's worker was registered for renewals"
+        );
+
+        let quiet = Duration::from_millis(120);
+        while let Ok(Ok(Some(frame))) = timeout(quiet, conn.reader.receive(IDLE_DEADLINE)).await {
+            if let Frame::RelayEnvelope(env) = frame {
+                let opened = env
+                    .open(
+                        &harness.mesh.control_plane.trust_root(),
+                        desktop.bus().now_ms(),
+                    )
+                    .unwrap();
+                panic!(
+                    "desktop sent unexpected envelope after ended guest's SpawnWorker confirmed: {:?}",
+                    opened.body
+                );
+            }
+        }
     }
 }

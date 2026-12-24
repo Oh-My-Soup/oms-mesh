@@ -32,7 +32,7 @@ pub use self::{
 pub(crate) use self::{
     bus::{Outgoing, RelayTicket, RemoteSpawn, Uplink, WorkerRights},
     message::same_name,
-    state::OwnCredential,
+    state::{MemberKey, OwnCredential},
 };
 
 /// Most unread messages of one member.

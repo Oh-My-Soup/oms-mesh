@@ -303,7 +303,7 @@ impl MeshNode {
         by: &MemberId,
         command: AdminCommand,
     ) -> Result<AdminReply, MeshError> {
-        let authority = self
+        let (_, authority) = self
             .inner
             .bus
             .check_authority(by, &Target::Policy, MeshCap::ADMIN_POLICY)

@@ -115,6 +115,17 @@ impl BusState {
         self.members.get(id)?.live.as_ref()?.credential.clone()
     }
 
+    /// The own credential of a specific live member generation, or `None` if that generation has
+    /// ended or uses the credential of this node.
+    pub(in crate::channels) fn credential_of_key(
+        &self,
+        key: &MemberKey,
+    ) -> Option<Arc<OwnCredential>> {
+        self.is_current(key)
+            .then(|| self.credential(&key.id))
+            .flatten()
+    }
+
     /// Atomically captures the live member's credential and local spawn ancestry. Fails with
     /// [`MeshError::NotRunning`] if the member has ended.
     pub(in crate::channels) fn authority_of(
@@ -147,12 +158,12 @@ impl BusState {
     }
 
     /// Replaces the credential of a member that another node has started, and that of the workers
-    /// which the member has started here in turn. Returns all of them.
+    /// which the member has started here in turn. Returns all of them with their live generations.
     pub(in crate::channels) fn renew_credential(
         &mut self,
         id: &MemberId,
         renewed: &Arc<OwnCredential>,
-    ) -> Result<Vec<MemberId>, MeshError> {
+    ) -> Result<Vec<MemberKey>, MeshError> {
         let old = self
             .credential(id)
             .filter(|old| old.token.grant().subject == renewed.token.grant().subject)
@@ -165,14 +176,19 @@ impl BusState {
             })?;
         let mut members = Vec::new();
         for (member_id, member) in &mut self.members {
-            let own = member
-                .live
+            let Some(live) = member.live.as_mut() else {
+                continue;
+            };
+            if let Some(own) = live
+                .credential
                 .as_mut()
-                .and_then(|live| live.credential.as_mut())
-                .filter(|own| own.token == old.token);
-            if let Some(own) = own {
+                .filter(|own| own.token == old.token)
+            {
                 *own = Arc::clone(renewed);
-                members.push(member_id.clone());
+                members.push(MemberKey {
+                    id: member_id.clone(),
+                    generation: live.generation,
+                });
             }
         }
         Ok(members)

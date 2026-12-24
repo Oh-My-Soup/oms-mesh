@@ -57,8 +57,8 @@ pub(crate) enum Origin {
 
 /// A member of this node, and no other one that gets its name later.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct MemberKey {
-    pub(super) id: MemberId,
+pub(crate) struct MemberKey {
+    pub(crate) id: MemberId,
     generation: u64,
 }
 

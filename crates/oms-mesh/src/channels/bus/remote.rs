@@ -18,7 +18,7 @@ use crate::{
     caps::MeshCap,
     channels::{
         DeliveryOutcome, Destination, MemberCredential, MemberSpec, SteerNote,
-        state::{BusState, ChannelPlan, Incoming, MemberAuthority, OwnCredential},
+        state::{BusState, ChannelPlan, Incoming, MemberAuthority, MemberKey, OwnCredential},
     },
     error::MeshError,
     identity::NodeId,
@@ -64,6 +64,8 @@ pub(crate) struct RemoteSpawn {
 #[derive(Debug)]
 pub(crate) struct Outgoing {
     pub(crate) from: MemberId,
+    /// The live member generation that owns `credential`, set whenever `credential` is `Some`.
+    pub(crate) from_key: Option<MemberKey>,
     pub(crate) credential: Option<Arc<OwnCredential>>,
     /// Local spawn ancestors of `from` on this node, stamped as `delegators` when this node signs.
     pub(crate) local_ancestors: Vec<MemberId>,
@@ -76,8 +78,9 @@ pub(crate) struct Outgoing {
 pub(crate) struct WorkerRights {
     /// The member of this node that started the worker.
     pub(crate) spawner: MemberId,
-    /// The member whose own credential the worker gets a part of, if it is not that of this node.
-    pub(crate) giver: Option<MemberId>,
+    /// The member generation whose own credential the worker gets a part of, if it is not that of
+    /// this node.
+    pub(crate) giver: Option<MemberKey>,
     /// Local spawn ancestors of `spawner` on this node, stamped on renewal envelopes when this
     /// node signs them.
     pub(crate) local_ancestors: Vec<MemberId>,
@@ -390,13 +393,13 @@ impl ChannelBus {
         }
     }
 
-    /// Replaces the credential of a worker that another node has started. Returns all members that
-    /// have it.
+    /// Replaces the credential of a worker that another node has started. Returns all live member
+    /// generations that received it.
     pub(crate) fn renew_credential(
         &self,
         worker: &MemberId,
         token: MeshToken,
-    ) -> Result<Vec<MemberId>, MeshError> {
+    ) -> Result<Vec<MemberKey>, MeshError> {
         let trust_root = self.with_state(|state, _| state.trust_root())?;
         let credential = MemberCredential {
             token,
