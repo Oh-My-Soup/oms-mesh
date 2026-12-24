@@ -1,0 +1,526 @@
+//! Guests: workers that another node has started. They act with the rights that this node gave them,
+//! and not with those of the node that runs them.
+
+use std::{collections::BTreeSet, sync::Arc};
+
+use async_trait::async_trait;
+use oms_mesh::{
+    address::NodeRef,
+    caps::MeshCap,
+    channels::{
+        DeliveryOutcome, MemberCredential, MemberHandle, MemberSpec, PostReceipt, SpawnRequest,
+        TurnOutcome, WorkerHost,
+    },
+    command::{CommandOutput, MeshCommand},
+    error::{ErrorCode, MeshError},
+    identity::MeshIdentity,
+    joined::{JoinConfig, JoinedMesh},
+    node::{ServiceCall, ServiceHandler},
+    one::{MeshOne, MeshOneConfig},
+    policy::TargetPattern,
+    protocol::ServiceResponse,
+    token::{Attenuation, MeshToken},
+};
+use oms_sdk::FixedClock;
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use crate::{
+    separate_router::{RELAY, Relay, all_use, without_router},
+    support::{
+        Reports, agent, allow, bodies, control_plane, home, home_with, id, invite, join_as_peer,
+        join_config, join_with, knows_channel, next_turn, sees, send_when_allowed, soon, to,
+        to_member, until,
+    },
+};
+
+/// Hands workers to the test, which then plays their program.
+#[derive(Clone)]
+struct Stage(mpsc::UnboundedSender<MemberHandle>);
+
+#[async_trait]
+impl WorkerHost for Stage {
+    async fn start(&self, worker: MemberHandle) -> Result<(), MeshError> {
+        self.0.send(worker).map_err(|_| MeshError::Closed)
+    }
+}
+
+impl Stage {
+    async fn join(&self, home: &MeshOne, name: &str, grants: &[(&str, MeshCap)]) -> JoinedMesh {
+        join_with(JoinConfig {
+            host: Some(Arc::new(self.clone())),
+            ..join_config(home, invite(home, name, grants).await)
+        })
+        .await
+    }
+}
+
+fn members_of(node: &JoinedMesh) -> String {
+    format!("agent://{}/", node.node().node().to_hex())
+}
+
+fn request(member: &str) -> SpawnRequest {
+    SpawnRequest {
+        member: member.parse().unwrap(),
+        role: "guest".parse().unwrap(),
+        model: None,
+        task: "look around".parse().unwrap(),
+        channels: BTreeSet::from(["#lab".parse().unwrap()]),
+        capabilities: MeshCap::ALL,
+    }
+}
+
+async fn run(node: &JoinedMesh, by: &MemberHandle, text: &str) -> Result<CommandOutput, MeshError> {
+    node.node()
+        .execute(by.id(), MeshCommand::parse(text)?)
+        .await
+}
+
+/// Waits until these nodes know the newest policy.
+async fn know_the_policy(home: &MeshOne, nodes: &[&JoinedMesh]) {
+    let revision = control_plane(home).status().policy.revision;
+    until("the policy", || {
+        nodes
+            .iter()
+            .all(|node| node.node().status().policy_revision == revision)
+    })
+    .await;
+}
+
+fn outcome_for<'a>(receipt: &'a PostReceipt, member: &MemberHandle) -> Option<&'a DeliveryOutcome> {
+    receipt
+        .deliveries
+        .iter()
+        .find(|delivery| delivery.to == *member.address())
+        .map(|delivery| &delivery.outcome)
+}
+
+/// A desktop that may do everything runs a worker of a lab that may do little.
+struct Visit {
+    home: MeshOne,
+    lab: JoinedMesh,
+    desktop: JoinedMesh,
+    /// Has started the guest.
+    lead: MemberHandle,
+    /// Runs the turn with its task.
+    guest: MemberHandle,
+    /// More workers on both nodes.
+    workers: mpsc::UnboundedReceiver<MemberHandle>,
+}
+
+impl Visit {
+    async fn begin() -> Self {
+        Self::begin_in(home().await).await
+    }
+
+    async fn begin_in(home: MeshOne) -> Self {
+        let (sender, mut workers) = mpsc::unbounded_channel();
+        let stage = Stage(sender);
+        let desktop = stage.join(&home, "desktop", &[("*", MeshCap::ALL)]).await;
+        let lab = stage
+            .join(&home, "lab", &[("#lab", MeshCap::SEND_A2A)])
+            .await;
+        let caps = MeshCap::worker() | MeshCap::SPAWN_WORKER;
+        for targets in [
+            format!("{}*", members_of(&lab)),
+            format!("{}Visitor*", members_of(&desktop)),
+        ] {
+            allow(&home, Some(&lab), &targets, caps).await;
+        }
+        know_the_policy(&home, &[&lab, &desktop]).await;
+
+        let lead = agent(lab.bus(), "Lead");
+        let channel = "#lab".parse().unwrap();
+        lab.bus()
+            .create_channel(lead.id(), "#lab".parse().unwrap(), "".parse().unwrap())
+            .await
+            .unwrap();
+        until("the channel", || knows_channel(desktop.bus(), &channel)).await;
+        let visitor = format!("{}Visitor", members_of(&desktop));
+        lab.bus().spawn(lead.id(), request(&visitor)).await.unwrap();
+        let guest = soon("the guest", workers.recv()).await.unwrap();
+        assert_eq!(bodies(&next_turn(&guest).await), ["look around"]);
+        Self {
+            home,
+            lab,
+            desktop,
+            lead,
+            guest,
+            workers,
+        }
+    }
+}
+
+struct Files;
+
+#[async_trait]
+impl ServiceHandler for Files {
+    async fn call(&self, _call: ServiceCall) -> ServiceResponse {
+        ServiceResponse::Result(Value::String("a letter".into()))
+    }
+}
+
+#[tokio::test]
+async fn a_guest_cannot_borrow_the_rights_of_the_node_that_runs_it() {
+    let visit = Visit::begin().await;
+    let Visit { desktop, guest, .. } = &visit;
+    let butler = agent(desktop.bus(), "Butler");
+    let server = join_as_peer(&visit.home, "server").await;
+    let anchor = agent(server.bus(), "Anchor");
+    sees(desktop.bus(), anchor.address()).await;
+    desktop
+        .node()
+        .provide(
+            "svc://files".parse().unwrap(),
+            "letters".parse().unwrap(),
+            Arc::new(Files),
+        )
+        .unwrap();
+
+    // The desktop may do everything, and so may the agents that act in its name.
+    for command in [
+        "policy show",
+        "read #main",
+        "post #main only for the house",
+        "post server/Anchor hello",
+        "expose svc://files",
+        "call svc://files list",
+    ] {
+        run(desktop, &butler, command).await.unwrap();
+    }
+    for command in [
+        "policy show",
+        "policy allow * all *",
+        "token invite --caps all",
+        "read #main",
+        "post #main hello",
+        "channel join #main",
+        "channel topic #main ours",
+        "channel create #ours",
+        "post Butler hello",
+        "steer Butler stop",
+        "kill Butler",
+        "add Helper help me",
+        "post server/Anchor hello",
+        "add server/Visitor help me",
+        "expose svc://files",
+        "expose svc://files --withdraw",
+        "call svc://files list",
+    ] {
+        match run(desktop, guest, command).await {
+            Err(error) => assert_eq!(error.code(), ErrorCode::Denied, "{command}: {error}"),
+            Ok(output) => panic!("{command} should have been refused: {}", output.text),
+        }
+    }
+
+    let status = run(desktop, guest, "status").await.unwrap().text;
+    assert!(
+        status.contains("Visitor") && status.contains("lab/Lead") && status.contains("#lab"),
+        "{status}"
+    );
+    for hidden in ["Butler", "Anchor", "#main"] {
+        assert!(!status.contains(hidden), "{hidden} is visible in {status}");
+    }
+    let peers = run(desktop, guest, "peers").await.unwrap().text;
+    assert!(
+        peers.contains("lab") && !peers.contains("server"),
+        "{peers}"
+    );
+    let services = run(desktop, guest, "discover").await.unwrap().text;
+    assert_eq!(services, "no service matches");
+    assert_eq!(desktop.bus().unread_count(guest.id()), 0);
+}
+
+#[tokio::test]
+async fn a_guest_does_its_work_and_reports_to_whoever_started_it() {
+    let Visit {
+        desktop,
+        lead,
+        guest,
+        ..
+    } = &Visit::begin().await;
+    let note = run(desktop, guest, "post #lab a first look").await.unwrap();
+    assert!(
+        !note.text.contains("but not on other nodes"),
+        "{}",
+        note.text
+    );
+    guest
+        .finish_turn(TurnOutcome::Finished("all is well".into()))
+        .await;
+    assert_eq!(
+        bodies(&next_turn(lead).await),
+        ["a first look", "all is well"]
+    );
+    lead.send(to_member(guest.address(), "look again"))
+        .await
+        .unwrap();
+    assert_eq!(bodies(&next_turn(guest).await), ["look again"]);
+}
+
+#[tokio::test]
+async fn a_guest_passes_on_only_what_it_was_given() {
+    let Visit {
+        lab,
+        desktop,
+        guest,
+        ..
+    } = &Visit::begin().await;
+    let shown = run(desktop, guest, "token show").await.unwrap();
+    assert_eq!(shown.data["subject"], lab.node().node().to_string());
+
+    let key = MeshIdentity::generate().unwrap().node_id();
+    let delegate = |rights: &str| format!("token delegate {key} {rights}");
+    let passed = run(desktop, guest, &delegate("--caps send-a2a --scope #lab"))
+        .await
+        .unwrap();
+    let token: MeshToken = passed.text.parse().unwrap();
+    assert_eq!(token.grant().subject, lab.node().node());
+    assert_eq!(token.blocks().len(), 2);
+
+    for wider in [
+        "--caps send-a2a",
+        "--caps send-a2a --scope #house",
+        "--caps admin-policy --scope mesh://policy",
+    ] {
+        let refused = run(desktop, guest, &delegate(wider)).await;
+        assert!(matches!(refused, Err(MeshError::Credential(_))), "{wider}");
+    }
+}
+
+/// The lab renews the credential of its guest, and the desktop those that come from it.
+#[tokio::test]
+async fn the_workers_of_a_guest_have_its_rights_and_keep_them_in_a_new_epoch() {
+    let Visit {
+        home,
+        lab,
+        desktop,
+        guest,
+        mut workers,
+        ..
+    } = Visit::begin().await;
+    let mut all = Vec::new();
+    for name in ["VisitorHelper", "lab/Returner"] {
+        let command = format!("add {name} --channel #lab --caps send-a2a help me");
+        run(&desktop, &guest, &command).await.unwrap();
+        let worker = soon("the worker", workers.recv()).await.unwrap();
+        next_turn(&worker).await;
+        let refused = worker.send(to("#main", "hello")).await;
+        assert!(refused.is_err(), "{name} has more rights than the guest");
+        all.push(worker);
+    }
+    for round in 0..2 {
+        control_plane(&home).bump_policy_epoch().await.unwrap();
+        know_the_policy(&home, &[&lab, &desktop]).await;
+        for command in ["channel leave #lab", "channel join #lab"] {
+            run(&desktop, &guest, command).await.unwrap();
+        }
+        for member in all.iter().chain([&guest]) {
+            let receipt = member.send(to("#lab", "still here")).await.unwrap();
+            assert_eq!(
+                receipt.undelivered(),
+                None,
+                "{} in round {round}",
+                member.id()
+            );
+        }
+    }
+}
+
+/// The credentials of the lab itself stay good, so nothing else tells it to renew them.
+#[tokio::test]
+async fn a_guest_goes_on_after_the_credentials_of_its_node_were_revoked() {
+    let Visit {
+        home,
+        lab,
+        desktop,
+        guest,
+        ..
+    } = &Visit::begin().await;
+    control_plane(home)
+        .revoke_credentials(NodeRef::Id(desktop.node().node()))
+        .await
+        .unwrap();
+    know_the_policy(home, &[lab, desktop]).await;
+    send_when_allowed(guest, to("#lab", "still here")).await;
+}
+
+/// While the lab has no router, it cannot renew the credential of its guest.
+#[tokio::test]
+async fn a_guest_gets_its_new_credential_after_an_interruption() {
+    let home = without_router().await;
+    let first = Relay::start(&home, "first", &RELAY, &Reports::default()).await;
+    let Visit {
+        home,
+        lab,
+        desktop,
+        guest,
+        ..
+    } = &Visit::begin_in(home).await;
+    let nodes = [lab, desktop];
+    drop(first);
+    until("the end of the router", || {
+        nodes
+            .iter()
+            .all(|node| node.node().status().router.is_none())
+    })
+    .await;
+    control_plane(home).bump_policy_epoch().await.unwrap();
+    let second = Relay::start(home, "second", &RELAY, &Reports::default()).await;
+    all_use(&second, &nodes).await;
+    know_the_policy(home, &nodes).await;
+    let receipt = guest.send(to("#lab", "still here")).await.unwrap();
+    assert_eq!(receipt.undelivered(), None);
+}
+
+/// Nobody can renew the credential of a guest whose node is gone.
+#[tokio::test]
+async fn a_guest_without_its_node_misses_messages_after_a_new_epoch_and_learns_it() {
+    let Visit {
+        home,
+        lab,
+        desktop,
+        lead,
+        guest,
+        ..
+    } = Visit::begin().await;
+    let butler = agent(desktop.bus(), "Butler");
+    let channel = "#lab".parse().unwrap();
+    desktop.bus().join(butler.id(), &channel).unwrap();
+    let receipt = butler.send(to("#lab", "first")).await.unwrap();
+    assert_eq!(
+        outcome_for(&receipt, &guest),
+        Some(&DeliveryOutcome::Injected)
+    );
+
+    let origin = lab.node().node();
+    drop((lead, lab));
+    until("the end of the lab", || {
+        desktop
+            .bus()
+            .nodes()
+            .iter()
+            .all(|(node, ..)| *node != origin)
+    })
+    .await;
+    control_plane(&home).bump_policy_epoch().await.unwrap();
+    know_the_policy(&home, &[&desktop]).await;
+    let receipt = butler.send(to("#lab", "second")).await.unwrap();
+    let Some(DeliveryOutcome::Failed { reason }) = outcome_for(&receipt, &guest) else {
+        panic!("the credential is out of date: {receipt:?}");
+    };
+    assert!(reason.contains("out of date"), "{reason}");
+    let unread = guest.take_unread().unwrap();
+    assert_eq!(unread.messages.len(), 1);
+    assert_eq!(unread.missed, 1);
+}
+
+#[tokio::test]
+async fn a_guest_loses_its_rights_when_the_node_that_gave_them_is_revoked() {
+    let Visit {
+        home,
+        lab,
+        desktop,
+        guest,
+        ..
+    } = &Visit::begin().await;
+    let butler = agent(desktop.bus(), "Butler");
+    let channel = "#lab".parse().unwrap();
+    desktop.bus().join(butler.id(), &channel).unwrap();
+    guest.send(to("#lab", "still here")).await.unwrap();
+
+    control_plane(home)
+        .revoke_node(NodeRef::Id(lab.node().node()))
+        .await
+        .unwrap();
+    know_the_policy(home, &[desktop]).await;
+    let refused = guest.send(to("#lab", "and now?")).await.unwrap_err();
+    assert!(refused.to_string().contains("revoked"), "{refused}");
+    let receipt = butler.send(to("#lab", "for the house")).await.unwrap();
+    assert_eq!(outcome_for(&receipt, guest), None);
+}
+
+/// An agent with a key of its own is bound to its credential as well, and so are its workers.
+#[tokio::test]
+async fn a_worker_of_an_agent_with_its_own_key_gets_no_more_than_that() {
+    let home = home().await;
+    let (sender, mut workers) = mpsc::unbounded_channel();
+    let desktop = Stage(sender)
+        .join(&home, "desktop", &[("*", MeshCap::ALL)])
+        .await;
+    let lead = agent(desktop.bus(), "Lead");
+    let key = MeshIdentity::generate().unwrap();
+    let own = desktop.node().credential();
+    let token = desktop
+        .node()
+        .delegate(
+            lead.id(),
+            Attenuation {
+                delegate: key.node_id(),
+                agent: Some(id("Courier")),
+                caps: MeshCap::worker() | MeshCap::SPAWN_WORKER,
+                scope: vec![TargetPattern::members_of(desktop.node().node())],
+                not_after_ms: own.not_after_ms(),
+            },
+        )
+        .unwrap();
+    let courier = desktop
+        .bus()
+        .register(MemberSpec {
+            capabilities: MeshCap::ALL,
+            credential: Some(MemberCredential {
+                token,
+                identity: Some(key),
+            }),
+            ..MemberSpec::worker(id("Courier"), "agent".parse().unwrap())
+        })
+        .unwrap();
+    run(&desktop, &courier, "add Runner --caps all run")
+        .await
+        .unwrap();
+    let runner = soon("the worker", workers.recv()).await.unwrap();
+    let receipt = runner
+        .send(to_member(lead.address(), "I am here"))
+        .await
+        .unwrap();
+    assert_eq!(receipt.undelivered(), None);
+    for command in ["post #main hello", "policy show"] {
+        let refused = run(&desktop, &runner, command).await.unwrap_err();
+        assert_eq!(refused.code(), ErrorCode::Denied, "{command}: {refused}");
+    }
+}
+
+/// The worker gets a part of the credential of its node, so that one has to be renewed before.
+#[tokio::test]
+async fn a_worker_can_be_started_elsewhere_after_the_credential_of_its_node_has_expired() {
+    let clock = Arc::new(FixedClock::new(1_800_000_000_000));
+    let home = home_with(MeshOneConfig {
+        clock: Arc::<FixedClock>::clone(&clock),
+        ..MeshOneConfig::in_memory()
+    })
+    .await;
+    let (sender, mut workers) = mpsc::unbounded_channel();
+    let mut nodes = Vec::new();
+    for name in ["lab", "desktop"] {
+        let invitation = invite(&home, name, &[("*", MeshCap::ALL)]).await;
+        nodes.push(
+            join_with(JoinConfig {
+                clock: Arc::<FixedClock>::clone(&clock),
+                host: Some(Arc::new(Stage(sender.clone()))),
+                ..join_config(&home, invitation)
+            })
+            .await,
+        );
+    }
+    let (lab, desktop) = (&nodes[0], &nodes[1]);
+    let lead = agent(lab.bus(), "Lead");
+    clock.advance_ms(2 * 60 * 60 * 1000);
+    let visitor = format!("{}Visitor", members_of(desktop));
+    let request = SpawnRequest {
+        channels: BTreeSet::new(),
+        ..request(&visitor)
+    };
+    lab.bus().spawn(lead.id(), request).await.unwrap();
+    let guest = soon("the guest", workers.recv()).await.unwrap();
+    assert_eq!(bodies(&next_turn(&guest).await), ["look around"]);
+}

@@ -1,0 +1,649 @@
+//! What the node receives from its router, and how it answers other nodes.
+
+use std::{future::Future, sync::Arc};
+
+use oms_mesh_kernel::{MeshKernelError, SequenceGate};
+
+use super::Inner;
+use crate::{
+    address::{MemberAddress, MemberId},
+    caps::MeshCap,
+    channels::SteerNote,
+    error::MeshError,
+    identity::NodeId,
+    policy::{Access, Target},
+    protocol::{
+        EnvelopeBody, EnvelopeHeader, EnvelopeId, EnvelopeTarget, Frame, MAX_CLOCK_SKEW_MS,
+        MAX_ENVELOPE_AGE_MS, OpenedEnvelope, RelayEnvelope, RelayReply, ReplyBody, RosterSync,
+        SpawnWorker,
+    },
+    roster::MAX_MEMBERS_PER_NODE,
+    runtime::lock,
+    text::Label,
+    token::MeshToken,
+};
+
+/// What this node has accepted from one signer.
+///
+/// A router can keep channel events back until this node has renewed its credential, and envelopes
+/// for this node alone overtake them then. Each kind is in order, so each one has a gate. The
+/// signature covers the target, so nobody can bring an envelope to the other gate.
+#[derive(Debug, Default)]
+pub(super) struct Gates {
+    channels: SequenceGate,
+    directed: SequenceGate,
+    /// When the newest envelope was sent.
+    last_sent_at_ms: u64,
+}
+
+impl Gates {
+    fn accept(&mut self, header: &EnvelopeHeader) -> Result<(), MeshKernelError> {
+        let gate = match header.to {
+            EnvelopeTarget::Channel(_) => &mut self.channels,
+            EnvelopeTarget::Member(_) | EnvelopeTarget::Service { .. } => &mut self.directed,
+        };
+        gate.accept(header.session, header.seq)?;
+        self.last_sent_at_ms = self.last_sent_at_ms.max(header.sent_at_ms);
+        Ok(())
+    }
+
+    /// Whether any envelope that was accepted could still pass the check of its age. The additional
+    /// time is for a clock that was set back.
+    fn is_needed(&self, now_ms: u64) -> bool {
+        let needed_for_ms = MAX_ENVELOPE_AGE_MS.saturating_add(MAX_CLOCK_SKEW_MS);
+        self.last_sent_at_ms.saturating_add(needed_for_ms) >= now_ms
+    }
+}
+
+pub(super) fn refused(error: &MeshError) -> ReplyBody {
+    ReplyBody::Refused {
+        code: error.code(),
+        message: Label::shortened(&error.to_string()).to_string(),
+    }
+}
+
+fn done(result: Result<(), MeshError>) -> ReplyBody {
+    result.map_or_else(|error| refused(&error), |()| ReplyBody::Done)
+}
+
+impl Inner {
+    /// Handles one frame. An error ends the connection.
+    pub(super) async fn receive(self: &Arc<Self>, frame: Frame) -> Result<(), MeshError> {
+        match frame {
+            Frame::Heartbeat => Ok(()),
+            Frame::RevokeEpoch(policy) => self.adopt_policy(&policy),
+            Frame::Channels(channels) => {
+                let known = self.adopt_channels(channels).await;
+                let mut state = lock(&self.state);
+                self.announce_channels(&mut state, &known);
+                if let Err(error) = state.register_offers() {
+                    self.report
+                        .problem("the router does not know all services", &error);
+                }
+                Ok(())
+            }
+            Frame::RosterSync(sync) => {
+                // The router cannot give a node the name of another one.
+                sync.node.verify(&self.trust_root)?;
+                self.note_session(&sync);
+                self.bus.apply_roster(*sync)
+            }
+            Frame::RouterCredential(credential) => self.adopt_router_credential(&credential),
+            Frame::WaitRefused {
+                member,
+                updated_at_ms,
+                refusal,
+            } => {
+                self.bus.refuse_wait(&member, updated_at_ms, refusal);
+                Ok(())
+            }
+            Frame::RelayEnvelope(envelope) => {
+                self.receive_envelope(&envelope).await;
+                Ok(())
+            }
+            Frame::RelayReply(reply) => self.receive_reply(&reply),
+            Frame::Error {
+                request: None,
+                code,
+                message,
+            } => Err(MeshError::Remote {
+                code,
+                message: Label::shortened(&message).to_string(),
+            }),
+            Frame::Ack { request }
+            | Frame::Services { request, .. }
+            | Frame::Error {
+                request: Some(request),
+                ..
+            } => {
+                self.complete(request, frame);
+                Ok(())
+            }
+            _ => Err(MeshError::malformed(
+                "frame",
+                "a node does not expect it from a router",
+            )),
+        }
+    }
+
+    /// Learns in which run another node is, so that messages can be made out to it.
+    fn note_session(&self, sync: &RosterSync) {
+        let node = sync.node.node;
+        let mut state = lock(&self.state);
+        if sync.left {
+            state.sessions.remove(&node);
+            return;
+        }
+        // A wrong number does no harm, because the node itself refuses it.
+        let known = state.sessions.insert(node, sync.session);
+        if known != Some(sync.session) {
+            // Nobody could reach the node before, so its workers may have missed a new credential.
+            self.renew_workers(&mut state, |worker, _| worker.node == node);
+        }
+    }
+
+    async fn receive_envelope(self: &Arc<Self>, envelope: &RelayEnvelope) {
+        let id = envelope.header.id();
+        let is_for_channel = matches!(envelope.header.to, EnvelopeTarget::Channel(_));
+        match self.admit(envelope) {
+            Ok(opened) => self.dispatch(id, opened).await,
+            // Only messages to somebody in particular are answered.
+            Err(Refusal::Because(error)) if is_for_channel => {
+                self.report.detail("a channel event was refused", &error);
+            }
+            Err(refusal) => self.reply(id, &refusal.into()),
+        }
+    }
+
+    /// Checks everything that the router should have checked, and that the envelope is new.
+    fn admit(&self, envelope: &RelayEnvelope) -> Result<OpenedEnvelope, Refusal> {
+        let now_ms = self.bus.now_ms();
+        let opened = envelope.open(&self.trust_root, now_ms)?;
+        let header = &opened.header;
+        let malformed = |reason: &str| Refusal::Because(MeshError::malformed("envelope", reason));
+        if header.from.node == self.node() {
+            return Err(malformed("it comes from this node itself"));
+        }
+        lock(&self.policy).authorize(
+            &opened.token,
+            &Access {
+                member: Some(&header.from.member),
+                target: &header.to.policy_target(),
+                caps: opened.body.capability(),
+                task: None,
+            },
+            now_ms,
+        )?;
+        match header.to.node() {
+            Some(node) if node != self.node() => {
+                return Err(malformed("it is for another node"));
+            }
+            // After a restart, this node does not remember which envelopes it had.
+            Some(_) if header.to_session != Some(self.bus.session()) => {
+                return Err(Refusal::WrongSession(self.bus.session()));
+            }
+            None if header.sent_at_ms.saturating_add(MAX_CLOCK_SKEW_MS) < self.started_at_ms => {
+                return Err(malformed("it was sent before this node started"));
+            }
+            _ => {}
+        }
+        self.accept_once(&opened, now_ms)?;
+        Ok(opened)
+    }
+
+    /// Fails if this node has accepted the envelope before.
+    ///
+    /// An agent with a key of its own signs its numbers itself. They count for that key only, so it
+    /// cannot use up those of its node.
+    fn accept_once(&self, envelope: &OpenedEnvelope, now_ms: u64) -> Result<(), MeshError> {
+        let header = &envelope.header;
+        let (node, signer) = (header.from.node, envelope.token.holder());
+        let mut state = lock(&self.state);
+        let gates = &mut state.gates;
+        let is_known = gates
+            .get(&node)
+            .is_some_and(|signers| signers.contains_key(&signer));
+        if !is_known {
+            gates.retain(|_, signers| {
+                signers.retain(|_, gate| gate.is_needed(now_ms));
+                !signers.is_empty()
+            });
+        }
+        let signers = gates.entry(node).or_default();
+        let agents = signers.keys().filter(|key| **key != node).count();
+        if signer != node && !is_known && agents >= MAX_MEMBERS_PER_NODE {
+            return Err(MeshError::LimitReached {
+                what: "agents of one node with keys of their own",
+                limit: MAX_MEMBERS_PER_NODE,
+            });
+        }
+        signers
+            .entry(signer)
+            .or_default()
+            .accept(header)
+            .map_err(MeshError::Credential)
+    }
+
+    async fn dispatch(self: &Arc<Self>, id: EnvelopeId, opened: OpenedEnvelope) {
+        let OpenedEnvelope {
+            header,
+            token,
+            body,
+        } = opened;
+        let from = header.from;
+        let reply = match (body, header.to) {
+            (EnvelopeBody::DirectMessage(message), EnvelopeTarget::Member(to)) => {
+                let received = self
+                    .bus
+                    .receive_direct(from, to, header.sent_at_ms, message);
+                ReplyBody::Delivered(received.await)
+            }
+            (EnvelopeBody::ChannelEvent(event), EnvelopeTarget::Channel(channel)) => {
+                let access = Access {
+                    member: Some(&from.member),
+                    target: &Target::Policy,
+                    caps: MeshCap::ADMIN_POLICY,
+                    task: None,
+                };
+                let now_ms = self.bus.now_ms();
+                let is_admin = lock(&self.policy)
+                    .authorize(&token, &access, now_ms)
+                    .is_ok();
+                let caps = if is_admin {
+                    MeshCap::ADMIN_POLICY
+                } else {
+                    MeshCap::NONE
+                };
+                let received =
+                    self.bus
+                        .receive_channel_event(from, channel, header.sent_at_ms, event, caps);
+                if let Err(error) = received.await {
+                    self.report.detail("a channel event was ignored", &error);
+                }
+                return;
+            }
+            (EnvelopeBody::SteerMember(steer), EnvelopeTarget::Member(to)) => {
+                let note = SteerNote {
+                    from,
+                    note: steer.note,
+                };
+                done(self.bus.receive_steer(&to.member, note))
+            }
+            (EnvelopeBody::StopMember(stop), EnvelopeTarget::Member(to)) => {
+                done(self.bus.receive_stop(&from, &to.member, stop.reason))
+            }
+            (EnvelopeBody::RenewCredential(credential), EnvelopeTarget::Member(to)) => {
+                let renewed = self
+                    .check_starter(&from, &to.member)
+                    .and_then(|()| self.check_delegated(&credential, token.subject()))
+                    .and_then(|()| self.bus.renew_credential(&to.member, *credential));
+                let mut state = lock(&self.state);
+                if let Ok(members) = &renewed {
+                    self.renew_workers(&mut state, |_, giver| {
+                        giver.is_some_and(|giver| members.contains(giver))
+                    });
+                }
+                self.resend_stalled(&mut state);
+                drop(state);
+                done(renewed.map(|_| ()))
+            }
+            (EnvelopeBody::SpawnWorker(request), EnvelopeTarget::Member(to)) => {
+                let checked = self.check_delegated(&request.credential, token.subject());
+                match checked {
+                    Ok(()) => {
+                        return self.start_job(id, |node| {
+                            node.spawn_worker(from, to, header.sent_at_ms, *request)
+                        });
+                    }
+                    Err(error) => refused(&error),
+                }
+            }
+            (EnvelopeBody::InvokeService(call), EnvelopeTarget::Service { service, .. }) => {
+                return self.start_job(id, |node| node.serve_call(from, service, call));
+            }
+            _ => refused(&MeshError::malformed(
+                "envelope",
+                "its content does not fit its target",
+            )),
+        };
+        self.reply(id, &reply);
+    }
+
+    /// Fails unless the node of `from` has started a worker here. Another node can act with rights
+    /// of the same origin, but it must not replace those of the worker by its own.
+    fn check_starter(&self, from: &MemberAddress, worker: &MemberId) -> Result<(), MeshError> {
+        let starter = self.bus.member(worker)?.spawned_by;
+        if starter.is_some_and(|starter| starter.node == from.node) {
+            Ok(())
+        } else {
+            Err(MeshError::NotItsWorker {
+                member: from.to_string(),
+                target: worker.to_string(),
+            })
+        }
+    }
+
+    /// Checks a credential that another node passes on to a worker here. It has to come from the
+    /// rights of that node and be made out to this one.
+    fn check_delegated(&self, credential: &MeshToken, giver: NodeId) -> Result<(), MeshError> {
+        let token = credential.verify(&self.trust_root)?;
+        for (expected, actual) in [(self.node(), token.holder()), (giver, token.subject())] {
+            if expected != actual {
+                return Err(MeshError::WrongPeer { expected, actual });
+            }
+        }
+        lock(&self.policy).check_credential(&token, self.bus.now_ms())
+    }
+
+    /// Works on a request without holding up the messages behind it.
+    fn start_job<F>(self: &Arc<Self>, id: EnvelopeId, work: impl FnOnce(Arc<Self>) -> F)
+    where
+        F: Future<Output = ReplyBody> + Send + 'static,
+    {
+        let Ok(slot) = Arc::clone(&self.jobs).try_acquire_owned() else {
+            return self.reply(id, &refused(&MeshError::Busy("the node".into())));
+        };
+        let node = Arc::downgrade(self);
+        let work = work(Arc::clone(self));
+        tokio::spawn(async move {
+            let _slot = slot;
+            let reply = work.await;
+            if let Some(node) = node.upgrade() {
+                node.reply(id, &reply);
+            }
+        });
+    }
+
+    async fn spawn_worker(
+        self: Arc<Self>,
+        from: MemberAddress,
+        to: MemberAddress,
+        sent_at_ms: u64,
+        request: SpawnWorker,
+    ) -> ReplyBody {
+        self.bus
+            .receive_spawn(from, to.member, sent_at_ms, request)
+            .await
+            .map_or_else(|error| refused(&error), ReplyBody::Spawned)
+    }
+
+    /// Answers an envelope. If that is not possible, the other node waits until its deadline.
+    fn reply(&self, id: EnvelopeId, body: &ReplyBody) {
+        let result = self.send_reply(id, body).or_else(|error| match error {
+            MeshError::TooLarge { .. } => self.send_reply(id, &refused(&error)),
+            other => Err(other),
+        });
+        if let Err(error) = result {
+            self.report.problem("an answer was not sent", &error);
+        }
+    }
+
+    fn send_reply(&self, id: EnvelopeId, body: &ReplyBody) -> Result<(), MeshError> {
+        let token = lock(&self.state).token.clone();
+        let reply = RelayReply::seal(id, token, body, &self.identity)?;
+        let mut state = lock(&self.state);
+        self.send_changes(&mut state)?;
+        let link = state.link.as_ref().ok_or(MeshError::NotConnected)?;
+        link.outbox.send(&Frame::RelayReply(Box::new(reply)))
+    }
+}
+
+/// Why an envelope is not accepted.
+enum Refusal {
+    /// It was made for another run of this node, or its sender does not know the present one.
+    WrongSession(u64),
+    Because(MeshError),
+}
+
+impl From<MeshError> for Refusal {
+    fn from(error: MeshError) -> Self {
+        Self::Because(error)
+    }
+}
+
+impl From<Refusal> for ReplyBody {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::WrongSession(session) => Self::WrongSession { session },
+            Refusal::Because(error) => refused(&error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_sdk::FixedClock;
+
+    use super::*;
+    use crate::{
+        channels::{MemberCredential, MemberSpec, MessageId},
+        identity::MeshIdentity,
+        node::{
+            MeshNode, RouterChoice,
+            test_mesh::{SESSION, TestMesh, identity},
+        },
+        policy::{PolicyRule, SubjectPattern, TargetPattern},
+        protocol::{ChannelEvent, DirectMessage, MessageFlags},
+        token::Attenuation,
+    };
+
+    /// A desktop that gets envelopes from a laptop and from a server.
+    struct Desk {
+        clock: Arc<FixedClock>,
+        mesh: TestMesh,
+        node: MeshNode,
+        laptop: MeshIdentity,
+        server: MeshIdentity,
+    }
+
+    impl Desk {
+        async fn start() -> Self {
+            let clock = Arc::new(FixedClock::new(1_800_000_000_000));
+            let [desktop, laptop, server] = [2, 3, 4].map(identity);
+            let everything =
+                PolicyRule::allow(SubjectPattern::Any, TargetPattern::Any, MeshCap::ALL);
+            let mesh = TestMesh::start(
+                Arc::<FixedClock>::clone(&clock),
+                &[
+                    (&desktop, "desktop"),
+                    (&laptop, "laptop"),
+                    (&server, "server"),
+                ],
+                vec![everything],
+            )
+            .await;
+            let node = mesh.node(&desktop, RouterChoice::Assigned).await;
+            Self {
+                clock,
+                mesh,
+                node,
+                laptop,
+                server,
+            }
+        }
+
+        fn member(&self, name: &str) -> EnvelopeTarget {
+            EnvelopeTarget::Member(MemberAddress::new(self.node.node(), name.parse().unwrap()))
+        }
+
+        fn seal(
+            &self,
+            from: MemberAddress,
+            to: EnvelopeTarget,
+            body: &EnvelopeBody,
+            (token, signer): (&MeshToken, &MeshIdentity),
+            number: u64,
+        ) -> RelayEnvelope {
+            let header = EnvelopeHeader {
+                from,
+                to_session: to.node().map(|_| SESSION),
+                to,
+                session: 1,
+                seq: number,
+                sent_at_ms: self.node.bus().now_ms(),
+            };
+            RelayEnvelope::seal(header, token.clone(), body, signer).unwrap()
+        }
+
+        /// A message of a member of the laptop to one here.
+        fn direct(
+            &self,
+            from: &str,
+            holder: (&MeshToken, &MeshIdentity),
+            number: u64,
+        ) -> RelayEnvelope {
+            let laptop = self.laptop.node_id();
+            let body = EnvelopeBody::DirectMessage(DirectMessage {
+                id: MessageId::new(&laptop, 1, number),
+                body: "hello".parse().unwrap(),
+                reply_to: None,
+                flags: MessageFlags::default(),
+            });
+            let from = MemberAddress::new(laptop, from.parse().unwrap());
+            self.seal(from, self.member("Scout"), &body, holder, number)
+        }
+
+        fn admits(&self, envelope: &RelayEnvelope) -> bool {
+            self.node.inner.admit(envelope).is_ok()
+        }
+    }
+
+    /// Everything that `parent` allows, or a part of it, for somebody else.
+    fn rights(delegate: &MeshIdentity, parent: &MeshToken, caps: MeshCap) -> Attenuation {
+        Attenuation {
+            delegate: delegate.node_id(),
+            agent: None,
+            caps,
+            scope: parent.scope().to_vec(),
+            not_after_ms: parent.not_after_ms(),
+        }
+    }
+
+    /// An agent with a key of its own can sign any numbers that it likes.
+    #[tokio::test]
+    async fn an_agent_cannot_use_up_the_numbers_of_its_node() {
+        let desk = Desk::start().await;
+        let (laptop, courier) = (&desk.laptop, identity(5));
+        let own = desk.mesh.token_of(laptop);
+        let to_courier = Attenuation {
+            agent: Some("Courier".parse().unwrap()),
+            ..rights(&courier, &own, MeshCap::SEND_A2A)
+        };
+        let passed_on = own.attenuate(laptop, to_courier).unwrap();
+
+        let last = desk.direct("Courier", (&passed_on, &courier), u64::MAX);
+        assert!(desk.admits(&last));
+        assert!(!desk.admits(&last), "it was accepted before");
+        let first = desk.direct("Lead", (&own, laptop), 1);
+        assert!(desk.admits(&first));
+        assert!(!desk.admits(&first), "it was accepted before");
+    }
+
+    /// The router keeps channel events back while the credential of this node is out of date, and
+    /// passes direct messages on at once.
+    #[tokio::test]
+    async fn a_channel_event_is_accepted_after_a_message_that_was_sent_later() {
+        let desk = Desk::start().await;
+        let laptop = &desk.laptop;
+        let own = desk.mesh.token_of(laptop);
+        let event = |number| {
+            let topic = "news".parse().unwrap();
+            desk.seal(
+                MemberAddress::new(laptop.node_id(), MemberId::main()),
+                EnvelopeTarget::Channel("#main".parse().unwrap()),
+                &EnvelopeBody::ChannelEvent(ChannelEvent::Topic { topic }),
+                (&own, laptop),
+                number,
+            )
+        };
+        let held = event(10);
+        let direct = desk.direct("Lead", (&own, laptop), 11);
+        assert!(desk.admits(&direct));
+        assert!(desk.admits(&held));
+        for repeated in [&direct, &held, &event(9)] {
+            assert!(!desk.admits(repeated));
+        }
+        assert!(!desk.admits(&desk.direct("Lead", (&own, laptop), 10)));
+    }
+
+    #[tokio::test]
+    async fn agents_whose_envelopes_are_too_old_make_room_for_others() {
+        let desk = Desk::start().await;
+        let laptop = &desk.laptop;
+        let own = desk.mesh.token_of(laptop);
+        let agents: Vec<_> = (0..=MAX_MEMBERS_PER_NODE)
+            .map(|number| {
+                let mut secret = [9; 32];
+                secret[..8].copy_from_slice(&number.to_be_bytes());
+                let agent = MeshIdentity::from_secret_bytes(&secret);
+                let to_agent = Attenuation {
+                    agent: Some("Courier".parse().unwrap()),
+                    ..rights(&agent, &own, MeshCap::SEND_A2A)
+                };
+                (own.attenuate(laptop, to_agent).unwrap(), agent)
+            })
+            .collect();
+        let message =
+            |(token, agent): &(MeshToken, MeshIdentity)| desk.direct("Courier", (token, agent), 1);
+        let (last, others) = agents.split_last().unwrap();
+        let first = message(&others[0]);
+        assert!(desk.admits(&first));
+        for agent in &others[1..] {
+            assert!(desk.admits(&message(agent)));
+        }
+        assert!(!desk.admits(&message(last)), "there is no room");
+
+        desk.clock
+            .advance_ms(MAX_ENVELOPE_AGE_MS + MAX_CLOCK_SKEW_MS + 1);
+        assert!(desk.admits(&message(last)));
+        assert!(!desk.admits(&first), "it is too old now");
+    }
+
+    /// The server holds rights of the laptop too, but it has not started the worker.
+    #[tokio::test]
+    async fn only_the_node_that_started_a_worker_can_replace_its_credential() {
+        let desk = Desk::start().await;
+        let (laptop, server) = (&desk.laptop, &desk.server);
+        let desktop = identity(2);
+        let own = desk.mesh.token_of(laptop);
+        let caps = MeshCap::worker() | MeshCap::SPAWN_WORKER;
+        let given = own.attenuate(laptop, rights(&desktop, &own, caps)).unwrap();
+        let lead = MemberAddress::new(laptop.node_id(), "Lead".parse().unwrap());
+        let worker = desk
+            .node
+            .bus()
+            .register(MemberSpec {
+                spawned_by: Some(lead.clone()),
+                credential: Some(MemberCredential {
+                    token: given.clone(),
+                    identity: None,
+                }),
+                ..MemberSpec::worker("Scout".parse().unwrap(), "agent".parse().unwrap())
+            })
+            .unwrap();
+        let held = || {
+            let credential = desk.node.bus().credential(worker.id()).unwrap();
+            credential.token.clone()
+        };
+        let renew = |from, token: &MeshToken, holder| {
+            let body = EnvelopeBody::RenewCredential(Box::new(token.clone()));
+            desk.seal(from, desk.member("Scout"), &body, holder, 1)
+        };
+
+        let to_server = own.attenuate(laptop, rights(server, &own, caps)).unwrap();
+        let narrower = to_server
+            .attenuate(server, rights(&desktop, &to_server, MeshCap::DISCOVER))
+            .unwrap();
+        let stranger = MemberAddress::new(server.node_id(), "Lead".parse().unwrap());
+        let foreign = renew(stranger, &narrower, (&to_server, server));
+        desk.node.inner.receive_envelope(&foreign).await;
+        assert_eq!(held(), given);
+
+        let renewed = own
+            .attenuate(laptop, rights(&desktop, &own, MeshCap::worker()))
+            .unwrap();
+        let proper = renew(lead, &renewed, (&own, laptop));
+        desk.node.inner.receive_envelope(&proper).await;
+        assert_eq!(held(), renewed);
+    }
+}

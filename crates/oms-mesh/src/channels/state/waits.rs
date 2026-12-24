@@ -1,0 +1,137 @@
+//! Waiting for a message: who may wait, and how a wait ends.
+
+use std::sync::Arc;
+
+use tokio::sync::oneshot;
+
+use super::{BusState, Origin};
+use crate::{
+    address::{MemberAddress, MemberId},
+    channels::{BusMessage, WaitRequest},
+    error::MeshError,
+    roster::MemberState,
+    waiting::WaitView,
+};
+
+type WaitResult = Result<Arc<BusMessage>, MeshError>;
+
+/// The one wait of a member.
+#[derive(Debug)]
+pub(super) struct ActiveWait {
+    ticket: u64,
+    pub(super) request: WaitRequest,
+    pub(super) resolve: oneshot::Sender<WaitResult>,
+}
+
+/// How a wait begins.
+#[derive(Debug)]
+pub(in crate::channels) enum WaitStart {
+    /// The message was in the mailbox already.
+    Ready(Arc<BusMessage>),
+    Waiting {
+        ticket: u64,
+        result: oneshot::Receiver<WaitResult>,
+    },
+}
+
+impl BusState {
+    /// Takes a message from the mailbox that ends the wait, or starts to wait for one.
+    ///
+    /// Fails if nobody could end the wait: the awaited member does not run, waits for this one
+    /// itself, or no other member runs at all.
+    pub(in crate::channels) fn begin_wait(
+        &mut self,
+        id: &MemberId,
+        request: WaitRequest,
+        now_ms: u64,
+    ) -> Result<WaitStart, MeshError> {
+        let address = MemberAddress::new(self.node, id.clone());
+        let (_, live) = self.live(id)?;
+        let ready = live
+            .mailbox
+            .entries()
+            .iter()
+            .position(|entry| request.accepts(&entry.item.message, &address));
+        if let Some(entry) = ready.and_then(|index| live.mailbox.remove_at(index)) {
+            return Ok(WaitStart::Ready(entry.item.message));
+        }
+        if let Some(channel) = &request.channel {
+            self.open_channel(channel)?;
+            if !self.record(id)?.channels.contains(channel) {
+                return Err(MeshError::invalid(
+                    "channel",
+                    format!("`{id}` has not joined {channel}, so nothing would arrive"),
+                ));
+            }
+        }
+        let target = request.target();
+        WaitView::of_node(self.node, self.all_records()).admit(&address, &target)?;
+        let ticket = self.next_number()?;
+        let (resolve, result) = oneshot::channel();
+        let (_, live) = self.live(id)?;
+        live.wait = Some(ActiveWait {
+            ticket,
+            request,
+            resolve,
+        });
+        self.set_state(id, MemberState::Waiting, Some(target), now_ms);
+        Ok(WaitStart::Waiting { ticket, result })
+    }
+
+    /// Stops a wait that its caller has given up. Returns `false` if it had already ended.
+    pub(in crate::channels) fn abandon_wait(
+        &mut self,
+        id: &MemberId,
+        ticket: u64,
+        now_ms: u64,
+    ) -> bool {
+        let Ok((_, live)) = self.live(id) else {
+            return false;
+        };
+        if live.wait.as_ref().is_none_or(|wait| wait.ticket != ticket) {
+            return false;
+        }
+        live.wait = None;
+        self.set_state(id, MemberState::Working, None, now_ms);
+        true
+    }
+
+    /// Ends the wait of a member with an error.
+    pub(in crate::channels) fn refuse_wait(
+        &mut self,
+        id: &MemberId,
+        error: MeshError,
+        now_ms: u64,
+    ) {
+        let Some(wait) = self.live(id).ok().and_then(|(_, live)| live.wait.take()) else {
+            return;
+        };
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the caller may have given up at the same time and then needs no reason"
+        )]
+        let _ = wait.resolve.send(Err(error));
+        self.set_state(id, MemberState::Working, None, now_ms);
+    }
+
+    /// Puts a message back that ended a wait whose caller was gone already.
+    pub(in crate::channels) fn return_message(&mut self, id: &MemberId, message: &Arc<BusMessage>) {
+        let origin = if message.from.node == self.node {
+            Origin::Local
+        } else {
+            Origin::Remote
+        };
+        self.enqueue(id, message, true, false, origin);
+    }
+
+    /// Ends each wait on this node that nobody can end any more. Has to be called whenever a member
+    /// stops running.
+    pub(in crate::channels) fn end_hanging_waits(&mut self, now_ms: u64) {
+        let hopeless = WaitView::of_node(self.node, self.all_records()).hopeless();
+        for (address, reason) in hopeless {
+            if address.node == self.node {
+                self.refuse_wait(&address.member, reason, now_ms);
+            }
+        }
+    }
+}

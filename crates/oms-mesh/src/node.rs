@@ -1,0 +1,396 @@
+//! A node: it connects the members of this process to those of other nodes.
+//!
+//! The node gets a credential from the control plane and keeps one connection to a router open. It
+//! signs what its members send, and it checks what arrives on its own, because the router is not
+//! trusted to do so: who sent it, whether the policy allows it, and whether it is new.
+
+mod connection;
+mod incoming;
+mod outgoing;
+mod services;
+#[cfg(test)]
+mod test_mesh;
+
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use oms_mesh_kernel::next_sequence;
+use tokio::{
+    sync::{Notify, Semaphore, watch},
+    time::timeout,
+};
+
+pub use self::services::{ServiceCall, ServiceHandler};
+use self::{
+    incoming::Gates,
+    outgoing::{Letter, Pending},
+    services::Offer,
+};
+use crate::{
+    address::{MemberAddress, MemberId, NodeName, ServiceName},
+    caps::MeshCap,
+    channels::{ChannelBus, WorkerRights},
+    control_plane::{AdminActor, AdminCommand, AdminReply, ControlPlaneLink},
+    error::MeshError,
+    identity::{MeshIdentity, NodeId, PublicKey},
+    invite::Invite,
+    policy::{PolicyView, SharedPolicy, Target},
+    protocol::{Enrollment, Outbox, RouterAddress},
+    report::Report,
+    runtime::{Background, lock},
+    server::MeshServer,
+    token::{Attenuation, MeshToken, NodeCertificate, VerifiedToken},
+    transport::Endpoint,
+};
+
+/// Most services and workers for other nodes that run at the same time.
+const MAX_JOBS: usize = 64;
+
+/// Which router a node uses.
+#[derive(Debug, Clone)]
+pub enum RouterChoice {
+    /// One in this process.
+    Local(MeshServer),
+    /// This one.
+    Fixed(RouterAddress),
+    /// The one that the control plane names, which can be the control plane itself.
+    Assigned,
+}
+
+/// Settings of a [`MeshNode`].
+#[derive(Debug, Clone)]
+pub struct NodeConfig {
+    pub identity: MeshIdentity,
+    pub control_plane: ControlPlaneLink,
+    pub router: RouterChoice,
+    /// The name that the node would like to have.
+    pub name: Option<NodeName>,
+    /// Needed the first time, unless the control plane knows the identity of the node.
+    pub invite: Option<Invite>,
+}
+
+/// What a node knows about its place in the mesh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeStatus {
+    pub node: NodeId,
+    pub name: NodeName,
+    /// The router that the node is connected to at the moment.
+    pub router: Option<NodeId>,
+    pub policy_revision: u64,
+    pub policy_epoch: u64,
+    /// The node gets a new credential before this time.
+    pub credential_expires_at_ms: u64,
+}
+
+/// The connection to a router.
+struct Link {
+    router: NodeId,
+    /// The credential of the router, unless it is the control plane.
+    credential: Option<VerifiedToken>,
+    /// Since when that credential has been out of date.
+    stale_since_ms: Option<u64>,
+    outbox: Outbox,
+}
+
+struct State {
+    token: MeshToken,
+    certificate: NodeCertificate,
+    /// The router that the control plane names.
+    router: Option<RouterAddress>,
+    link: Option<Link>,
+    /// The last number of an envelope or another request.
+    last_seq: u64,
+    pending: BTreeMap<u64, Pending>,
+    /// Envelopes that were refused because their credential is out of date.
+    stalled: Vec<Letter>,
+    /// The present runs of other nodes, as far as they have told this one.
+    sessions: BTreeMap<NodeId, u64>,
+    /// The last envelopes of each node, and of each agent there that signs with a key of its own, so
+    /// that none is accepted twice.
+    gates: BTreeMap<NodeId, BTreeMap<NodeId, Gates>>,
+    offers: BTreeMap<ServiceName, Offer>,
+    /// Workers on other nodes that act with a part of the rights of this one.
+    workers: BTreeMap<MemberAddress, WorkerRights>,
+}
+
+struct Inner {
+    identity: MeshIdentity,
+    trust_root: PublicKey,
+    control_plane: ControlPlaneLink,
+    router: RouterChoice,
+    bus: ChannelBus,
+    report: Report,
+    started_at_ms: u64,
+    /// Never held while another lock is taken.
+    policy: SharedPolicy,
+    state: Mutex<State>,
+    refresh_wanted: Notify,
+    /// Tells whoever waits for it that the credential was renewed.
+    renewed: Notify,
+    connected: watch::Sender<Option<NodeId>>,
+    jobs: Arc<Semaphore>,
+    /// Set when the node leaves on purpose, so nobody reports that as an interruption.
+    has_left: AtomicBool,
+}
+
+/// The connection of a [`ChannelBus`] to the mesh. It ends when this value is dropped.
+pub struct MeshNode {
+    inner: Arc<Inner>,
+    _tasks: [Background; 2],
+}
+
+impl fmt::Debug for MeshNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MeshNode")
+            .field("node", &self.inner.node())
+            .field("router", &*self.inner.connected.borrow())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MeshNode {
+    /// Joins the mesh and connects to a router in the background.
+    ///
+    /// Fails if the control plane cannot be reached or refuses the node. Later interruptions are
+    /// reported, and the node connects again on its own.
+    pub async fn start(
+        config: NodeConfig,
+        bus: ChannelBus,
+        report: Report,
+    ) -> Result<Self, MeshError> {
+        if bus.node() != config.identity.node_id() {
+            return Err(MeshError::WrongPeer {
+                expected: bus.node(),
+                actual: config.identity.node_id(),
+            });
+        }
+        let enrollment = config
+            .control_plane
+            .enroll(&config.identity, config.name, config.invite.as_ref())
+            .await?;
+        let mut policy = PolicyView::new(enrollment.trust_root);
+        policy.adopt(&enrollment.policy)?;
+        let policy = Arc::new(Mutex::new(policy));
+        bus.set_policy(Arc::clone(&policy));
+        bus.set_node_name(enrollment.certificate.name.clone());
+        let router = assigned_router(&config.control_plane, &enrollment);
+        let inner = Arc::new(Inner {
+            identity: config.identity,
+            trust_root: enrollment.trust_root,
+            control_plane: config.control_plane,
+            router: config.router,
+            started_at_ms: bus.now_ms(),
+            bus,
+            report,
+            policy,
+            state: Mutex::new(State {
+                token: enrollment.token,
+                certificate: enrollment.certificate,
+                router,
+                link: None,
+                last_seq: 0,
+                pending: BTreeMap::new(),
+                stalled: Vec::new(),
+                sessions: BTreeMap::new(),
+                gates: BTreeMap::new(),
+                offers: BTreeMap::new(),
+                workers: BTreeMap::new(),
+            }),
+            refresh_wanted: Notify::new(),
+            renewed: Notify::new(),
+            connected: watch::Sender::new(None),
+            jobs: Arc::new(Semaphore::new(MAX_JOBS)),
+            has_left: AtomicBool::new(false),
+        });
+        let tasks = [
+            Background::spawn(Arc::clone(&inner).keep_connected()),
+            Background::spawn(Arc::clone(&inner).keep_credential()),
+        ];
+        Ok(Self {
+            inner,
+            _tasks: tasks,
+        })
+    }
+
+    pub fn node(&self) -> NodeId {
+        self.inner.node()
+    }
+
+    pub fn bus(&self) -> &ChannelBus {
+        &self.inner.bus
+    }
+
+    pub fn status(&self) -> NodeStatus {
+        let (policy_revision, policy_epoch) = {
+            let policy = lock(&self.inner.policy);
+            (policy.revision(), policy.policy_epoch())
+        };
+        let state = lock(&self.inner.state);
+        NodeStatus {
+            node: self.inner.node(),
+            name: state.certificate.name.clone(),
+            router: state.link.as_ref().map(|link| link.router),
+            policy_revision,
+            policy_epoch,
+            credential_expires_at_ms: state.token.not_after_ms(),
+        }
+    }
+
+    /// Waits until the node is connected to a router.
+    pub async fn connected(&self, within: Duration) -> Result<NodeId, MeshError> {
+        let mut connected = self.inner.connected.subscribe();
+        let router = timeout(within, connected.wait_for(Option::is_some))
+            .await
+            .map_err(|_| MeshError::Timeout("the connection to a router"))?
+            .map_err(|_| MeshError::Closed)?;
+        router.ok_or(MeshError::NotConnected)
+    }
+
+    /// The credential of this node. Whoever holds it has to be this node to use it.
+    pub fn credential(&self) -> MeshToken {
+        lock(&self.inner.state).token.clone()
+    }
+
+    /// The credential that a member acts with, which is that of this node for most of them.
+    pub(crate) fn credential_of(&self, member: &MemberId) -> MeshToken {
+        match self.inner.bus.credential(member) {
+            Some(own) => own.token.clone(),
+            None => self.credential(),
+        }
+    }
+
+    /// Passes a part of the rights of `by` on, for example to an agent with a key of its own. `by`
+    /// needs all capabilities that it passes on.
+    pub fn delegate(&self, by: &MemberId, rights: Attenuation) -> Result<MeshToken, MeshError> {
+        self.inner.bus.require(by, rights.caps)?;
+        match self.inner.bus.credential(by) {
+            Some(own) => {
+                let holder = own.identity.as_ref().unwrap_or(&self.inner.identity);
+                own.token.attenuate(holder, rights)
+            }
+            None => self.credential().attenuate(&self.inner.identity, rights),
+        }
+    }
+
+    /// The key of the control plane, which has signed all credentials.
+    pub fn trust_root(&self) -> PublicKey {
+        self.inner.trust_root
+    }
+
+    /// Changes the policy or the list of nodes. `by` needs the capability `admin-policy`, and the
+    /// policy has to allow it to `by`, with the credential that it acts with.
+    pub async fn admin(
+        &self,
+        by: &MemberId,
+        command: AdminCommand,
+    ) -> Result<AdminReply, MeshError> {
+        let bus = &self.inner.bus;
+        // A member can end during the check. It must not get the rights of its node by that.
+        let before = bus.credential(by);
+        bus.check(by, &Target::Policy, MeshCap::ADMIN_POLICY)
+            .await?;
+        let own = bus.credential(by).or(before);
+        let actor = AdminActor {
+            member: Some(MemberAddress::new(self.node(), by.clone())),
+            credential: own.as_ref().map(|own| own.token.clone()),
+        };
+        // The connection has to prove the key that holds the credential.
+        let identity = own
+            .as_ref()
+            .and_then(|own| own.identity.as_ref())
+            .unwrap_or(&self.inner.identity);
+        self.inner
+            .control_plane
+            .admin(identity, actor, command)
+            .await
+    }
+}
+
+impl Drop for MeshNode {
+    fn drop(&mut self) {
+        self.inner.has_left.store(true, Ordering::Release);
+        self.inner.disconnect();
+    }
+}
+
+/// The router that the control plane names, which can be the control plane itself.
+fn assigned_router(
+    control_plane: &ControlPlaneLink,
+    enrollment: &Enrollment,
+) -> Option<RouterAddress> {
+    let endpoint = control_plane.endpoint();
+    if enrollment.is_router {
+        return endpoint.map(|endpoint| RouterAddress {
+            node: control_plane.node(),
+            endpoint: endpoint.clone(),
+        });
+    }
+    // A path is only good on the machine of the router. On another one it leads to somebody else.
+    let is_remote = matches!(endpoint, Some(Endpoint::Tcp(_)));
+    enrollment
+        .router
+        .clone()
+        .filter(|router| !is_remote || matches!(router.endpoint, Endpoint::Tcp(_)))
+}
+
+impl Inner {
+    fn node(&self) -> NodeId {
+        self.identity.node_id()
+    }
+}
+
+impl State {
+    fn next_seq(&mut self) -> Result<u64, MeshError> {
+        self.last_seq = next_sequence(self.last_seq).map_err(MeshError::Credential)?;
+        Ok(self.last_seq)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_sdk::SystemClock;
+
+    use super::*;
+    use crate::control_plane::{ControlPlane, ControlPlaneConfig};
+
+    #[tokio::test]
+    async fn a_router_elsewhere_cannot_name_a_path_on_this_machine() {
+        let [root, laptop, relay] =
+            [1, 2, 3].map(|byte| MeshIdentity::from_secret_bytes(&[byte; 32]));
+        let control_plane = ControlPlane::open(ControlPlaneConfig {
+            is_router: false,
+            ..ControlPlaneConfig::in_memory(root, Arc::new(SystemClock))
+        })
+        .await
+        .unwrap();
+        control_plane
+            .register_node(laptop.node_id(), "laptop".parse().unwrap())
+            .await
+            .unwrap();
+        let mut enrollment = control_plane.issue(laptop.node_id()).unwrap();
+        let at = |endpoint: &str| RouterAddress {
+            node: relay.node_id(),
+            endpoint: endpoint.parse().unwrap(),
+        };
+        let link = |endpoint: &str| ControlPlaneLink::Remote {
+            node: control_plane.node(),
+            endpoint: endpoint.parse().unwrap(),
+        };
+        let mut assigned = |control_plane: &str, router: &str| {
+            enrollment.router = Some(at(router));
+            assigned_router(&link(control_plane), &enrollment)
+        };
+        let (path, address) = ("unix:/run/mesh.sock", "127.0.0.1:7946");
+        let elsewhere = "mesh.example.com:7946";
+        assert_eq!(assigned(elsewhere, path), None);
+        assert_eq!(assigned(elsewhere, address), Some(at(address)));
+        assert_eq!(assigned("unix:/run/control.sock", path), Some(at(path)));
+    }
+}
