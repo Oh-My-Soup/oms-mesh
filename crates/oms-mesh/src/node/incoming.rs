@@ -846,6 +846,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn renewal_envelope_refuses_compressed_chain_that_widens_delegation_budget() {
+        let desk = Desk::start().await;
+        let laptop = &desk.laptop;
+        let desktop = identity(2);
+        let own = desk.mesh.token_of(laptop);
+        let narrow_scope = vec![
+            "#main".parse().unwrap(),
+            TargetPattern::members_of(desktop.node_id()),
+        ];
+        let hop = |delegate: NodeId, not_after_ms: u64| Attenuation {
+            delegate,
+            agent: None,
+            caps: MeshCap::SEND_A2A,
+            scope: narrow_scope.clone(),
+            not_after_ms,
+        };
+        let lead = MemberAddress::new(laptop.node_id(), "Lead".parse().unwrap());
+
+        // 3 counted hops: laptop -> desktop -> laptop -> desktop (remaining budget = 4 - 3 = 1).
+        let initial = own
+            .attenuate_as(
+                laptop,
+                vec!["Lead".parse().unwrap()],
+                hop(desktop.node_id(), own.not_after_ms() - 1_000),
+            )
+            .unwrap()
+            .attenuate(&desktop, hop(laptop.node_id(), own.not_after_ms() - 1_000))
+            .unwrap()
+            .attenuate(laptop, hop(desktop.node_id(), own.not_after_ms() - 1_000))
+            .unwrap();
+        let worker = desk
+            .node
+            .bus()
+            .register(MemberSpec {
+                spawned_by: Some(lead.clone()),
+                credential: Some(MemberCredential {
+                    token: initial.clone(),
+                    identity: None,
+                }),
+                ..MemberSpec::worker("Scout".parse().unwrap(), "agent".parse().unwrap())
+            })
+            .unwrap();
+        let held = || {
+            desk.node
+                .bus()
+                .credential(worker.id())
+                .unwrap()
+                .token
+                .clone()
+        };
+        let renew = |token: &MeshToken, seq| {
+            let body = EnvelopeBody::RenewCredential(Box::new(token.clone()));
+            desk.seal(
+                lead.clone(),
+                desk.member("Scout"),
+                &body,
+                (&own, laptop),
+                seq,
+            )
+        };
+
+        // Compressed equivalent chain: laptop -> desktop (1 counted hop, remaining = 4 - 1 = 3).
+        // Same caps, scope, holder, participant set, and delegator — must still be refused.
+        let compressed = own
+            .attenuate_as(
+                laptop,
+                vec!["Lead".parse().unwrap()],
+                hop(desktop.node_id(), own.not_after_ms()),
+            )
+            .unwrap();
+        desk.node
+            .inner
+            .receive_envelope(&renew(&compressed, 1))
+            .await;
+        assert_eq!(held(), initial);
+
+        // Preserving all 3 counted hops (remaining = 4 - 3 = 1) succeeds.
+        let preserved = own
+            .attenuate_as(
+                laptop,
+                vec!["Lead".parse().unwrap()],
+                hop(desktop.node_id(), own.not_after_ms()),
+            )
+            .unwrap()
+            .attenuate(&desktop, hop(laptop.node_id(), own.not_after_ms()))
+            .unwrap()
+            .attenuate(laptop, hop(desktop.node_id(), own.not_after_ms()))
+            .unwrap();
+        desk.node
+            .inner
+            .receive_envelope(&renew(&preserved, 2))
+            .await;
+        assert_eq!(held(), preserved);
+    }
+
+    #[tokio::test]
     async fn fresh_delegated_keys_cannot_grow_gates_past_the_per_subject_limit() {
         let desk = Desk::start().await;
         let laptop = &desk.laptop;
