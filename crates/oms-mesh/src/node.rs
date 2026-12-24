@@ -38,7 +38,7 @@ use crate::{
     caps::MeshCap,
     channels::{ChannelBus, WorkerRights},
     control_plane::{AdminActor, AdminCommand, AdminReply, ControlPlaneLink},
-    error::MeshError,
+    error::{ErrorCode, MeshError},
     identity::{MeshIdentity, NodeId, PublicKey},
     invite::Invite,
     policy::{PolicyView, SharedPolicy, Target, TargetPattern},
@@ -309,49 +309,69 @@ impl MeshNode {
             .check_authority(by, &Target::Policy, MeshCap::ADMIN_POLICY)
             .await?;
         let own = authority.credential;
-        let credential = match (&own, authority.local_ancestors.is_empty()) {
-            (Some(own), true) => Some(own.token.clone()),
-            (Some(own), false) if own.identity.is_some() => Some(own.token.clone()),
-            (Some(own), false) => Some(own.token.attenuate_as(
-                &self.inner.identity,
-                authority.local_ancestors,
-                Attenuation {
-                    delegate: self.node(),
-                    agent: None,
-                    caps: MeshCap::ADMIN_POLICY,
-                    scope: vec![TargetPattern::Exact(Target::Policy)],
-                    not_after_ms: own.token.not_after_ms(),
-                },
-            )?),
-            (None, true) => None,
-            (None, false) => {
-                let token = self.credential();
-                Some(token.attenuate_as(
+        let ancestors = authority.local_ancestors;
+        let needs_node_attenuation = own.is_none() && !ancestors.is_empty();
+        if needs_node_attenuation {
+            self.inner.await_credential().await?;
+        }
+        let build_actor = || -> Result<AdminActor, MeshError> {
+            let credential = match (&own, ancestors.is_empty()) {
+                (Some(own), true) => Some(own.token.clone()),
+                (Some(own), false) if own.identity.is_some() => Some(own.token.clone()),
+                (Some(own), false) => Some(own.token.attenuate_as(
                     &self.inner.identity,
-                    authority.local_ancestors,
+                    ancestors.clone(),
                     Attenuation {
                         delegate: self.node(),
                         agent: None,
                         caps: MeshCap::ADMIN_POLICY,
                         scope: vec![TargetPattern::Exact(Target::Policy)],
-                        not_after_ms: token.not_after_ms(),
+                        not_after_ms: own.token.not_after_ms(),
                     },
-                )?)
-            }
-        };
-        let actor = AdminActor {
-            member: Some(MemberAddress::new(self.node(), by.clone())),
-            credential,
+                )?),
+                (None, true) => None,
+                (None, false) => {
+                    let token = self.credential();
+                    Some(token.attenuate_as(
+                        &self.inner.identity,
+                        ancestors.clone(),
+                        Attenuation {
+                            delegate: self.node(),
+                            agent: None,
+                            caps: MeshCap::ADMIN_POLICY,
+                            scope: vec![TargetPattern::Exact(Target::Policy)],
+                            not_after_ms: token.not_after_ms(),
+                        },
+                    )?)
+                }
+            };
+            Ok(AdminActor {
+                member: Some(MemberAddress::new(self.node(), by.clone())),
+                credential,
+            })
         };
         // The connection has to prove the key that holds the credential.
         let identity = own
             .as_ref()
             .and_then(|own| own.identity.as_ref())
             .unwrap_or(&self.inner.identity);
-        self.inner
+        let actor = build_actor()?;
+        let result = self
+            .inner
             .control_plane
-            .admin(identity, actor, command)
-            .await
+            .admin(identity, actor, command.clone())
+            .await;
+        match result {
+            Err(error) if needs_node_attenuation && error.code() == ErrorCode::StaleCredential => {
+                self.inner.refresh().await?;
+                let actor = build_actor()?;
+                self.inner
+                    .control_plane
+                    .admin(identity, actor, command)
+                    .await
+            }
+            other => other,
+        }
     }
 }
 

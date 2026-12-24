@@ -448,7 +448,7 @@ impl Inner {
 
     /// Gets a new credential, the present policy and the router from the control plane.
     /// Passes the credential on to the router and to workers elsewhere.
-    async fn refresh(&self) -> Result<(), MeshError> {
+    pub(super) async fn refresh(&self) -> Result<(), MeshError> {
         let enrollment = self.control_plane.refresh(&self.identity).await?;
         let router = assigned_router(&self.control_plane, &enrollment);
         let mut state = lock(&self.state);

@@ -4,7 +4,7 @@ use oms_mesh::{
     address::{MemberAddress, NodeRef},
     caps::MeshCap,
     channels::{MemberCredential, MemberHandle, MemberSpec, RemoteDelivery, WaitRequest},
-    error::MeshError,
+    error::{ErrorCode, MeshError},
     identity::{MeshIdentity, NodeId},
     joined::JoinedMesh,
     policy::{PolicyRule, SubjectPattern, TargetPattern},
@@ -393,21 +393,16 @@ async fn a_denied_member_cannot_bypass_target_deny_via_remote_or_local_spawn() {
     })
     .await;
 
-    // Remote spawn requesting `#release` or trying to message `server/Scout` must be denied.
+    // Remote spawn requesting `#release` must be refused directly as denied.
     let spawn_on_release =
         MeshCommand::parse("add server/OnRelease --channel #release --caps send-a2a hi").unwrap();
-    if laptop
+    let refused = laptop
         .node()
         .execute(muted.id(), spawn_on_release)
         .await
-        .is_ok()
-    {
-        let helper = crate::support::soon("remote helper", workers.recv())
-            .await
-            .unwrap();
-        let reason = refusal(&helper, to("#release", "bypassed")).await;
-        assert!(reason.contains("denies"), "{reason}");
-    }
+        .unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::Denied, "{refused}");
+    assert!(refused.to_string().contains("denies"), "{refused}");
 
     let spawn_remote = MeshCommand::parse("add server/RemoteHelper --caps send-a2a hi").unwrap();
     laptop
