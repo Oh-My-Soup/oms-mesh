@@ -6,6 +6,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use oms_mesh_kernel::next_sequence;
 use tokio::{
     sync::oneshot,
     time::{Instant, timeout},
@@ -38,12 +39,27 @@ const MAX_ATTEMPTS: u8 = 3;
 
 type Answer = Result<Option<ReplyBody>, MeshError>;
 
+/// Identifies one confirmed remote-worker registration in [`State::workers`], distinguishing it
+/// from any earlier or later worker registered under the same [`MemberAddress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WorkerEntryId(u64);
+
+/// A confirmed worker on another node tracked for credential renewals.
+#[derive(Debug, Clone)]
+pub(super) struct TrackedWorker {
+    pub(super) id: WorkerEntryId,
+    pub(super) rights: WorkerRights,
+}
+
 /// Who wants to know what became of an envelope.
 #[derive(Debug)]
 enum Interest {
     Caller(oneshot::Sender<Answer>),
-    /// The envelope renews the credential of this worker.
-    Worker(MemberAddress),
+    /// The envelope renews the credential of this confirmed worker entry.
+    Worker {
+        worker: MemberAddress,
+        entry: WorkerEntryId,
+    },
     /// The node itself has sent it. A failure is reported.
     Node,
 }
@@ -102,7 +118,7 @@ impl Letter {
     fn is_over(&self) -> bool {
         let is_unwanted = match &self.interest {
             Interest::Caller(caller) => caller.is_closed(),
-            Interest::Worker(_) | Interest::Node => false,
+            Interest::Worker { .. } | Interest::Node => false,
         };
         is_unwanted || self.written_at.elapsed() >= self.outgoing.body.deadline()
     }
@@ -206,6 +222,33 @@ impl Uplink for NodeUplink {
 }
 
 impl State {
+    fn next_worker_id(&mut self) -> Result<WorkerEntryId, MeshError> {
+        self.last_worker_id = next_sequence(self.last_worker_id).map_err(MeshError::Credential)?;
+        Ok(WorkerEntryId(self.last_worker_id))
+    }
+
+    fn record_worker(
+        &mut self,
+        worker: MemberAddress,
+        rights: WorkerRights,
+    ) -> Result<WorkerEntryId, MeshError> {
+        let id = self.next_worker_id()?;
+        self.workers.insert(worker, TrackedWorker { id, rights });
+        Ok(id)
+    }
+
+    fn has_worker_entry(&self, worker: &MemberAddress, entry: WorkerEntryId) -> bool {
+        self.workers
+            .get(worker)
+            .is_some_and(|tracked| tracked.id == entry)
+    }
+
+    fn remove_worker_if_entry(&mut self, worker: &MemberAddress, entry: WorkerEntryId) {
+        if self.has_worker_entry(worker, entry) {
+            self.workers.remove(worker);
+        }
+    }
+
     fn pending_spawn_count(&self) -> usize {
         let in_pending = self
             .pending
@@ -450,6 +493,11 @@ impl Inner {
     fn fail(&self, state: &mut State, letter: Letter, error: MeshError) {
         let can_help = error.code() == ErrorCode::StaleCredential;
         if can_help && letter.attempts < MAX_ATTEMPTS {
+            if let Interest::Worker { worker, entry } = &letter.interest {
+                if !state.has_worker_entry(worker, *entry) {
+                    return;
+                }
+            }
             if letter.outgoing.credential.is_some() {
                 let is_current = letter
                     .outgoing
@@ -477,16 +525,8 @@ impl Inner {
     /// stays stalled or borrows a later generation's credential.
     fn abandon_ended_guest(&self, state: &mut State, letter: Letter) {
         match &letter.interest {
-            Interest::Worker(worker) => {
-                let is_same_giver = letter.outgoing.from_key.as_ref().is_some_and(|key| {
-                    state
-                        .workers
-                        .get(worker)
-                        .is_some_and(|rights| rights.giver.as_ref() == Some(key))
-                });
-                if is_same_giver {
-                    state.workers.remove(worker);
-                }
+            Interest::Worker { worker, entry } => {
+                state.remove_worker_if_entry(worker, *entry);
             }
             Interest::Caller(_) | Interest::Node => {
                 let name = letter.outgoing.from.to_string();
@@ -498,6 +538,11 @@ impl Inner {
     fn repeat(&self, state: &mut State, letter: Box<Letter>) {
         if letter.is_over() {
             return;
+        }
+        if let Interest::Worker { worker, entry } = &letter.interest {
+            if !state.has_worker_entry(worker, *entry) {
+                return;
+            }
         }
         if let Err((letter, error)) = self.post(state, letter) {
             self.settle(state, *letter, Err(error));
@@ -534,11 +579,15 @@ impl Inner {
                         let fits = state.workers.contains_key(&confirmed)
                             || state.workers.len() < MAX_WORKERS;
                         if fits {
-                            state
-                                .workers
-                                .insert(confirmed.clone(), pending_spawn.rights);
-                            if rotated {
-                                self.renew_workers(state, |worker, _| *worker == confirmed);
+                            match state.record_worker(confirmed.clone(), pending_spawn.rights) {
+                                Ok(_) => {
+                                    if rotated {
+                                        self.renew_workers(state, |worker, _| *worker == confirmed);
+                                    }
+                                }
+                                Err(error) => {
+                                    answer = Err(error);
+                                }
                             }
                         } else {
                             answer = Err(MeshError::LimitReached {
@@ -574,14 +623,14 @@ impl Inner {
             }
             // The worker has ended, or its node does not want this one to look after it. If the
             // node is only out of reach, the worker gets the next credential.
-            (Interest::Worker(worker), _) if is_refused => {
-                state.workers.remove(&worker);
+            (Interest::Worker { worker, entry }, _) if is_refused => {
+                state.remove_worker_if_entry(&worker, entry);
             }
             (Interest::Node, Err(error)) => {
                 self.report
                     .problem("a channel of this node is not shared with the mesh", &error);
             }
-            (Interest::Worker(_), _) | (Interest::Node, Ok(_)) => {}
+            (Interest::Worker { .. }, _) | (Interest::Node, Ok(_)) => {}
         }
     }
 
@@ -640,21 +689,32 @@ impl Inner {
                     }
                 }
             }
-            if let (Interest::Worker(worker), EnvelopeBody::RenewCredential(token)) =
+            if let (Interest::Worker { worker, entry }, EnvelopeBody::RenewCredential(token)) =
                 (&letter.interest, &mut letter.outgoing.body)
             {
-                let Some(rights) = state.workers.get(worker).cloned() else {
+                let Some(tracked) = state
+                    .workers
+                    .get(worker)
+                    .filter(|tracked| tracked.id == *entry)
+                    .cloned()
+                else {
                     continue;
                 };
-                if rights.giver != letter.outgoing.from_key
-                    || rights.spawner != letter.outgoing.from
+                if tracked.rights.giver != letter.outgoing.from_key
+                    || tracked.rights.spawner != letter.outgoing.from
+                    || tracked.rights.local_ancestors != letter.outgoing.local_ancestors
                 {
                     continue;
                 }
-                match self.narrow(state, worker, &rights, letter.outgoing.credential.as_ref()) {
+                match self.narrow(
+                    state,
+                    worker,
+                    &tracked.rights,
+                    letter.outgoing.credential.as_ref(),
+                ) {
                     Ok((delegated, _, _)) => **token = delegated,
                     Err(MeshError::NotRunning(_)) => {
-                        state.workers.remove(worker);
+                        state.remove_worker_if_entry(worker, *entry);
                         continue;
                     }
                     Err(error) => {
@@ -752,15 +812,15 @@ impl Inner {
         state: &mut State,
         is_affected: impl Fn(&MemberAddress, Option<&MemberKey>) -> bool,
     ) {
-        for (worker, rights) in state.workers.clone() {
-            if !is_affected(&worker, rights.giver.as_ref()) {
+        for (worker, tracked) in state.workers.clone() {
+            if !is_affected(&worker, tracked.rights.giver.as_ref()) {
                 continue;
             }
-            let (token, _, credential) = match self.narrow(state, &worker, &rights, None) {
+            let (token, _, credential) = match self.narrow(state, &worker, &tracked.rights, None) {
                 Ok(narrowed) => narrowed,
                 // Nobody can renew the rights of a member that has ended.
                 Err(MeshError::NotRunning(_)) => {
-                    state.workers.remove(&worker);
+                    state.remove_worker_if_entry(&worker, tracked.id);
                     continue;
                 }
                 Err(error) => {
@@ -770,14 +830,20 @@ impl Inner {
                 }
             };
             let outgoing = Outgoing {
-                from: rights.spawner,
-                from_key: rights.giver,
+                from: tracked.rights.spawner,
+                from_key: tracked.rights.giver,
                 credential,
-                local_ancestors: rights.local_ancestors,
+                local_ancestors: tracked.rights.local_ancestors,
                 to: EnvelopeTarget::Member(worker.clone()),
                 body: EnvelopeBody::RenewCredential(Box::new(token)),
             };
-            let letter = Letter::new(outgoing, Interest::Worker(worker));
+            let letter = Letter::new(
+                outgoing,
+                Interest::Worker {
+                    worker,
+                    entry: tracked.id,
+                },
+            );
             if let Err((_, error)) = self.post(state, letter) {
                 self.report
                     .problem("the credential of a worker was not renewed", &error);
@@ -1213,6 +1279,7 @@ mod tests {
                 .workers
                 .get(&existing_addr)
                 .unwrap()
+                .rights
                 .caps,
             MeshCap::SEND_A2A
         );
@@ -1241,7 +1308,7 @@ mod tests {
             let state = lock(&lab.inner.state);
             assert_eq!(state.workers.len(), 2);
             assert_eq!(
-                state.workers.get(&existing_addr).unwrap().caps,
+                state.workers.get(&existing_addr).unwrap().rights.caps,
                 MeshCap::SEND_A2A,
                 "mismatched reply overwrote unrelated worker's rights"
             );
@@ -1254,7 +1321,7 @@ mod tests {
         let mut live_records = Vec::with_capacity(MAX_WORKERS);
         {
             let mut state = lock(&lab.inner.state);
-            let template = state.workers.get(&visitor_addr).unwrap().clone();
+            let template = state.workers.get(&visitor_addr).unwrap().rights.clone();
             for index in 0..MAX_WORKERS {
                 if state.workers.len() >= MAX_WORKERS {
                     break;
@@ -1263,10 +1330,9 @@ mod tests {
                     harness.desktop.node_id(),
                     format!("Filler{index}").parse().unwrap(),
                 );
-                state
-                    .workers
-                    .entry(addr)
-                    .or_insert_with(|| template.clone());
+                if !state.workers.contains_key(&addr) {
+                    state.record_worker(addr, template.clone()).unwrap();
+                }
             }
             assert_eq!(state.workers.len(), MAX_WORKERS);
             for addr in state.workers.keys() {
@@ -1332,6 +1398,7 @@ mod tests {
             .workers
             .get(&existing_addr)
             .unwrap()
+            .rights
             .clone();
         let parent_token = lock(&lab.inner.state).token.clone();
         let mut letter = Letter::new(
@@ -1594,31 +1661,36 @@ mod tests {
 
         let old_guest_worker = MemberAddress::new(lab_id, "OldWorker".parse().unwrap());
         let node_worker = MemberAddress::new(lab_id, "NodeWorker".parse().unwrap());
-        {
+        let old_guest_entry = {
             let mut state = lock(&desktop.inner.state);
-            state.workers.insert(
-                old_guest_worker.clone(),
-                WorkerRights {
-                    spawner: visitor_one.id().clone(),
-                    giver: Some(visitor_one_key.clone()),
-                    local_ancestors: Vec::new(),
-                    delegators: vec![visitor_one.id().clone()],
-                    caps: MeshCap::worker(),
-                    channels: BTreeSet::new(),
-                },
-            );
-            state.workers.insert(
-                node_worker.clone(),
-                WorkerRights {
-                    spawner: lead.id().clone(),
-                    giver: None,
-                    local_ancestors: Vec::new(),
-                    delegators: vec![lead.id().clone()],
-                    caps: MeshCap::worker(),
-                    channels: BTreeSet::new(),
-                },
-            );
-        }
+            let old_guest_entry = state
+                .record_worker(
+                    old_guest_worker.clone(),
+                    WorkerRights {
+                        spawner: visitor_one.id().clone(),
+                        giver: Some(visitor_one_key.clone()),
+                        local_ancestors: Vec::new(),
+                        delegators: vec![visitor_one.id().clone()],
+                        caps: MeshCap::worker(),
+                        channels: BTreeSet::new(),
+                    },
+                )
+                .unwrap();
+            state
+                .record_worker(
+                    node_worker.clone(),
+                    WorkerRights {
+                        spawner: lead.id().clone(),
+                        giver: None,
+                        local_ancestors: Vec::new(),
+                        delegators: vec![lead.id().clone()],
+                        caps: MeshCap::worker(),
+                        channels: BTreeSet::new(),
+                    },
+                )
+                .unwrap();
+            old_guest_entry
+        };
 
         // Start a DirectMessage, InvokeService, and SpawnWorker from Visitor (gen1).
         let dm_task = {
@@ -1692,7 +1764,10 @@ mod tests {
                     to: EnvelopeTarget::Member(old_guest_worker.clone()),
                     body: EnvelopeBody::RenewCredential(Box::new(visitor_one_cred.token.clone())),
                 },
-                Interest::Worker(old_guest_worker.clone()),
+                Interest::Worker {
+                    worker: old_guest_worker.clone(),
+                    entry: old_guest_entry,
+                },
             );
             state.stalled.push(*stale_worker_letter);
         }
@@ -2069,5 +2144,496 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_worker_renewal_never_uses_a_replaced_spawners_ancestors() {
+        let mut harness = SpawnRouter::start().await;
+        let (lab, mut conn) = harness.connect_lab().await;
+        let server_id = harness.server.node_id();
+        let remote_addr = MemberAddress::new(server_id, "Remote".parse().unwrap());
+
+        let lead = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let muted = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Muted".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+
+        let spawn_remote = || SpawnRequest {
+            member: remote_addr.clone().into(),
+            role: "worker".parse().unwrap(),
+            model: None,
+            task: "work".parse().unwrap(),
+            channels: BTreeSet::new(),
+            capabilities: MeshCap::worker(),
+        };
+
+        // First generation: lab/Lead -> lab/Sub -> server/Remote.
+        let sub_one = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                spawned_by: Some(lead.address().clone()),
+                ..MemberSpec::worker("Sub".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        {
+            let bus = lab.bus().clone();
+            let from = sub_one.id().clone();
+            let req = spawn_remote();
+            let mut spawning = tokio::spawn(async move { bus.spawn(&from, req).await });
+            let env = next_envelope(&mut conn).await;
+            conn.writer
+                .send(&harness.reply_from(
+                    &harness.server,
+                    &env,
+                    &ReplyBody::Spawned("Remote".parse().unwrap()),
+                ))
+                .await
+                .unwrap();
+            timeout(SOON, &mut spawning)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+        let first_entry = lock(&lab.inner.state).workers.get(&remote_addr).unwrap().id;
+
+        // Announce server session 1 so lab sends a RenewCredential for the first generation.
+        let server_cert = harness
+            .mesh
+            .control_plane
+            .issue(server_id)
+            .unwrap()
+            .certificate;
+        conn.writer
+            .send(&Frame::RosterSync(Box::new(crate::protocol::RosterSync {
+                node: server_cert,
+                session: 1,
+                complete: true,
+                members: Vec::new(),
+                removed: Vec::new(),
+                left: false,
+            })))
+            .await
+            .unwrap();
+        let first_renew = next_envelope(&mut conn).await;
+        let first_delegators: Vec<_> = first_renew
+            .token
+            .blocks()
+            .iter()
+            .flat_map(|block| block.delegators().iter().map(MemberId::as_str))
+            .collect();
+        assert_eq!(first_delegators, vec!["Lead"]);
+
+        // End lab/Sub (first) and replace with lab/Muted -> lab/Sub -> server/Remote.
+        drop(sub_one);
+        let sub_two = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                spawned_by: Some(muted.address().clone()),
+                ..MemberSpec::worker("Sub".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        {
+            let bus = lab.bus().clone();
+            let from = sub_two.id().clone();
+            let req = spawn_remote();
+            let mut spawning = tokio::spawn(async move { bus.spawn(&from, req).await });
+            let env = next_envelope(&mut conn).await;
+            conn.writer
+                .send(&harness.reply_from(
+                    &harness.server,
+                    &env,
+                    &ReplyBody::Spawned("Remote".parse().unwrap()),
+                ))
+                .await
+                .unwrap();
+            timeout(SOON, &mut spawning)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+        let second_entry = lock(&lab.inner.state).workers.get(&remote_addr).unwrap().id;
+        assert_ne!(first_entry, second_entry);
+
+        // Also stage a stalled first-generation renewal in state.stalled (as if StaleCredential
+        // arrived before the replacement confirmed).
+        {
+            let mut state = lock(&lab.inner.state);
+            let stalled_first = Letter::new(
+                Outgoing {
+                    from: sub_two.id().clone(),
+                    from_key: None,
+                    credential: None,
+                    local_ancestors: vec![lead.id().clone()],
+                    to: EnvelopeTarget::Member(remote_addr.clone()),
+                    body: EnvelopeBody::RenewCredential(Box::new(state.token.clone())),
+                },
+                Interest::Worker {
+                    worker: remote_addr.clone(),
+                    entry: first_entry,
+                },
+            );
+            state.stalled.push(*stalled_first);
+        }
+
+        // Deny lab/Muted SPAWN_WORKER on server/*, bump policy epoch, and fail the in-flight
+        // first-generation renewal with a router Frame::Error(StaleCredential).
+        harness
+            .mesh
+            .control_plane
+            .add_rule(PolicyRule::deny(
+                SubjectPattern::Member(muted.address().clone()),
+                TargetPattern::members_of(server_id),
+                MeshCap::SPAWN_WORKER,
+            ))
+            .await
+            .unwrap();
+        let epoch_two = harness
+            .mesh
+            .control_plane
+            .bump_policy_epoch()
+            .await
+            .unwrap();
+        conn.writer
+            .send(&Frame::Error {
+                request: Some(first_renew.header.seq),
+                code: ErrorCode::StaleCredential,
+                message: "stale".into(),
+            })
+            .await
+            .unwrap();
+        let signed_policy = harness.mesh.control_plane.watch_policy().borrow().clone();
+        conn.writer
+            .send(&Frame::RevokeEpoch(Box::new((*signed_policy).clone())))
+            .await
+            .unwrap();
+
+        // Collect all renewal envelopes sent after refresh: ONLY the replacement's renewal
+        // (carrying Muted, which policy denies on server/Remote) may be sent — NEVER a retry
+        // stamped with Lead's local_ancestors.
+        let mut saw_muted_renewal = false;
+        let quiet = Duration::from_millis(150);
+        while let Ok(Ok(Some(frame))) = timeout(quiet, conn.reader.receive(IDLE_DEADLINE)).await {
+            match frame {
+                Frame::Renew { request, .. } => {
+                    conn.writer.send(&Frame::Ack { request }).await.unwrap();
+                }
+                Frame::RelayEnvelope(env) => {
+                    let opened = env
+                        .open(&harness.mesh.control_plane.trust_root(), lab.bus().now_ms())
+                        .unwrap();
+                    if matches!(opened.body, EnvelopeBody::RenewCredential(_)) {
+                        let delegators: Vec<_> = env
+                            .token
+                            .blocks()
+                            .iter()
+                            .flat_map(|block| block.delegators().iter().map(MemberId::as_str))
+                            .collect();
+                        assert_eq!(
+                            delegators,
+                            vec!["Muted"],
+                            "stale first-generation renewal leaked Lead's local_ancestors"
+                        );
+                        assert_eq!(env.token.grant().policy_epoch, epoch_two);
+                        let access = crate::policy::Access {
+                            member: Some(&opened.header.from.member),
+                            target: &Target::Member(remote_addr.clone()),
+                            caps: MeshCap::SPAWN_WORKER,
+                            task: None,
+                        };
+                        let auth = lock(&lab.inner.policy).authorize(
+                            &opened.token,
+                            &access,
+                            lab.bus().now_ms(),
+                        );
+                        assert!(
+                            auth.is_err(),
+                            "replacement renewal should be denied by policy, got {auth:?}"
+                        );
+                        saw_muted_renewal = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_muted_renewal,
+            "expected replacement worker renewal carrying Muted"
+        );
+        assert!(
+            lock(&lab.inner.state).stalled.is_empty(),
+            "stale first-generation renewal remained stalled"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_worker_renewal_refusal_never_evicts_a_replacement_worker() {
+        let mut harness = SpawnRouter::start().await;
+        let (lab, mut conn) = harness.connect_lab().await;
+        let server_id = harness.server.node_id();
+        let remote_addr = MemberAddress::new(server_id, "Remote".parse().unwrap());
+
+        let lead = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let muted = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Muted".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+
+        let spawn_remote = || SpawnRequest {
+            member: remote_addr.clone().into(),
+            role: "worker".parse().unwrap(),
+            model: None,
+            task: "work".parse().unwrap(),
+            channels: BTreeSet::new(),
+            capabilities: MeshCap::worker(),
+        };
+
+        // First generation: lab/Lead -> lab/Sub -> server/Remote.
+        let sub_one = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                spawned_by: Some(lead.address().clone()),
+                ..MemberSpec::worker("Sub".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        {
+            let bus = lab.bus().clone();
+            let from = sub_one.id().clone();
+            let req = spawn_remote();
+            let mut spawning = tokio::spawn(async move { bus.spawn(&from, req).await });
+            let env = next_envelope(&mut conn).await;
+            conn.writer
+                .send(&harness.reply_from(
+                    &harness.server,
+                    &env,
+                    &ReplyBody::Spawned("Remote".parse().unwrap()),
+                ))
+                .await
+                .unwrap();
+            timeout(SOON, &mut spawning)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+        let first_entry = lock(&lab.inner.state).workers.get(&remote_addr).unwrap().id;
+
+        // Trigger two in-flight RenewCredential envelopes for the first entry (via two session
+        // announcements) so we can test both Refused (settle) and WrongSession (repeat).
+        let server_cert = harness
+            .mesh
+            .control_plane
+            .issue(server_id)
+            .unwrap()
+            .certificate;
+        conn.writer
+            .send(&Frame::RosterSync(Box::new(crate::protocol::RosterSync {
+                node: server_cert.clone(),
+                session: 1,
+                complete: true,
+                members: Vec::new(),
+                removed: Vec::new(),
+                left: false,
+            })))
+            .await
+            .unwrap();
+        let stale_refused_env = next_envelope(&mut conn).await;
+        conn.writer
+            .send(&Frame::RosterSync(Box::new(crate::protocol::RosterSync {
+                node: server_cert,
+                session: 2,
+                complete: true,
+                members: Vec::new(),
+                removed: Vec::new(),
+                left: false,
+            })))
+            .await
+            .unwrap();
+        let stale_wrong_session_env = next_envelope(&mut conn).await;
+
+        // Replace lab/Sub and server/Remote with a second generation.
+        drop(sub_one);
+        let sub_two = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                spawned_by: Some(muted.address().clone()),
+                ..MemberSpec::worker("Sub".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        {
+            let bus = lab.bus().clone();
+            let from = sub_two.id().clone();
+            let req = spawn_remote();
+            let mut spawning = tokio::spawn(async move { bus.spawn(&from, req).await });
+            let env = next_envelope(&mut conn).await;
+            conn.writer
+                .send(&harness.reply_from(
+                    &harness.server,
+                    &env,
+                    &ReplyBody::Spawned("Remote".parse().unwrap()),
+                ))
+                .await
+                .unwrap();
+            timeout(SOON, &mut spawning)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+        let second_entry = lock(&lab.inner.state).workers.get(&remote_addr).unwrap().id;
+        assert_ne!(first_entry, second_entry);
+
+        // 1. A Refused reply to the first entry must NOT evict the replacement entry.
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &stale_refused_env,
+                &ReplyBody::Refused {
+                    code: ErrorCode::NotFound,
+                    message: "previous worker ended".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        // 2. A WrongSession reply to the first entry must NOT resend the obsolete renewal.
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &stale_wrong_session_env,
+                &ReplyBody::WrongSession { session: 99 },
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, async {
+            while {
+                let state = lock(&lab.inner.state);
+                state.pending.contains_key(&stale_refused_env.header.seq)
+                    || state
+                        .pending
+                        .contains_key(&stale_wrong_session_env.header.seq)
+            } {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Confirm no obsolete retry was sent on the wire and replacement entry is intact.
+        let quiet = Duration::from_millis(100);
+        while let Ok(Ok(Some(frame))) = timeout(quiet, conn.reader.receive(IDLE_DEADLINE)).await {
+            if let Frame::RelayEnvelope(env) = frame {
+                panic!(
+                    "obsolete first-generation renewal was resent: {:?}",
+                    env.header
+                );
+            }
+        }
+        assert_eq!(
+            lock(&lab.inner.state)
+                .workers
+                .get(&remote_addr)
+                .map(|tracked| tracked.id),
+            Some(second_entry),
+            "stale first-generation refusal evicted the replacement worker"
+        );
+
+        // 3. abandon_ended_guest for an obsolete entry must NOT evict the replacement entry.
+        {
+            let mut state = lock(&lab.inner.state);
+            let obsolete_guest_letter = Letter::new(
+                Outgoing {
+                    from: lead.id().clone(),
+                    from_key: Some(lead.key().clone()),
+                    credential: None,
+                    local_ancestors: Vec::new(),
+                    to: EnvelopeTarget::Member(remote_addr.clone()),
+                    body: EnvelopeBody::RenewCredential(Box::new(state.token.clone())),
+                },
+                Interest::Worker {
+                    worker: remote_addr.clone(),
+                    entry: first_entry,
+                },
+            );
+            lab.inner
+                .abandon_ended_guest(&mut state, *obsolete_guest_letter);
+            assert_eq!(
+                state.workers.get(&remote_addr).map(|tracked| tracked.id),
+                Some(second_entry),
+                "abandon_ended_guest evicted replacement worker entry"
+            );
+        }
+
+        // 4. Replacement worker still receives subsequent policy epoch renewals.
+        let epoch_two = harness
+            .mesh
+            .control_plane
+            .bump_policy_epoch()
+            .await
+            .unwrap();
+        let signed_policy = harness.mesh.control_plane.watch_policy().borrow().clone();
+        conn.writer
+            .send(&Frame::RevokeEpoch(Box::new((*signed_policy).clone())))
+            .await
+            .unwrap();
+        let replacement_renew = next_envelope(&mut conn).await;
+        assert_eq!(replacement_renew.token.grant().policy_epoch, epoch_two);
+        let replacement_delegators: Vec<_> = replacement_renew
+            .token
+            .blocks()
+            .iter()
+            .flat_map(|block| block.delegators().iter().map(MemberId::as_str))
+            .collect();
+        assert_eq!(replacement_delegators, vec!["Muted"]);
+
+        // 5. Control: a Refused reply to the replacement's OWN renewal DOES evict it.
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &replacement_renew,
+                &ReplyBody::Refused {
+                    code: ErrorCode::NotFound,
+                    message: "replacement ended".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, async {
+            while lock(&lab.inner.state)
+                .pending
+                .contains_key(&replacement_renew.header.seq)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            !lock(&lab.inner.state).workers.contains_key(&remote_addr),
+            "refusal of current worker entry failed to evict it"
+        );
     }
 }

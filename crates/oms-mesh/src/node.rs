@@ -30,13 +30,13 @@ use tokio::{
 pub use self::services::{ServiceCall, ServiceHandler};
 use self::{
     incoming::SubjectGates,
-    outgoing::{Letter, Pending},
+    outgoing::{Letter, Pending, TrackedWorker},
     services::Offer,
 };
 use crate::{
     address::{MemberAddress, MemberId, NodeName, ServiceName},
     caps::MeshCap,
-    channels::{ChannelBus, WorkerRights},
+    channels::ChannelBus,
     control_plane::{AdminActor, AdminCommand, AdminReply, ControlPlaneLink},
     error::{ErrorCode, MeshError},
     identity::{MeshIdentity, NodeId, PublicKey},
@@ -107,6 +107,8 @@ struct State {
     link: Option<Link>,
     /// The last number of an envelope or another request.
     last_seq: u64,
+    /// The last ID assigned to a confirmed remote worker in `workers`.
+    last_worker_id: u64,
     pending: BTreeMap<u64, Pending>,
     /// Envelopes that were refused because their credential is out of date.
     stalled: Vec<Letter>,
@@ -117,7 +119,7 @@ struct State {
     gates: BTreeMap<NodeId, SubjectGates>,
     offers: BTreeMap<ServiceName, Offer>,
     /// Workers on other nodes that act with a part of the rights of this one.
-    workers: BTreeMap<MemberAddress, WorkerRights>,
+    workers: BTreeMap<MemberAddress, TrackedWorker>,
 }
 
 struct Inner {
@@ -196,6 +198,7 @@ impl MeshNode {
                 router,
                 link: None,
                 last_seq: 0,
+                last_worker_id: 0,
                 pending: BTreeMap::new(),
                 stalled: Vec::new(),
                 sessions: BTreeMap::new(),
