@@ -40,19 +40,9 @@ impl Inner {
         state.clear_ended_confirmed_spawn(&confirmed);
         match self.parent_token_changed(state, &pending_spawn) {
             None => {
-                let prior = (!state.workers.contains_key(&confirmed))
-                    .then(|| {
-                        state
-                            .workers
-                            .keys()
-                            .find(|existing| State::same_remote_worker(existing, &confirmed))
-                            .cloned()
-                    })
-                    .flatten();
-                if let Some(prior) = prior {
-                    state.workers.remove(&prior);
-                }
-                state.workers.remove(&confirmed);
+                state
+                    .workers
+                    .retain(|existing, _| !State::same_remote_worker(existing, &confirmed));
                 state.note_ended_confirmed_spawn(confirmed, spawn_seq);
                 Ok(())
             }
@@ -75,8 +65,9 @@ impl Inner {
 
     /// Retains a worker's rights when its `SpawnWorker` envelope ended without a signed reply from
     /// the remote node (router error or dropped connection), so future renewals reach it if it did
-    /// start and evict it once its node refuses a renewal. Keeps an already-confirmed running
-    /// worker intact unless the roster reports that it has ended.
+    /// start and evict it once its node refuses a renewal. Keeps any still-recorded confirmed
+    /// worker intact (workers that had already ended in the roster were pruned when the new spawn
+    /// was sent).
     pub(super) fn record_uncertain_spawn(&self, state: &mut State, pending_spawn: PendingSpawn) {
         let worker = pending_spawn.worker.clone();
         let spawn_seq = pending_spawn.seq;
@@ -88,12 +79,7 @@ impl Inner {
                 && tracked.confirmation.confirmed_seq().is_some()
         });
         if has_confirmed_entry {
-            let ended_in_roster = self.bus.members().iter().any(|record| {
-                State::same_remote_worker(&record.address(), &worker) && record.state.has_ended()
-            });
-            if !ended_in_roster {
-                return;
-            }
+            return;
         }
         let Some(rotated) = self.parent_token_changed(state, &pending_spawn) else {
             return;
