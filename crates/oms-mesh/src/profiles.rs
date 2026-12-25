@@ -1,9 +1,15 @@
 //! Named subagent profiles, safe Markdown discovery, and strictly attenuating spawn policy.
 //!
 //! Profiles define specialized subagent roles (bundled `scout`, `reviewer`, `security-reviewer`,
-//! `task`, `sonic`, plus user- and project-defined `.md` files). Every spawn passes through
-//! [`attenuate_rights_for_profile`], enforcing `G_subagent ⊆ G_parent` (`RFC-0001` `R13`):
-//! a profile can only narrow capabilities, tools, skills, spawn depth, and spawn targets.
+//! `task`, `sonic`, plus user- and project-defined `.md` files). [`attenuate_rights_for_profile`]
+//! and [`AgentProfileRegistry::attenuate_spawn`] compute attenuated child rights satisfying
+//! `G_subagent ⊆ G_parent` (`RFC-0001` `R13`) across capabilities, tools, skills, mesh
+//! capabilities, spawn depth, and spawn targets.
+//!
+//! **Integration status**: [`crate::channels::ChannelBus::spawn`] does **not** invoke this policy
+//! yet; no live spawn path in `oms-mesh` calls [`attenuate_rights_for_profile`] today. Wiring
+//! profile lookup and attenuated rights enforcement into worker spawning and host tool/capability
+//! execution is deferred to the follow-up `oms-next` host integration pull request.
 
 mod bundled;
 mod discovery;
@@ -25,19 +31,20 @@ use thiserror::Error;
 pub use self::{
     bundled::{
         BUNDLED_PROFILE_NAMES, UnpackOptions, UnpackReport, bundled_profile, bundled_profiles,
-        render_profile_markdown, unpack_bundled_profiles, unpack_bundled_profiles_with_options,
+        render_profile_markdown, unpack_bundled_profiles,
     },
     discovery::{
         DiscoveryConfig, DiscoveryReport, DiscoveryWarning, EscalationReason,
-        MAX_DISCOVERY_WARNINGS, PROJECT_AGENTS_REL_DIR, USER_AGENTS_REL_DIR, check_non_escalation,
-        discover_profiles, discover_profiles_in_dir,
+        MAX_DISCOVERY_WARNINGS, PROJECT_AGENTS_REL_DIR, PROJECT_PROTECTED_PROFILES,
+        USER_AGENTS_REL_DIR, check_non_escalation, discover_profiles, discover_profiles_in_dir,
+        is_project_protected_profile,
     },
     frontmatter::parse_profile_markdown,
     registry::{AgentProfileRegistry, EffectiveModel, ModelSelectionOverride},
     selectors::{AgentProfileName, ModelOverride, SkillSelector, ToolName},
     spawn_policy::{
-        AttenuatedSpawnRights, ParentSpawnContext, READ_ONLY_TOOL_NAMES, SPAWN_TOOL_NAMES,
-        SpawnDenial, attenuate_rights_for_profile, is_read_only_capability, is_read_only_tool,
+        AttenuatedSpawnRights, ParentSpawnContext, READ_ONLY_TOOL_NAMES, SpawnDenial,
+        attenuate_rights_for_profile, is_read_only_capability, is_read_only_tool,
     },
 };
 
@@ -388,6 +395,11 @@ pub struct AgentProfile {
     #[serde(default)]
     pub skill_allowlist: SkillAllowlist,
     /// Discovery origin tier (`Bundled`, `User`, or `Project`).
+    ///
+    /// Excluded from serialization/deserialization so untrusted JSON cannot forge a trusted
+    /// origin tier; deserialized profiles always start as [`AgentProfileSource::Project`], and
+    /// [`AgentProfileRegistry::register`] takes the authoritative source as an explicit argument.
+    #[serde(skip)]
     pub source: AgentProfileSource,
 }
 

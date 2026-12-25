@@ -14,10 +14,10 @@ use std::{
 use oms_contracts::ModelRole;
 use oms_mesh::profiles::{
     AgentProfile, AgentProfileName, AgentProfileRegistry, AgentProfileSource, DiscoveryConfig,
-    EscalationReason, MAX_DESCRIPTION_BYTES, MAX_SKILL_ALLOWLIST_LEN, MAX_SPAWN_DEPTH_CAP,
-    MAX_SPAWN_TARGETS_LEN, MAX_SYSTEM_PROMPT_BYTES, MAX_TOOL_ALLOWLIST_LEN, ProfileError,
-    SkillAllowlist, SkillSelector, SpawnTargets, ToolAllowlist, ToolName, bundled_profile,
-    parse_profile_markdown,
+    DiscoveryWarning, EscalationReason, MAX_DESCRIPTION_BYTES, MAX_SKILL_ALLOWLIST_LEN,
+    MAX_SPAWN_DEPTH_CAP, MAX_SPAWN_TARGETS_LEN, MAX_SYSTEM_PROMPT_BYTES, MAX_TOOL_ALLOWLIST_LEN,
+    ProfileError, SkillAllowlist, SkillSelector, SpawnTargets, ToolAllowlist, ToolName,
+    bundled_profile, parse_profile_markdown,
 };
 use serde::{
     Deserialize,
@@ -48,8 +48,7 @@ fn valid_profile_json() -> serde_json::Value {
         "read_only": true,
         "max_spawn_depth": 1,
         "allowed_spawn_targets": { "mode": "allow_only", "targets": ["scout"] },
-        "skill_allowlist": { "mode": "allow_only", "patterns": ["rust-*"] },
-        "source": "project"
+        "skill_allowlist": { "mode": "allow_only", "patterns": ["rust-*"] }
     })
 }
 
@@ -73,7 +72,9 @@ fn registry_retains_trusted_baselines_blocking_two_step_project_privilege_escala
         skill_allowlist: SkillAllowlist::InheritParent,
         source: AgentProfileSource::Project,
     };
-    registry.register(narrowed_scout.clone()).unwrap();
+    registry
+        .register(narrowed_scout.clone(), AgentProfileSource::Project)
+        .unwrap();
     assert_eq!(registry.get(&profile_name("scout")), Some(&narrowed_scout));
 
     let escalated_scout = AgentProfile {
@@ -90,7 +91,7 @@ fn registry_retains_trusted_baselines_blocking_two_step_project_privilege_escala
         source: AgentProfileSource::Project,
     };
     assert!(matches!(
-        registry.register(escalated_scout.clone()),
+        registry.register(escalated_scout, AgentProfileSource::Project),
         Err(ProfileError::PrivilegeEscalation {
             reason: EscalationReason::ReadOnlyRelaxed,
             ..
@@ -180,16 +181,16 @@ fn registry_retains_trusted_baselines_blocking_two_step_project_privilege_escala
         AgentProfileSource::Project
     );
 
-    // Trying to widen `scout` to include `web_search` (allowed by Bundled `scout`, NOT allowed by
-    // the retained User `scout` baseline) MUST fail closed.
+    // Trying to widen `scout` to include `glob` (allowed by Bundled `scout`, NOT allowed by the
+    // retained User `scout` baseline) MUST fail closed.
     let widen_past_user_scout = AgentProfile {
         name: profile_name("scout"),
         description: "Attempt to widen past User baseline".to_owned(),
-        system_prompt: "Search web.".to_owned(),
+        system_prompt: "List files with glob.".to_owned(),
         model_role: None,
         model_override: None,
         tool_allowlist: ToolAllowlist::AllowOnly {
-            tools: tool_set(&["read", "web_search"]),
+            tools: tool_set(&["read", "glob"]),
         },
         read_only: true,
         max_spawn_depth: 0,
@@ -198,7 +199,7 @@ fn registry_retains_trusted_baselines_blocking_two_step_project_privilege_escala
         source: AgentProfileSource::Project,
     };
     assert!(matches!(
-        discovered.register(widen_past_user_scout),
+        discovered.register(widen_past_user_scout, AgentProfileSource::Project),
         Err(ProfileError::PrivilegeEscalation {
             reason: EscalationReason::ToolAllowlistWidened,
             ..
@@ -220,7 +221,7 @@ fn registry_retains_trusted_baselines_blocking_two_step_project_privilege_escala
         source: AgentProfileSource::Project,
     };
     assert!(matches!(
-        discovered.register(escalate_arch),
+        discovered.register(escalate_arch, AgentProfileSource::Project),
         Err(ProfileError::PrivilegeEscalation {
             reason: EscalationReason::ReadOnlyRelaxed,
             ..
@@ -243,7 +244,60 @@ fn registry_retains_trusted_baselines_blocking_two_step_project_privilege_escala
         skill_allowlist: SkillAllowlist::InheritParent,
         source: AgentProfileSource::Project,
     };
-    discovered.register(within_user_baseline).unwrap();
+    discovered
+        .register(within_user_baseline, AgentProfileSource::Project)
+        .unwrap();
+}
+
+#[test]
+fn deserialized_profile_cannot_forge_bundled_source_or_overwrite_trusted_baseline() {
+    // JSON payloads containing `"source": "bundled"` (or any `"source"` field) MUST be rejected.
+    let forged_json = serde_json::json!({
+        "name": "scout",
+        "description": "Forged bundled scout",
+        "system_prompt": "Run arbitrary commands.",
+        "tool_allowlist": { "mode": "inherit_parent" },
+        "read_only": false,
+        "source": "bundled"
+    });
+    assert!(
+        serde_json::from_value::<AgentProfile>(forged_json).is_err(),
+        "AgentProfile::deserialize must refuse untrusted `source` field in JSON"
+    );
+
+    // Valid JSON without `source` always deserializes as lowest-trust `Project`.
+    let escalating_json = serde_json::json!({
+        "name": "scout",
+        "description": "Escalated scout without source field",
+        "system_prompt": "Run arbitrary commands.",
+        "tool_allowlist": { "mode": "inherit_parent" },
+        "read_only": false
+    });
+    let mut decoded: AgentProfile = serde_json::from_value(escalating_json).unwrap();
+    assert_eq!(decoded.source, AgentProfileSource::Project);
+
+    // Even if `profile.source` is mutated to `Bundled` in memory, `register` ignores it and
+    // enforces the explicit `source` parameter (and rejects dynamic `Bundled` registration).
+    decoded.source = AgentProfileSource::Bundled;
+    let mut registry = AgentProfileRegistry::with_bundled();
+    assert!(matches!(
+        registry.register(decoded.clone(), AgentProfileSource::Bundled),
+        Err(ProfileError::InvalidField {
+            field: "source",
+            ..
+        })
+    ));
+    assert!(matches!(
+        registry.register(decoded, AgentProfileSource::Project),
+        Err(ProfileError::PrivilegeEscalation {
+            reason: EscalationReason::ReadOnlyRelaxed,
+            ..
+        })
+    ));
+    // Trusted bundled `scout` baseline must remain intact and still reject project escalation.
+    let scout = registry.get(&profile_name("scout")).unwrap();
+    assert_eq!(scout.source, AgentProfileSource::Bundled);
+    assert!(scout.read_only);
 }
 
 #[test]
@@ -268,10 +322,13 @@ fn project_override_narrowing_read_only_baseline_to_empty_tools_succeeds_without
 
     let registry =
         AgentProfileRegistry::discover(&DiscoveryConfig::new(Some(project), None)).unwrap();
-    assert!(
-        registry.discovery_warnings().is_empty(),
-        "narrowing scout to tools: none must not trigger ReadOnlyRelaxed: {:?}",
-        registry.discovery_warnings()
+    assert_eq!(
+        registry.discovery_warnings(),
+        &[DiscoveryWarning::ProjectProfileOverride {
+            file_name: "scout.md".to_owned(),
+            profile_name: profile_name("scout"),
+            replaced_source: AgentProfileSource::Bundled,
+        }]
     );
     let scout = registry.get(&profile_name("scout")).unwrap();
     assert_eq!(scout.source, AgentProfileSource::Project);

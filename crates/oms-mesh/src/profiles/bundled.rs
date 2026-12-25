@@ -11,7 +11,7 @@ use oms_platform_fs_safe::{FsSafeError, SafeDir};
 
 use crate::profiles::{
     AgentProfile, AgentProfileName, AgentProfileSource, DEFAULT_MAX_SPAWN_DEPTH, ProfileError,
-    SkillAllowlist, SpawnTargets, ToolAllowlist, ToolName,
+    SkillAllowlist, SkillSelector, SpawnTargets, ToolAllowlist, ToolName,
 };
 
 /// Canonical sorted names of the 5 core OMS bundled profiles.
@@ -77,7 +77,7 @@ Directives:
 - No shell execution and no nested subagent spawning; if a requested step requires shell commands or design decisions outside the specification, stop and report clearly.
 - Return a terse summary of files touched and exact counts or collected data.";
 
-/// Options controlling [`unpack_bundled_profiles_with_options`].
+/// Options controlling [`unpack_bundled_profiles`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UnpackOptions {
     /// When `true`, atomically overwrite existing regular `<name>.md` files in the target dir.
@@ -85,7 +85,7 @@ pub struct UnpackOptions {
     pub overwrite: bool,
 }
 
-/// Summary returned by [`unpack_bundled_profiles`] and [`unpack_bundled_profiles_with_options`].
+/// Summary returned by [`unpack_bundled_profiles`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnpackReport {
     /// Directory where bundled profile Markdown files were written.
@@ -123,7 +123,11 @@ pub fn bundled_profile(name: &AgentProfileName) -> Option<AgentProfile> {
 
 /// Render an [`AgentProfile`] into canonical Markdown with YAML frontmatter.
 ///
-/// The emitted document round-trips losslessly through [`crate::profiles::parse_profile_markdown`].
+/// Frontmatter lists are rendered as single-line YAML flow sequences so profiles up to the
+/// configured selector count limits remain well within [`crate::profiles::MAX_FRONTMATTER_LINES`].
+/// Description and system prompt text are trimmed; bundled and parsed profiles within
+/// [`crate::profiles::MAX_FRONTMATTER_BYTES`] round-trip identically through
+/// [`crate::profiles::parse_profile_markdown`].
 pub fn render_profile_markdown(profile: &AgentProfile) -> String {
     let mut out = String::with_capacity(
         profile
@@ -148,14 +152,12 @@ pub fn render_profile_markdown(profile: &AgentProfile) -> String {
     });
     match &profile.tool_allowlist {
         ToolAllowlist::InheritParent => out.push_str("tool_allowlist: \"*\"\n"),
-        ToolAllowlist::AllowOnly { tools } if tools.is_empty() => {
-            out.push_str("tool_allowlist: []\n");
-        }
         ToolAllowlist::AllowOnly { tools } => {
-            out.push_str("tool_allowlist:\n");
-            for tool in tools {
-                write_yaml_list_item(&mut out, tool.as_str());
-            }
+            write_yaml_flow_list_field(
+                &mut out,
+                "tool_allowlist",
+                tools.iter().map(ToolName::as_str),
+            );
         }
     }
     out.push_str("max_spawn_depth: ");
@@ -168,22 +170,21 @@ pub fn render_profile_markdown(profile: &AgentProfile) -> String {
             out.push_str("allowed_spawn_targets: none\n");
         }
         SpawnTargets::AllowOnly { targets } => {
-            out.push_str("allowed_spawn_targets:\n");
-            for target in targets {
-                write_yaml_list_item(&mut out, target.as_str());
-            }
+            write_yaml_flow_list_field(
+                &mut out,
+                "allowed_spawn_targets",
+                targets.iter().map(AgentProfileName::as_str),
+            );
         }
     }
     match &profile.skill_allowlist {
         SkillAllowlist::InheritParent => out.push_str("skill_allowlist: \"*\"\n"),
-        SkillAllowlist::AllowOnly { patterns } if patterns.is_empty() => {
-            out.push_str("skill_allowlist: []\n");
-        }
         SkillAllowlist::AllowOnly { patterns } => {
-            out.push_str("skill_allowlist:\n");
-            for pattern in patterns {
-                write_yaml_list_item(&mut out, pattern.as_str());
-            }
+            write_yaml_flow_list_field(
+                &mut out,
+                "skill_allowlist",
+                patterns.iter().map(SkillSelector::as_str),
+            );
         }
     }
     out.push_str("---\n\n");
@@ -192,17 +193,11 @@ pub fn render_profile_markdown(profile: &AgentProfile) -> String {
     out
 }
 
-/// Export all bundled profiles as `<name>.md` files into `target_dir` without overwriting existing
-/// files.
+/// Export all bundled profiles as `<name>.md` files into `target_dir` using `options`.
 ///
 /// Uses [`SafeDir`] confined atomic writes (`write_file_atomic`) and refuses symlinks at both
 /// `target_dir` and any destination file.
-pub fn unpack_bundled_profiles(target_dir: &Path) -> Result<UnpackReport, ProfileError> {
-    unpack_bundled_profiles_with_options(target_dir, UnpackOptions::default())
-}
-
-/// Export all bundled profiles into `target_dir` with explicit [`UnpackOptions`].
-pub fn unpack_bundled_profiles_with_options(
+pub fn unpack_bundled_profiles(
     target_dir: &Path,
     options: UnpackOptions,
 ) -> Result<UnpackReport, ProfileError> {
@@ -260,7 +255,7 @@ fn ensure_safe_target_dir(target_dir: &Path) -> Result<(), ProfileError> {
     }
 }
 
-fn map_fs_error(path: &Path, error: FsSafeError) -> ProfileError {
+pub(super) fn map_fs_error(path: &Path, error: FsSafeError) -> ProfileError {
     match error {
         FsSafeError::SymlinkBlocked { path: reason_path } => ProfileError::UnsafePath {
             path: PathBuf::from(reason_path),
@@ -278,7 +273,20 @@ fn map_fs_error(path: &Path, error: FsSafeError) -> ProfileError {
             path: path.to_path_buf(),
             reason: "expected directory".to_owned(),
         },
-        other => ProfileError::FsSafe(other),
+        error @ (FsSafeError::InvalidPath { .. }
+        | FsSafeError::AbsolutePathNotAllowed { .. }
+        | FsSafeError::PathTraversal { .. }
+        | FsSafeError::ReservedMetadataPath { .. }
+        | FsSafeError::NotFound { .. }
+        | FsSafeError::AlreadyExists { .. }
+        | FsSafeError::PermissionDenied { .. }
+        | FsSafeError::UnsupportedEntryType { .. }
+        | FsSafeError::DuplicateArchivePath { .. }
+        | FsSafeError::CaseCollision { .. }
+        | FsSafeError::PathConflict { .. }
+        | FsSafeError::ArchiveLimitExceeded { .. }
+        | FsSafeError::InvalidArchive { .. }
+        | FsSafeError::Io { .. }) => ProfileError::FsSafe(error),
     }
 }
 
@@ -289,10 +297,20 @@ fn write_yaml_string_field(out: &mut String, key: &str, value: &str) {
     out.push('\n');
 }
 
-fn write_yaml_list_item(out: &mut String, value: &str) {
-    out.push_str("  - ");
-    write_yaml_quoted(out, value);
-    out.push('\n');
+fn write_yaml_flow_list_field<'a>(
+    out: &mut String,
+    key: &str,
+    items: impl IntoIterator<Item = &'a str>,
+) {
+    out.push_str(key);
+    out.push_str(": [");
+    for (idx, item) in items.into_iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        write_yaml_quoted(out, item);
+    }
+    out.push_str("]\n");
 }
 
 fn write_yaml_quoted(out: &mut String, value: &str) {
@@ -335,7 +353,6 @@ fn scout_profile() -> AgentProfile {
             "read",
             "read_file",
             "stat",
-            "web_search",
         ]),
         read_only: true,
         max_spawn_depth: 0,
@@ -364,7 +381,7 @@ fn reviewer_profile() -> AgentProfile {
             "read",
             "read_file",
             "stat",
-            "web_search",
+            "swarm",
         ]),
         read_only: true,
         max_spawn_depth: DEFAULT_MAX_SPAWN_DEPTH,

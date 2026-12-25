@@ -222,8 +222,9 @@ fn parse_flow_list(line_no: usize, inner: &str) -> Result<Vec<YamlScalar>, Profi
     let mut in_double = false;
     let mut in_single = false;
     let mut escape_next = false;
+    let mut chars = trimmed.chars().peekable();
 
-    for ch in trimmed.chars() {
+    while let Some(ch) = chars.next() {
         if escape_next {
             current.push(ch);
             escape_next = false;
@@ -241,16 +242,22 @@ fn parse_flow_list(line_no: usize, inner: &str) -> Result<Vec<YamlScalar>, Profi
         if in_single {
             current.push(ch);
             if ch == '\'' {
-                in_single = false;
+                if chars.peek() == Some(&'\'') {
+                    if let Some(escaped_quote) = chars.next() {
+                        current.push(escaped_quote);
+                    }
+                } else {
+                    in_single = false;
+                }
             }
             continue;
         }
         match ch {
-            '"' => {
+            '"' if current.trim().is_empty() => {
                 in_double = true;
                 current.push(ch);
             }
-            '\'' => {
+            '\'' if current.trim().is_empty() => {
                 in_single = true;
                 current.push(ch);
             }
@@ -458,8 +465,11 @@ fn strip_inline_comment(raw: &str) -> &str {
     let mut in_single = false;
     let mut escape_next = false;
     let mut prev_was_space = true;
+    let mut in_flow_list = false;
+    let mut can_open_quote = true;
+    let mut chars = raw.char_indices().peekable();
 
-    for (byte_idx, ch) in raw.char_indices() {
+    while let Some((byte_idx, ch)) = chars.next() {
         if escape_next {
             escape_next = false;
             prev_was_space = false;
@@ -476,24 +486,50 @@ fn strip_inline_comment(raw: &str) -> &str {
         }
         if in_single {
             if ch == '\'' {
-                in_single = false;
+                if chars.peek().is_some_and(|&(_, next_ch)| next_ch == '\'') {
+                    let _ = chars.next();
+                } else {
+                    in_single = false;
+                }
             }
             prev_was_space = false;
             continue;
         }
         match ch {
-            '"' => {
+            '"' if can_open_quote => {
                 in_double = true;
+                can_open_quote = false;
                 prev_was_space = false;
             }
-            '\'' => {
+            '\'' if can_open_quote => {
                 in_single = true;
+                can_open_quote = false;
+                prev_was_space = false;
+            }
+            '[' if byte_idx == 0 => {
+                in_flow_list = true;
+                can_open_quote = true;
+                prev_was_space = false;
+            }
+            ',' if in_flow_list => {
+                can_open_quote = true;
+                prev_was_space = false;
+            }
+            ']' if in_flow_list => {
+                in_flow_list = false;
+                can_open_quote = false;
                 prev_was_space = false;
             }
             '#' if prev_was_space => {
                 return raw.get(..byte_idx).unwrap_or_default().trim_end();
             }
-            other => prev_was_space = other.is_ascii_whitespace(),
+            other if other.is_ascii_whitespace() => {
+                prev_was_space = true;
+            }
+            _ => {
+                can_open_quote = false;
+                prev_was_space = false;
+            }
         }
     }
     raw
