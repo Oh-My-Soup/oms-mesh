@@ -347,10 +347,14 @@ impl OutputSchemaSpec {
     /// Validate a single incremental section payload against the matching top-level property.
     ///
     /// For array-typed properties with an `items` subschema, validates a single submitted item.
+    /// For untyped array properties omitting `items`, any element value is permitted.
     pub fn validate_section(&self, label: &str, value: &Value) -> Option<SchemaValidationResult> {
         let prop = self.root.properties.get(label)?;
         let target = if self.section_shape(label) == Some(SectionShape::Array) {
-            prop.items.as_deref().unwrap_or(prop)
+            let Some(item_schema) = prop.items.as_deref() else {
+                return Some(SchemaValidationResult::ok());
+            };
+            item_schema
         } else {
             prop
         };

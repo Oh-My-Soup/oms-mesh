@@ -631,3 +631,395 @@ async fn yield_tool_enforces_payload_size_limit_cancellation_and_redacts_secrets
         "{record_debug}"
     );
 }
+
+#[tokio::test]
+async fn yield_tool_workpool_permissive_override_tracks_submitted_keys_resets_retries_and_completes_batch()
+ {
+    let config = YieldToolConfig {
+        output_schema: Some(review_schema()),
+        schema_mode: OutputSchemaMode::Permissive,
+        max_repair_retries: 1,
+        workpool_items: vec![
+            WorkPoolYieldItem {
+                index: 1,
+                id: "pool#1".to_owned(),
+            },
+            WorkPoolYieldItem {
+                index: 2,
+                id: "pool#2".to_owned(),
+            },
+        ],
+        ..YieldToolConfig::default()
+    };
+    let tool = YieldTool::new(config).unwrap();
+
+    // Item 1: first invalid attempt requests repair; second exhausts retries and overrides.
+    let item1_nudge = tool
+        .execute(
+            make_invocation(1, json!({ "key": 1, "data": { "verdict": "bad" } })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(item1_nudge.is_error);
+    assert_eq!(
+        item1_nudge.details_json["status"],
+        json!(YieldStatus::RepairRequired)
+    );
+    assert_eq!(tool.repair_failures(), 1);
+
+    let item1_override = tool
+        .execute(
+            make_invocation(2, json!({ "key": 1, "data": { "verdict": "still-bad" } })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(!item1_override.is_error);
+    assert_eq!(item1_override.details_json["schema_overridden"], true);
+    assert_eq!(item1_override.details_json["complete"], false);
+    assert_eq!(item1_override.details_json["item_id"], "pool#1");
+    assert!(!tool.is_terminated());
+    assert_eq!(tool.repair_failures(), 0);
+
+    // Duplicate key 1 must still be blocked after permissive override.
+    assert!(matches!(
+        tool.execute(
+            make_invocation(3, json!({ "key": 1, "data": { "verdict": "dup" } })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await,
+        Err(SdkError::InvalidArgument(_))
+    ));
+
+    // Item 2 gets a fresh repair retry budget before permissive override completes the batch.
+    let item2_nudge = tool
+        .execute(
+            make_invocation(4, json!({ "key": 2, "data": { "verdict": "bad2" } })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(item2_nudge.is_error);
+    assert_eq!(
+        item2_nudge.details_json["status"],
+        json!(YieldStatus::RepairRequired)
+    );
+    assert_eq!(tool.repair_failures(), 1);
+
+    let item2_override = tool
+        .execute(
+            make_invocation(5, json!({ "key": 2, "data": { "verdict": "still-bad2" } })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(!item2_override.is_error);
+    assert_eq!(item2_override.details_json["schema_overridden"], true);
+    assert_eq!(item2_override.details_json["complete"], true);
+    assert!(tool.is_terminated());
+    assert_eq!(tool.repair_failures(), 0);
+}
+
+#[tokio::test]
+async fn yield_tool_incremental_permissive_override_resets_retries_and_preserves_override_on_finalize()
+ {
+    let config = YieldToolConfig {
+        output_schema: Some(review_schema()),
+        schema_mode: OutputSchemaMode::Permissive,
+        max_repair_retries: 1,
+        ..YieldToolConfig::default()
+    };
+    let tool = YieldTool::new(config).unwrap();
+
+    // Section 1 fails once (nudge) then overrides permissively and resets repair_failures.
+    let nudge1 = tool
+        .execute(
+            make_invocation(1, json!({ "type": ["score"], "data": "not-an-int" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(nudge1.is_error);
+    let override1 = tool
+        .execute(
+            make_invocation(2, json!({ "type": ["score"], "data": "still-not-an-int" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(!override1.is_error);
+    assert_eq!(override1.details_json["schema_overridden"], true);
+    assert_eq!(tool.repair_failures(), 0);
+
+    // Next section still receives a repair nudge (repair_failures was reset).
+    let nudge2 = tool
+        .execute(
+            make_invocation(3, json!({ "type": ["verdict"], "data": "bogus" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(nudge2.is_error);
+    assert_eq!(
+        nudge2.details_json["status"],
+        json!(YieldStatus::RepairRequired)
+    );
+
+    // Supply valid sections so the finalized object passes full validation, yet the prior
+    // permissive override must remain recorded on the finalized terminal yield.
+    assert!(
+        !tool
+            .execute(
+                make_invocation(4, json!({ "type": ["verdict"], "data": "approve" })),
+                make_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap()
+            .is_error
+    );
+    assert!(
+        !tool
+            .execute(
+                make_invocation(5, json!({ "type": ["score"], "data": 90 })),
+                make_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap()
+            .is_error
+    );
+    assert!(
+        !tool
+            .execute(
+                make_invocation(
+                    6,
+                    json!({
+                        "type": ["findings"],
+                        "data": { "path": "src/lib.rs", "severity": "low" }
+                    }),
+                ),
+                make_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap()
+            .is_error
+    );
+
+    let finalized = tool
+        .execute(
+            make_invocation(7, json!({ "type": "result" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(!finalized.is_error);
+    assert_eq!(finalized.details_json["schema_overridden"], true);
+    let assembled = tool.assembled_output().unwrap();
+    assert!(assembled.schema_overridden);
+}
+
+#[tokio::test]
+async fn yield_tool_rejects_subsequent_yields_after_strict_rejection_or_abort() {
+    let strict_tool = YieldTool::new(YieldToolConfig {
+        output_schema: Some(review_schema()),
+        schema_mode: OutputSchemaMode::Strict,
+        max_repair_retries: 0,
+        ..YieldToolConfig::default()
+    })
+    .unwrap();
+
+    let rejected = strict_tool
+        .execute(
+            make_invocation(1, json!({ "data": { "verdict": "invalid" } })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rejected.details_json["status"],
+        json!(YieldStatus::Rejected)
+    );
+    assert!(strict_tool.is_terminated());
+
+    // Subsequent valid yield must fail closed once terminated.
+    let after_reject = strict_tool
+        .execute(
+            make_invocation(
+                2,
+                json!({ "data": { "verdict": "approve", "score": 99, "findings": [] } }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await;
+    assert!(matches!(after_reject, Err(SdkError::InvalidArgument(_))));
+    assert!(strict_tool.assembled_output().is_none());
+
+    // Aborted yield also blocks subsequent submissions until reset_turn_state.
+    let aborted_tool = YieldTool::unconstrained();
+    aborted_tool
+        .execute(
+            make_invocation(1, json!({ "error": "cannot continue" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(aborted_tool.is_terminated());
+    assert!(matches!(
+        aborted_tool
+            .execute(
+                make_invocation(2, json!({ "data": { "ok": true } })),
+                make_ctx(CancelSignal::never()),
+            )
+            .await,
+        Err(SdkError::InvalidArgument(_))
+    ));
+    assert!(aborted_tool.assembled_output().is_none());
+}
+
+#[tokio::test]
+async fn output_schema_validate_section_allows_arbitrary_elements_for_untyped_array_sections() {
+    let schema = OutputSchemaSpec::from_json_value(json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["notes"],
+        "properties": {
+            "notes": { "type": "array" }
+        }
+    }))
+    .unwrap();
+
+    assert!(
+        schema
+            .validate_section("notes", &json!("scalar"))
+            .unwrap()
+            .is_valid()
+    );
+    assert!(
+        schema
+            .validate_section("notes", &json!({ "detail": 42 }))
+            .unwrap()
+            .is_valid()
+    );
+
+    let tool = YieldTool::with_schema(schema);
+    assert!(
+        !tool
+            .execute(
+                make_invocation(1, json!({ "type": ["notes"], "data": "first note" })),
+                make_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap()
+            .is_error
+    );
+    assert!(
+        !tool
+            .execute(
+                make_invocation(2, json!({ "type": ["notes"], "data": { "k": "v" } })),
+                make_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap()
+            .is_error
+    );
+    let finalized = tool
+        .execute(
+            make_invocation(3, json!({ "type": "result" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(!finalized.is_error);
+    assert_eq!(
+        tool.assembled_output().unwrap().data,
+        json!({ "notes": ["first note", { "k": "v" }] })
+    );
+}
+
+#[test]
+fn output_schema_preserves_large_integer_precision_and_validates_unique_arrays_linearly() {
+    let const_schema = OutputSchemaSpec::from_json_value(json!({
+        "const": 9_007_199_254_740_992_u64
+    }))
+    .unwrap();
+    assert!(
+        const_schema
+            .validate(&json!(9_007_199_254_740_992_u64))
+            .is_valid()
+    );
+    assert!(
+        const_schema
+            .validate(&json!(9_007_199_254_740_992.0_f64))
+            .is_valid()
+    );
+    assert!(
+        !const_schema
+            .validate(&json!(9_007_199_254_740_993_u64))
+            .is_valid()
+    );
+
+    let enum_schema = OutputSchemaSpec::from_json_value(json!({
+        "enum": [9_007_199_254_740_992_u64, -9_007_199_254_740_992_i64]
+    }))
+    .unwrap();
+    assert!(
+        enum_schema
+            .validate(&json!(9_007_199_254_740_992_u64))
+            .is_valid()
+    );
+    assert!(
+        !enum_schema
+            .validate(&json!(9_007_199_254_740_993_u64))
+            .is_valid()
+    );
+    assert!(
+        !enum_schema
+            .validate(&json!(-9_007_199_254_740_993_i64))
+            .is_valid()
+    );
+
+    let unique_schema = OutputSchemaSpec::from_json_value(json!({
+        "type": "array",
+        "uniqueItems": true
+    }))
+    .unwrap();
+    assert!(
+        unique_schema
+            .validate(&json!([
+                9_007_199_254_740_992_u64,
+                9_007_199_254_740_993_u64
+            ]))
+            .is_valid()
+    );
+    assert!(
+        unique_schema
+            .validate(&json!([u64::MAX, 18_446_744_073_709_551_616.0_f64]))
+            .is_valid()
+    );
+    assert!(
+        !unique_schema
+            .validate(&json!([
+                9_007_199_254_740_992_u64,
+                9_007_199_254_740_992.0_f64
+            ]))
+            .is_valid()
+    );
+    assert!(
+        !unique_schema
+            .validate(&json!([i64::MIN, -9_223_372_036_854_775_808.0_f64]))
+            .is_valid()
+    );
+    assert!(!unique_schema.validate(&json!([0, -0.0])).is_valid());
+
+    // Large distinct array validates in linear time without quadratic blowup.
+    let mut large_unique: Vec<Value> = (0_u64..10_000).map(|val| json!(val)).collect();
+    assert!(
+        unique_schema
+            .validate(&Value::Array(large_unique.clone()))
+            .is_valid()
+    );
+    large_unique.push(json!(9_999_u64));
+    let dup = unique_schema.validate(&Value::Array(large_unique));
+    assert!(!dup.is_valid());
+    assert_eq!(dup.issues[0].keyword, "uniqueItems");
+}

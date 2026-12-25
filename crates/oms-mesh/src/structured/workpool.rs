@@ -26,8 +26,8 @@ use tokio::{
 use crate::{
     runtime::lock,
     structured::{
-        BudgetDecision, BudgetExceededReason, BudgetTracker, OutputSchemaMode, OutputSchemaSpec,
-        StructuredError, SubagentBudget, sanitize_and_redact,
+        BudgetDecision, BudgetTracker, OutputSchemaMode, OutputSchemaSpec, StructuredError,
+        SubagentBudget, sanitize_and_redact,
     },
     text::Body,
 };
@@ -580,16 +580,21 @@ impl WorkPool {
             notified.await;
         }
 
-        let handles: Vec<JoinHandle<()>> = {
-            let mut guard = lock(&self.inner.state);
-            std::mem::take(&mut guard.handles)
-        };
-        for handle in handles {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "worker tasks report failures into StoredItem state"
-            )]
-            let _ = handle.await;
+        loop {
+            let handles: Vec<JoinHandle<()>> = {
+                let mut guard = lock(&self.inner.state);
+                std::mem::take(&mut guard.handles)
+            };
+            if handles.is_empty() {
+                break;
+            }
+            for handle in handles {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "worker tasks report failures into StoredItem state"
+                )]
+                let _ = handle.await;
+            }
         }
 
         let guard = lock(&self.inner.state);
@@ -673,6 +678,13 @@ async fn run_worker_loop(inner: Arc<WorkPoolInner>) {
 
         let effective_budget = task.budget.unwrap_or(inner.config.default_budget);
         let started_ms = inner.clock.now_unix_ms();
+        let mut in_flight = InFlightItemGuard {
+            inner: Arc::clone(&inner),
+            item_idx,
+            worker_slot_idx,
+            started_ms,
+            settled: false,
+        };
         let outcome = execute_pool_item(
             &inner,
             &worker_id,
@@ -683,6 +695,7 @@ async fn run_worker_loop(inner: Arc<WorkPoolInner>) {
         )
         .await;
         let duration_ms = inner.clock.now_unix_ms().saturating_sub(started_ms);
+        in_flight.settled = true;
 
         {
             let mut guard = lock(&inner.state);
@@ -706,7 +719,78 @@ async fn run_worker_loop(inner: Arc<WorkPoolInner>) {
                 inner.drained.notify_waiters();
             }
         }
+        drop(in_flight);
         drop(permit);
+    }
+}
+
+/// Ensures any panic or abort inside [`WorkPoolRunner::run_item`] marks the in-flight item
+/// [`WorkPoolItemStatus::Failed`], retires the worker slot, and either notifies `drained` or
+/// spawns a replacement worker loop so [`WorkPool::drain`] can never deadlock.
+struct InFlightItemGuard {
+    inner: Arc<WorkPoolInner>,
+    item_idx: usize,
+    worker_slot_idx: usize,
+    started_ms: u64,
+    settled: bool,
+}
+
+impl Drop for InFlightItemGuard {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let duration_ms = self
+            .inner
+            .clock
+            .now_unix_ms()
+            .saturating_sub(self.started_ms);
+        let mut respawn = false;
+        {
+            let mut guard = lock(&self.inner.state);
+            if let Some(item) = guard.items.get_mut(self.item_idx) {
+                if item.status == WorkPoolItemStatus::Running {
+                    item.status = WorkPoolItemStatus::Failed;
+                    item.error = Some("workpool worker panicked while executing item".to_owned());
+                    item.duration_ms = duration_ms;
+                }
+            }
+            if let Some(worker) = guard.workers.get_mut(self.worker_slot_idx) {
+                worker.turns = worker.turns.saturating_add(1);
+                worker.current_item = None;
+                worker.state = WorkPoolWorkerState::Dead;
+            }
+            if guard.is_drained() {
+                self.inner.drained.notify_waiters();
+            } else if !guard.pending_indices.is_empty() {
+                respawn = true;
+            }
+        }
+        if respawn {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let inner = Arc::clone(&self.inner);
+                let handle = rt.spawn(async move {
+                    run_worker_loop(inner).await;
+                });
+                let mut guard = lock(&self.inner.state);
+                guard.handles.retain(|existing| !existing.is_finished());
+                guard.handles.push(handle);
+            } else {
+                let mut guard = lock(&self.inner.state);
+                while let Some(idx) = guard.pending_indices.pop_front() {
+                    if let Some(item) = guard.items.get_mut(idx) {
+                        if item.status == WorkPoolItemStatus::Queued {
+                            item.status = WorkPoolItemStatus::Cancelled;
+                            item.error =
+                                Some("workpool runtime unavailable after worker panic".to_owned());
+                        }
+                    }
+                }
+                if guard.is_drained() {
+                    self.inner.drained.notify_waiters();
+                }
+            }
+        }
     }
 }
 
@@ -761,10 +845,7 @@ async fn execute_pool_item(
         {
             Ok(res) => res,
             Err(_) => Err(StructuredError::BudgetExceeded {
-                reason: BudgetExceededReason::WallClockExceeded {
-                    elapsed_ms: tracker.elapsed_ms().max(remaining_ms),
-                    limit_ms: budget.max_runtime_ms.unwrap_or(remaining_ms),
-                },
+                reason: tracker.record_wall_clock_timeout(),
             }),
         }
     } else {

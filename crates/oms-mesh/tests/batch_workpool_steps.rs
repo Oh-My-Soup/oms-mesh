@@ -22,7 +22,10 @@ use oms_mesh::structured::{
 };
 use oms_sdk::{CancelSignal, FixedClock};
 use serde_json::json;
-use tokio::{sync::mpsc, time::sleep};
+use tokio::{
+    sync::{Notify, mpsc},
+    time::sleep,
+};
 
 struct SequentialMockStepRunner {
     fail_on_step: Option<usize>,
@@ -369,18 +372,33 @@ async fn batch_fanout_enforces_max_concurrency_cap_and_supports_nested_steps_and
     assert_eq!(report.outcomes[0].output.as_ref().unwrap()["step"], 2);
 }
 
+struct PendingFirstBatchRunner;
+
+#[async_trait]
+impl BatchTaskRunner for PendingFirstBatchRunner {
+    async fn run_task(
+        &self,
+        request: BatchTaskExecutionRequest,
+        _cancel: CancelSignal,
+    ) -> Result<BatchTaskTurnOutput, StructuredError> {
+        if request.index == 0 {
+            std::future::pending::<()>().await;
+        }
+        Ok(BatchTaskTurnOutput {
+            text: format!("done:{}", request.prompt),
+            output: Some(json!({ "index": request.index })),
+        })
+    }
+}
+
 #[tokio::test]
 async fn batch_fanout_enforces_request_and_wall_clock_budgets_and_cooperative_cancellation() {
-    let runner = Arc::new(DelayingBatchRunner {
-        in_flight: Arc::new(AtomicUsize::new(0)),
-        max_observed: Arc::new(AtomicUsize::new(0)),
-        delays_ms: vec![120, 5],
-    });
+    let runner = Arc::new(PendingFirstBatchRunner);
     let executor = BatchExecutor::new(runner, Arc::new(FixedClock::new(0)));
 
     let spec = BatchLaunchSpec::new(
         vec![
-            // Wall-clock timeout 20ms vs 120ms task delay -> BudgetExceeded.
+            // Task 0 pends forever -> wall-clock timeout 20ms fires deterministically.
             BatchTaskSpec::prompt("too-slow".parse().unwrap())
                 .with_budget(SubagentBudget::with_limits(None, Some(20))),
             // 3 steps with hard request limit 2 -> BudgetExceeded on step 3.
@@ -409,7 +427,19 @@ async fn batch_fanout_enforces_request_and_wall_clock_budgets_and_cooperative_ca
     let (report, _) = executor.execute(spec, CancelSignal::never()).await.unwrap();
     assert_eq!(report.failed, 2);
     assert_eq!(report.outcomes[0].status, BatchItemStatus::BudgetExceeded);
+    assert_eq!(
+        report.outcomes[0].budget.exceeded,
+        Some(BudgetExceededReason::WallClockExceeded {
+            elapsed_ms: 20,
+            limit_ms: 20,
+        })
+    );
+    assert!(report.outcomes[0].budget.elapsed_ms >= 20);
     assert_eq!(report.outcomes[1].status, BatchItemStatus::BudgetExceeded);
+    assert_eq!(
+        report.outcomes[1].budget.exceeded,
+        Some(BudgetExceededReason::RequestLimitExceeded { used: 3, limit: 2 })
+    );
 
     // Pre-cancelled signal marks tasks Cancelled immediately.
     let (tx, sig) = CancelSignal::channel();
@@ -548,13 +578,37 @@ async fn workpool_fresh_worker_mode_spawns_distinct_workers_within_concurrency_c
     assert!(seen.lock().unwrap().iter().all(|(_, turn)| *turn == 0));
 }
 
+struct GatedWorkPoolRunner {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl WorkPoolRunner for GatedWorkPoolRunner {
+    async fn run_item(
+        &self,
+        worker_id: &str,
+        _turn_index: u64,
+        item_id: &WorkPoolItemId,
+        _task: &WorkPoolTask,
+        _cancel: CancelSignal,
+    ) -> Result<WorkPoolTurnOutput, StructuredError> {
+        self.started.notify_one();
+        self.release.notified().await;
+        Ok(WorkPoolTurnOutput {
+            text: format!("{worker_id} finished {item_id}"),
+            output: Some(json!({ "item": item_id.as_str() })),
+        })
+    }
+}
+
 #[tokio::test]
 async fn workpool_enforces_queue_cap_close_drops_queued_items_and_rejects_late_pushes() {
-    let runner = Arc::new(TrackingWorkPoolRunner {
-        in_flight: Arc::new(AtomicUsize::new(0)),
-        max_observed: Arc::new(AtomicUsize::new(0)),
-        worker_ids_seen: Arc::new(Mutex::new(Vec::new())),
-        delay_ms: 40,
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let runner = Arc::new(GatedWorkPoolRunner {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
     });
     let mut config = WorkPoolConfig::new("bounded", 1).unwrap();
     config.max_queue_len = 3;
@@ -573,11 +627,11 @@ async fn workpool_enforces_queue_cap_close_drops_queued_items_and_rejects_late_p
         .map(|idx| WorkPoolTask::new(format!("task {idx}").parse().unwrap()))
         .collect();
     pool.push(tasks).unwrap();
+    // Deterministically wait until the single worker is executing item #1, guaranteeing items
+    // #2 and #3 remain queued when `close()` runs.
+    started.notified().await;
     let dropped = pool.close();
-    assert!(
-        !dropped.is_empty(),
-        "expected queued items to be dropped on close"
-    );
+    assert_eq!(dropped.len(), 2, "expected 2 queued items dropped on close");
 
     // Late push after close fails closed.
     assert!(matches!(
@@ -585,14 +639,10 @@ async fn workpool_enforces_queue_cap_close_drops_queued_items_and_rejects_late_p
         Err(StructuredError::Closed { .. })
     ));
 
+    release.notify_waiters();
     let report = pool.drain().await;
-    assert_eq!(report.counts.completed + report.counts.cancelled, 3);
-    assert!(
-        report
-            .results
-            .iter()
-            .any(|item| item.status == WorkPoolItemStatus::Cancelled)
-    );
+    assert_eq!(report.counts.completed, 1);
+    assert_eq!(report.counts.cancelled, 2);
     assert!(pool.status().closed);
 }
 
@@ -638,4 +688,243 @@ fn budget_tracker_emits_wrap_up_notice_at_soft_limit_and_stops_at_hard_and_runti
             limit_ms: 500,
         })
     );
+}
+
+#[tokio::test]
+async fn batch_fanout_intersects_step_pipeline_and_task_budgets_without_widening() {
+    let executor = BatchExecutor::new(
+        Arc::new(PendingFirstBatchRunner),
+        Arc::new(FixedClock::new(0)),
+    );
+
+    // Item 0: pipeline has tight max_runtime_ms=20; task overrides only request budget (no runtime
+    // cap). Intersection must preserve pipeline.budget.max_runtime_ms=20.
+    let timed_pipeline = StepPipelineSpec::new(
+        vec![StepSpec::new("hang".parse().unwrap())],
+        SubagentBudget::with_limits(None, Some(20)),
+    )
+    .unwrap();
+    let item_preserve_runtime = BatchTaskSpec::steps(timed_pipeline).with_budget(SubagentBudget {
+        soft_request_budget: Some(5),
+        hard_request_limit: Some(6),
+        emit_wrap_up_notice: true,
+        max_runtime_ms: None,
+    });
+
+    // Item 1: pipeline has tighter hard_request_limit=2; task asks for wider limit=6.
+    // Intersection must keep tighter limit=2 and fail on step 3.
+    let tight_req_pipeline = StepPipelineSpec::new(
+        vec![
+            StepSpec::new("s1".parse().unwrap()),
+            StepSpec::new("s2".parse().unwrap()),
+            StepSpec::new("s3".parse().unwrap()),
+        ],
+        SubagentBudget {
+            soft_request_budget: Some(1),
+            hard_request_limit: Some(2),
+            emit_wrap_up_notice: true,
+            max_runtime_ms: None,
+        },
+    )
+    .unwrap();
+    let item_keep_tight_req =
+        BatchTaskSpec::steps(tight_req_pipeline).with_budget(SubagentBudget {
+            soft_request_budget: Some(4),
+            hard_request_limit: Some(6),
+            emit_wrap_up_notice: true,
+            max_runtime_ms: Some(5_000),
+        });
+
+    let spec = BatchLaunchSpec::new(
+        vec![item_preserve_runtime, item_keep_tight_req],
+        WakePolicy::All,
+        2,
+    )
+    .unwrap();
+    let (report, _) = executor.execute(spec, CancelSignal::never()).await.unwrap();
+    assert_eq!(report.outcomes[0].status, BatchItemStatus::BudgetExceeded);
+    assert_eq!(
+        report.outcomes[0].budget.exceeded,
+        Some(BudgetExceededReason::WallClockExceeded {
+            elapsed_ms: 20,
+            limit_ms: 20,
+        })
+    );
+    assert_eq!(report.outcomes[1].status, BatchItemStatus::BudgetExceeded);
+    assert_eq!(
+        report.outcomes[1].budget.exceeded,
+        Some(BudgetExceededReason::RequestLimitExceeded { used: 3, limit: 2 })
+    );
+}
+
+struct PanickingWorkPoolRunner;
+
+#[async_trait]
+impl WorkPoolRunner for PanickingWorkPoolRunner {
+    async fn run_item(
+        &self,
+        worker_id: &str,
+        _turn_index: u64,
+        item_id: &WorkPoolItemId,
+        _task: &WorkPoolTask,
+        _cancel: CancelSignal,
+    ) -> Result<WorkPoolTurnOutput, StructuredError> {
+        assert!(
+            !item_id.as_str().ends_with("#1"),
+            "simulated worker panic on item #1"
+        );
+        Ok(WorkPoolTurnOutput {
+            text: format!("{worker_id} completed {item_id}"),
+            output: Some(json!({ "ok": true })),
+        })
+    }
+}
+
+#[tokio::test]
+async fn workpool_recovers_from_panicking_runner_without_deadlocking_drain() {
+    let config = WorkPoolConfig::new("panic-pool", 1).unwrap();
+    let pool = WorkPool::new(
+        config,
+        Arc::new(PanickingWorkPoolRunner),
+        Arc::new(FixedClock::new(0)),
+    )
+    .unwrap();
+    pool.push(vec![
+        WorkPoolTask::new("item-1".parse().unwrap()),
+        WorkPoolTask::new("item-2".parse().unwrap()),
+        WorkPoolTask::new("item-3".parse().unwrap()),
+    ])
+    .unwrap();
+
+    let report = tokio::time::timeout(Duration::from_secs(5), pool.drain())
+        .await
+        .expect("workpool drain must not deadlock after worker panic");
+    assert_eq!(report.counts.failed, 1);
+    assert_eq!(report.counts.completed, 2);
+    assert_eq!(report.counts.running, 0);
+    assert_eq!(report.counts.queued, 0);
+    assert_eq!(report.results[0].status, WorkPoolItemStatus::Failed);
+    assert!(
+        report.results[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("panicked")
+    );
+}
+
+struct PanickingBatchRunner;
+
+#[async_trait]
+impl BatchTaskRunner for PanickingBatchRunner {
+    async fn run_task(
+        &self,
+        request: BatchTaskExecutionRequest,
+        _cancel: CancelSignal,
+    ) -> Result<BatchTaskTurnOutput, StructuredError> {
+        assert!(request.index != 0, "simulated batch runner panic");
+        Ok(BatchTaskTurnOutput {
+            text: "ok".to_owned(),
+            output: Some(json!({ "ok": true })),
+        })
+    }
+}
+
+#[tokio::test]
+async fn batch_fanout_classifies_panicking_task_as_failed_and_preserves_member_name() {
+    let executor = BatchExecutor::new(Arc::new(PanickingBatchRunner), Arc::new(FixedClock::new(0)));
+    let spec = BatchLaunchSpec::new(
+        vec![
+            BatchTaskSpec::prompt("boom".parse().unwrap()).with_name("panicker".parse().unwrap()),
+            BatchTaskSpec::prompt("ok".parse().unwrap()).with_name("survivor".parse().unwrap()),
+        ],
+        WakePolicy::Each,
+        2,
+    )
+    .unwrap();
+
+    let (report, events) = executor.execute(spec, CancelSignal::never()).await.unwrap();
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.cancelled, 0);
+    assert_eq!(report.completed, 1);
+    assert_eq!(report.outcomes[0].status, BatchItemStatus::Failed);
+    assert_eq!(
+        report.outcomes[0]
+            .name
+            .as_ref()
+            .map(oms_mesh::address::MemberId::as_str),
+        Some("panicker")
+    );
+    assert_eq!(report.outcomes[1].status, BatchItemStatus::Completed);
+    // Two ItemCompleted events + final BatchCompleted event.
+    assert_eq!(events.len(), 3);
+}
+
+struct PendingStepRunner;
+
+#[async_trait]
+impl StepRunner for PendingStepRunner {
+    async fn run_step(
+        &self,
+        _request: StepExecutionRequest,
+        _cancel: CancelSignal,
+    ) -> Result<StepTurnOutput, StructuredError> {
+        std::future::pending::<Result<StepTurnOutput, StructuredError>>().await
+    }
+}
+
+#[tokio::test]
+async fn step_pipeline_rejects_invalid_resume_progress_and_records_wall_clock_timeout_snapshot() {
+    let clock = Arc::new(FixedClock::new(0));
+    let executor = StepPipelineExecutor::new(Arc::new(PendingStepRunner), clock);
+    let spec = StepPipelineSpec::new(
+        vec![
+            StepSpec::new("step one".parse().unwrap()),
+            StepSpec::new("step two".parse().unwrap()),
+        ],
+        SubagentBudget::with_limits(None, Some(20)),
+    )
+    .unwrap();
+
+    // Out-of-range completed_steps must fail closed instead of clamping.
+    let bad_count = StepProgress {
+        prompts: vec!["step one".to_owned(), "step two".to_owned()],
+        completed_steps: 3,
+    };
+    assert!(matches!(
+        executor
+            .execute(&spec, Some(&bad_count), None, CancelSignal::never())
+            .await,
+        Err(StructuredError::Invalid { .. })
+    ));
+
+    // Mismatched prompts must fail closed.
+    let bad_prompts = StepProgress {
+        prompts: vec!["different".to_owned(), "step two".to_owned()],
+        completed_steps: 1,
+    };
+    assert!(matches!(
+        executor
+            .execute(&spec, Some(&bad_prompts), None, CancelSignal::never())
+            .await,
+        Err(StructuredError::Invalid {
+            field: "resume_from.prompts",
+            ..
+        })
+    ));
+
+    // Wall-clock timeout populates BudgetSnapshot.exceeded even under FixedClock.
+    let timed_out = executor
+        .execute(&spec, None, None, CancelSignal::never())
+        .await
+        .unwrap();
+    assert_eq!(timed_out.status, StepStatus::BudgetExceeded);
+    assert_eq!(
+        timed_out.budget.exceeded,
+        Some(BudgetExceededReason::WallClockExceeded {
+            elapsed_ms: 20,
+            limit_ms: 20,
+        })
+    );
+    assert!(timed_out.budget.elapsed_ms >= 20);
 }

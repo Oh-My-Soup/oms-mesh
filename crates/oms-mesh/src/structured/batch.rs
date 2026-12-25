@@ -13,10 +13,9 @@ use crate::{
     address::MemberId,
     profiles::AgentProfileName,
     structured::{
-        BudgetDecision, BudgetExceededReason, BudgetSnapshot, BudgetTracker, OutputSchemaMode,
-        OutputSchemaSpec, StepExecutionRequest, StepOutcome, StepPipelineExecutor,
-        StepPipelineSpec, StepRunner, StepStatus, StepTurnOutput, StructuredError, SubagentBudget,
-        sanitize_and_redact,
+        BudgetDecision, BudgetSnapshot, BudgetTracker, OutputSchemaMode, OutputSchemaSpec,
+        StepExecutionRequest, StepOutcome, StepPipelineExecutor, StepPipelineSpec, StepRunner,
+        StepStatus, StepTurnOutput, StructuredError, SubagentBudget, sanitize_and_redact,
     },
     text::Body,
 };
@@ -453,20 +452,35 @@ impl BatchExecutor {
             let cancel_sig = cancel.clone();
             let tx = result_tx.clone();
             let effective_wake = task.wake_override.unwrap_or(batch_wake);
+            let task_name = task.name.clone();
+            let task_budget = task.budget;
+            let panic_name = task.name.clone();
 
-            handles.push(tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
+                let mut guard = BatchTaskPanicGuard {
+                    index,
+                    name: panic_name,
+                    budget: task_budget,
+                    clock: Arc::clone(&clock),
+                    started_ms: clock.now_unix_ms(),
+                    wake: effective_wake,
+                    tx: tx.clone(),
+                    disarmed: false,
+                };
                 let outcome = match permit_sem.acquire_owned().await {
                     Ok(_permit) => {
                         run_single_batch_item(index, task, context, runner, clock, cancel_sig).await
                     }
                     Err(_) => cancelled_outcome(index, task.name, task.budget, &clock),
                 };
+                guard.disarmed = true;
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "receiver is owned by execute_with_wake_channel until all tasks finish"
                 )]
                 let _ = tx.send((effective_wake, outcome)).await;
-            }));
+            });
+            handles.push((task_name, task_budget, effective_wake, handle));
         }
         drop(result_tx);
 
@@ -486,22 +500,41 @@ impl BatchExecutor {
             }
         }
 
-        for handle in handles {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "all outcomes were already collected over result_rx"
-            )]
-            let _ = handle.await;
+        let mut fallback_meta = Vec::with_capacity(total);
+        for (idx, (task_name, task_budget, item_wake, handle)) in handles.into_iter().enumerate() {
+            let panicked = match handle.await {
+                Ok(()) => false,
+                Err(join_err) => join_err.is_panic(),
+            };
+            fallback_meta.push((idx, task_name, task_budget, item_wake, panicked));
         }
 
         let mut outcomes = Vec::with_capacity(total);
         let mut completed = 0_usize;
         let mut failed = 0_usize;
         let mut cancelled = 0_usize;
-        for (idx, maybe_outcome) in indexed.into_iter().enumerate() {
-            let outcome = maybe_outcome.unwrap_or_else(|| {
-                cancelled_outcome(idx, None, SubagentBudget::unlimited(), &self.clock)
-            });
+        for (maybe_outcome, (idx, task_name, task_budget, item_wake, panicked)) in
+            indexed.into_iter().zip(fallback_meta)
+        {
+            let outcome = if let Some(existing) = maybe_outcome {
+                existing
+            } else {
+                let synthesized = if panicked {
+                    panicked_outcome(idx, task_name, task_budget, &self.clock, 0)
+                } else {
+                    cancelled_outcome(idx, task_name, task_budget, &self.clock)
+                };
+                if item_wake == WakePolicy::Each {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "wake subscriber may have dropped while batch finishes"
+                    )]
+                    let _ = wake_tx
+                        .send(BatchWakeEvent::ItemCompleted(synthesized.clone()))
+                        .await;
+                }
+                synthesized
+            };
             match outcome.status {
                 BatchItemStatus::Completed => completed = completed.saturating_add(1),
                 BatchItemStatus::Cancelled => cancelled = cancelled.saturating_add(1),
@@ -563,13 +596,8 @@ async fn run_single_batch_item(
 
     match task.input {
         BatchTaskInput::Steps { mut pipeline } => {
-            // Intersect item-level budget onto the pipeline if item set tighter limits.
-            if task.budget.soft_request_budget.is_some()
-                || task.budget.hard_request_limit.is_some()
-                || task.budget.max_runtime_ms.is_some()
-            {
-                pipeline.budget = task.budget;
-            }
+            // Intersect item-level and pipeline-level budgets so limits only tighten.
+            pipeline.budget = pipeline.budget.intersect(task.budget);
             let adapter = Arc::new(BatchStepAdapter {
                 runner,
                 index,
@@ -688,10 +716,7 @@ async fn run_single_batch_item(
                 {
                     Ok(res) => res,
                     Err(_) => Err(StructuredError::BudgetExceeded {
-                        reason: BudgetExceededReason::WallClockExceeded {
-                            elapsed_ms: tracker.elapsed_ms().max(remaining_ms),
-                            limit_ms: task.budget.max_runtime_ms.unwrap_or(remaining_ms),
-                        },
+                        reason: tracker.record_wall_clock_timeout(),
                     }),
                 }
             } else {
@@ -758,17 +783,20 @@ async fn run_single_batch_item(
                     duration_ms,
                     budget: tracker.snapshot(),
                 },
-                Err(StructuredError::BudgetExceeded { reason }) => BatchItemOutcome {
-                    index,
-                    name: task.name,
-                    status: BatchItemStatus::BudgetExceeded,
-                    output: None,
-                    text: String::new(),
-                    error: Some(reason.to_string()),
-                    steps: Vec::new(),
-                    duration_ms,
-                    budget: tracker.snapshot(),
-                },
+                Err(StructuredError::BudgetExceeded { reason }) => {
+                    tracker.record_exceeded(reason.clone());
+                    BatchItemOutcome {
+                        index,
+                        name: task.name,
+                        status: BatchItemStatus::BudgetExceeded,
+                        output: None,
+                        text: String::new(),
+                        error: Some(reason.to_string()),
+                        steps: Vec::new(),
+                        duration_ms,
+                        budget: tracker.snapshot(),
+                    }
+                }
                 Err(error) => BatchItemOutcome {
                     index,
                     name: task.name,
@@ -782,6 +810,61 @@ async fn run_single_batch_item(
                 },
             }
         }
+    }
+}
+
+struct BatchTaskPanicGuard {
+    index: usize,
+    name: Option<MemberId>,
+    budget: SubagentBudget,
+    clock: Arc<dyn Clock>,
+    started_ms: u64,
+    wake: WakePolicy,
+    tx: mpsc::Sender<(WakePolicy, BatchItemOutcome)>,
+    disarmed: bool,
+}
+
+impl Drop for BatchTaskPanicGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let duration_ms = self.clock.now_unix_ms().saturating_sub(self.started_ms);
+        let outcome = panicked_outcome(
+            self.index,
+            self.name.take(),
+            self.budget,
+            &self.clock,
+            duration_ms,
+        );
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort panic delivery; channel has one slot per task"
+        )]
+        let _ = self.tx.try_send((self.wake, outcome));
+    }
+}
+
+fn panicked_outcome(
+    index: usize,
+    name: Option<MemberId>,
+    budget: SubagentBudget,
+    clock: &Arc<dyn Clock>,
+    duration_ms: u64,
+) -> BatchItemOutcome {
+    let now_ms = clock.now_unix_ms();
+    let snapshot = BudgetTracker::start(budget, Arc::clone(clock))
+        .map_or_else(|_| empty_budget_snapshot(now_ms), |tr| tr.snapshot());
+    BatchItemOutcome {
+        index,
+        name,
+        status: BatchItemStatus::Failed,
+        output: None,
+        text: String::new(),
+        error: Some("batch task panicked during execution".to_owned()),
+        steps: Vec::new(),
+        duration_ms,
+        budget: snapshot,
     }
 }
 

@@ -343,6 +343,8 @@ impl YieldTool {
         let mut guard = lock(&self.state);
         guard.workpool_items = items;
         guard.submitted_workpool_ids.clear();
+        guard.repair_failures = 0;
+        guard.empty_failures = 0;
         guard.terminated = false;
         Ok(())
     }

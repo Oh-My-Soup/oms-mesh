@@ -91,8 +91,10 @@ pub enum StructuredError {
     ExecutionFailed { reason: String },
 }
 
+use crate::text::Label;
+
 impl StructuredError {
-    pub(crate) fn invalid(field: &'static str, reason: impl Into<String>) -> Self {
+    fn invalid(field: &'static str, reason: impl Into<String>) -> Self {
         Self::Invalid {
             field,
             reason: reason.into(),
@@ -113,6 +115,15 @@ pub(crate) fn sanitize_and_redact(text: &str, max_bytes: usize) -> String {
     redacted.get(..end).unwrap_or_default().to_owned()
 }
 
+/// Sanitize and redact a [`Label`] metadata value while preserving its single-line byte bound
+/// (`CS-54`, `CS-56`, `R19`).
+pub(crate) fn sanitize_and_redact_label(label: &Label) -> Label {
+    let redacted = sanitize_and_redact(label.as_str(), Label::MAX_BYTES);
+    redacted
+        .parse::<Label>()
+        .unwrap_or_else(|_| Label::shortened(&redacted))
+}
+
 /// Redact common bearer/API key token formats from arbitrary text destined for snapshots or logs.
 fn redact_common_secrets(text: &str) -> String {
     const SECRET_PREFIXES: &[&str] = &[
@@ -128,37 +139,57 @@ fn redact_common_secrets(text: &str) -> String {
     ];
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
+    let mut prev_char: Option<char> = None;
     while !rest.is_empty() {
-        if let Some(after_bearer) = strip_ascii_prefix_ci(rest, "bearer ") {
-            out.push_str("Bearer <redacted>");
-            let token_len = after_bearer
-                .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';'))
-                .unwrap_or(after_bearer.len());
-            rest = after_bearer.get(token_len..).unwrap_or_default();
-            continue;
-        }
-        if let Some(prefix) = SECRET_PREFIXES
-            .iter()
-            .copied()
-            .find(|prefix| rest.starts_with(prefix))
-        {
-            let tail = rest.get(prefix.len()..).unwrap_or_default();
-            let token_len = tail
-                .find(|ch: char| {
-                    !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '='))
-                })
-                .unwrap_or(tail.len());
-            if token_len >= 8 {
-                out.push_str(prefix);
-                out.push_str("<redacted>");
-                rest = tail.get(token_len..).unwrap_or_default();
-                continue;
+        let at_boundary =
+            prev_char.is_none_or(|ch| !(ch.is_alphanumeric() || matches!(ch, '_' | '-')));
+        if at_boundary {
+            if let Some(after_bearer_word) = strip_ascii_prefix_ci(rest, "bearer") {
+                let ws_len = after_bearer_word
+                    .bytes()
+                    .take_while(|byte| matches!(byte, b' ' | b'\t'))
+                    .count();
+                if ws_len > 0 {
+                    let after_ws = after_bearer_word.get(ws_len..).unwrap_or_default();
+                    let token_len = after_ws
+                        .find(|ch: char| {
+                            ch.is_whitespace()
+                                || matches!(ch, '"' | '\'' | '`' | ',' | ';' | ')' | ']' | '}')
+                        })
+                        .unwrap_or(after_ws.len());
+                    if token_len > 0 {
+                        out.push_str("Bearer <redacted>");
+                        prev_char = Some('>');
+                        rest = after_ws.get(token_len..).unwrap_or_default();
+                        continue;
+                    }
+                }
+            }
+            if let Some(prefix) = SECRET_PREFIXES
+                .iter()
+                .copied()
+                .find(|prefix| rest.starts_with(prefix))
+            {
+                let tail = rest.get(prefix.len()..).unwrap_or_default();
+                let token_len = tail
+                    .find(|ch: char| {
+                        !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '='))
+                    })
+                    .unwrap_or(tail.len());
+                if token_len >= 8 {
+                    out.push_str(prefix);
+                    out.push_str("<redacted>");
+                    prev_char = Some('>');
+                    rest = tail.get(token_len..).unwrap_or_default();
+                    continue;
+                }
             }
         }
         let Some(ch) = rest.chars().next() else {
             break;
         };
         out.push(ch);
+        prev_char = Some(ch);
         rest = rest.get(ch.len_utf8()..).unwrap_or_default();
     }
     out
@@ -169,4 +200,48 @@ fn strip_ascii_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     head.eq_ignore_ascii_case(prefix)
         .then(|| text.get(prefix.len()..))
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_redaction_preserves_ordinary_identifiers_and_redacts_delimited_tokens_and_bearer_whitespace()
+     {
+        let benign = "task-12345678 disk-partition-01 flask-sqlalchemy cupbearer secret non-bearer tok my_sk-12345678";
+        assert_eq!(sanitize_and_redact(benign, 512), benign);
+
+        let multi_space = sanitize_and_redact("Authorization: Bearer  secret_value_123 done", 512);
+        assert_eq!(multi_space, "Authorization: Bearer <redacted> done");
+
+        let tab_sep = sanitize_and_redact("Authorization: Bearer\tsecret_value_456; next", 512);
+        assert_eq!(tab_sep, "Authorization: Bearer <redacted>; next");
+
+        let mixed_ws = sanitize_and_redact("bearer \t  jwt.payload.sig", 512);
+        assert_eq!(mixed_ws, "Bearer <redacted>");
+
+        let api_keys = sanitize_and_redact(
+            "key=sk-1234567890ab \"AKIAIOSFODNN7EXAMPLE\" ghp_abcdef123456",
+            512,
+        );
+        assert_eq!(
+            api_keys,
+            "key=sk-<redacted> \"AKIA<redacted>\" ghp_<redacted>"
+        );
+
+        // Idempotent under repeated redaction passes.
+        assert_eq!(sanitize_and_redact(&multi_space, 512), multi_space);
+        assert_eq!(sanitize_and_redact(&api_keys, 512), api_keys);
+
+        // Label metadata helper redacts secrets and strips bidi control overrides.
+        let dirty_label: Label = "\u{202E}check Bearer  tok_999 for task-12345678"
+            .parse()
+            .unwrap();
+        let clean_label = sanitize_and_redact_label(&dirty_label);
+        assert_eq!(
+            clean_label.as_str(),
+            "check Bearer <redacted> for task-12345678"
+        );
+    }
 }

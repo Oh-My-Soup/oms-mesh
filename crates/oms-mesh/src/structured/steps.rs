@@ -127,6 +127,50 @@ pub struct StepProgress {
     pub completed_steps: usize,
 }
 
+impl StepProgress {
+    /// Validate checkpoint bounds fail-closed (`CS-34`, `CS-37`).
+    pub fn validate(&self) -> Result<(), StructuredError> {
+        if self.prompts.is_empty() {
+            return Err(StructuredError::invalid(
+                "step_progress.prompts",
+                "step progress must contain at least one prompt",
+            ));
+        }
+        if self.prompts.len() > MAX_PIPELINE_STEPS {
+            return Err(StructuredError::LimitReached {
+                what: "step_progress.prompts",
+                limit: MAX_PIPELINE_STEPS,
+            });
+        }
+        if self.completed_steps > self.prompts.len() {
+            return Err(StructuredError::invalid(
+                "step_progress.completed_steps",
+                format!(
+                    "completed_steps ({}) exceeds total prompts ({})",
+                    self.completed_steps,
+                    self.prompts.len()
+                ),
+            ));
+        }
+        for prompt in &self.prompts {
+            if prompt.trim().is_empty() {
+                return Err(StructuredError::invalid(
+                    "step_progress.prompts",
+                    "step progress prompt must not be empty",
+                ));
+            }
+            if prompt.len() > MAX_STEP_TEXT_BYTES {
+                return Err(StructuredError::TooLarge {
+                    what: "step_progress prompt",
+                    size: prompt.len(),
+                    limit: MAX_STEP_TEXT_BYTES,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Terminal status of an individual step or an entire step pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -254,12 +298,32 @@ impl StepPipelineExecutor {
         let mut tracker = BudgetTracker::start(spec.budget, Arc::clone(&self.clock))?;
 
         let total_steps = spec.steps.len();
-        let start_index = resume_from.map_or(0, |prog| prog.completed_steps.min(total_steps));
         let prompts: Vec<String> = spec
             .steps
             .iter()
             .map(|step| step.prompt.as_str().to_owned())
             .collect();
+        let start_index = if let Some(progress) = resume_from {
+            progress.validate()?;
+            if progress.prompts != prompts {
+                return Err(StructuredError::invalid(
+                    "resume_from.prompts",
+                    "resume progress prompts do not match the step pipeline specification",
+                ));
+            }
+            if progress.completed_steps > total_steps {
+                return Err(StructuredError::invalid(
+                    "resume_from.completed_steps",
+                    format!(
+                        "completed_steps ({}) exceeds total pipeline steps ({total_steps})",
+                        progress.completed_steps
+                    ),
+                ));
+            }
+            progress.completed_steps
+        } else {
+            0
+        };
 
         let mut outcomes = Vec::with_capacity(total_steps);
         let mut reports = Vec::with_capacity(total_steps);
@@ -330,10 +394,7 @@ impl StepPipelineExecutor {
                 {
                     Ok(res) => res,
                     Err(_) => Err(StructuredError::BudgetExceeded {
-                        reason: crate::structured::BudgetExceededReason::WallClockExceeded {
-                            elapsed_ms: tracker.elapsed_ms().max(remaining_ms),
-                            limit_ms: spec.budget.max_runtime_ms.unwrap_or(remaining_ms),
-                        },
+                        reason: tracker.record_wall_clock_timeout(),
                     }),
                 }
             } else {
@@ -420,6 +481,7 @@ impl StepPipelineExecutor {
                     break;
                 }
                 Err(StructuredError::BudgetExceeded { reason }) => {
+                    tracker.record_exceeded(reason.clone());
                     pipeline_status = StepStatus::BudgetExceeded;
                     outcomes.push(StepOutcome {
                         step_index,

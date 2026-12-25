@@ -30,6 +30,13 @@ pub(super) fn execute_locked(
     state: &mut YieldToolState,
     invocation: &ToolInvocation,
 ) -> Result<ToolOutput, SdkError> {
+    if state.terminated {
+        return Err(SdkError::InvalidArgument(
+            "yield has already terminated for this turn; call reset_turn_state before submitting again"
+                .to_owned(),
+        ));
+    }
+
     let Some(args) = invocation.arguments_json.as_object() else {
         return Err(SdkError::InvalidArgument(
             "yield arguments must be a JSON object".to_owned(),
@@ -159,6 +166,7 @@ pub(super) fn execute_locked(
             validation,
             YieldTarget::Incremental { labels },
             false,
+            false,
             invocation.logical_call_id,
         ));
     }
@@ -176,6 +184,7 @@ pub(super) fn execute_locked(
             label: terminal_label,
         },
         true,
+        false,
         invocation.logical_call_id,
     ))
 }
@@ -385,6 +394,7 @@ fn finalize_incremental_sections(
         validation,
         YieldTarget::Terminal { label },
         true,
+        assembled.schema_overridden,
         logical_call_id,
     )
 }
@@ -395,6 +405,7 @@ fn settle_validated_yield(
     validation: Option<SchemaValidationResult>,
     target: YieldTarget,
     is_terminal: bool,
+    inherited_schema_overridden: bool,
     logical_call_id: LogicalCallId,
 ) -> ToolOutput {
     if let Some(failed) = validation.filter(|res| !res.is_valid()) {
@@ -414,7 +425,7 @@ fn settle_validated_yield(
         error: None,
         target: target.clone(),
         complete: is_terminal,
-        schema_overridden: false,
+        schema_overridden: inherited_schema_overridden,
         logical_call_id,
     };
     push_record(state, record);
@@ -440,7 +451,7 @@ fn settle_validated_yield(
             "data": data,
             "target": target,
             "complete": is_terminal,
-            "schema_overridden": false,
+            "schema_overridden": inherited_schema_overridden,
         }),
         is_error: false,
         artifacts: Vec::new(),
@@ -513,6 +524,61 @@ fn handle_validation_failure(
             )
         }
         OutputSchemaMode::Permissive => {
+            state.repair_failures = 0;
+            state.empty_failures = 0;
+            if let YieldTarget::WorkPoolItem { key, ref item_id } = target {
+                state.submitted_workpool_ids.insert(item_id.clone());
+                let remaining: Vec<usize> = state
+                    .workpool_items
+                    .iter()
+                    .filter(|candidate| !state.submitted_workpool_ids.contains(&candidate.id))
+                    .map(|candidate| candidate.index)
+                    .collect();
+                let complete = remaining.is_empty();
+                let record = YieldRecord {
+                    status: YieldStatus::Success,
+                    data: Some(data.clone()),
+                    error: None,
+                    target: target.clone(),
+                    complete,
+                    schema_overridden: true,
+                    logical_call_id,
+                };
+                push_record(state, record);
+                if complete {
+                    state.terminated = true;
+                }
+                let message = if complete {
+                    format!(
+                        "Item {key} accepted with permissive schema override after {attempts} validation failure(s). All workpool items are complete; ending this turn."
+                    )
+                } else {
+                    let rem_str = remaining
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "Item {key} accepted with permissive schema override after {attempts} validation failure(s). Remaining item(s): {rem_str}."
+                    )
+                };
+                return ToolOutput {
+                    content_blocks: vec![ContentBlock::Text { text: message }],
+                    details_json: json!({
+                        "status": YieldStatus::Success,
+                        "key": key,
+                        "item_id": item_id,
+                        "data": data,
+                        "target": target,
+                        "complete": complete,
+                        "schema_overridden": true,
+                        "issues": failed.issues,
+                    }),
+                    is_error: false,
+                    artifacts: Vec::new(),
+                };
+            }
+
             let record = YieldRecord {
                 status: YieldStatus::Success,
                 data: Some(data.clone()),

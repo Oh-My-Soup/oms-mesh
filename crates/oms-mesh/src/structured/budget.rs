@@ -103,6 +103,41 @@ impl SubagentBudget {
         let scaled = soft.saturating_mul(3);
         Some(scaled.div_ceil(2).min(MAX_SUBAGENT_REQUEST_BUDGET))
     }
+
+    /// Intersect two budgets so every effective request and runtime ceiling is tightened
+    /// (never widened or erased).
+    pub(super) fn intersect(self, other: Self) -> Self {
+        let max_runtime_ms = match (self.max_runtime_ms, other.max_runtime_ms) {
+            (Some(lhs), Some(rhs)) => Some(lhs.min(rhs)),
+            (Some(val), None) | (None, Some(val)) => Some(val),
+            (None, None) => None,
+        };
+        let hard_request_limit = match (
+            self.effective_hard_request_limit(),
+            other.effective_hard_request_limit(),
+        ) {
+            (Some(lhs), Some(rhs)) => Some(lhs.min(rhs)),
+            (Some(val), None) | (None, Some(val)) => Some(val),
+            (None, None) => None,
+        };
+        let raw_soft = match (self.soft_request_budget, other.soft_request_budget) {
+            (Some(lhs), Some(rhs)) => Some(lhs.min(rhs)),
+            (Some(val), None) | (None, Some(val)) => Some(val),
+            (None, None) => None,
+        };
+        let soft_request_budget = match (raw_soft, hard_request_limit) {
+            (Some(soft), Some(hard)) => Some(soft.min(hard)),
+            (soft, _) => soft,
+        };
+        let emit_wrap_up_notice = soft_request_budget.is_some()
+            && (self.emit_wrap_up_notice || other.emit_wrap_up_notice);
+        Self {
+            soft_request_budget,
+            hard_request_limit,
+            emit_wrap_up_notice,
+            max_runtime_ms,
+        }
+    }
 }
 
 /// Specific reason a subagent's budget was exceeded.
@@ -268,11 +303,41 @@ impl BudgetTracker {
         BudgetDecision::Allow
     }
 
+    /// Record an async wall-clock timeout expiration so subsequent runtime checks and snapshots
+    /// report [`BudgetExceededReason::WallClockExceeded`] even when an injected [`Clock`] has not
+    /// advanced past `max_runtime_ms`.
+    pub(super) fn record_wall_clock_timeout(&mut self) -> BudgetExceededReason {
+        if let Some(reason) = &self.exceeded {
+            return reason.clone();
+        }
+        let limit_ms = self.budget.max_runtime_ms.unwrap_or(0);
+        let elapsed_ms = self.elapsed_ms().max(limit_ms);
+        let reason = BudgetExceededReason::WallClockExceeded {
+            elapsed_ms,
+            limit_ms,
+        };
+        self.exceeded = Some(reason.clone());
+        reason
+    }
+
+    /// Record a [`BudgetExceededReason`] reported by an inner runner if none is recorded yet.
+    pub(super) fn record_exceeded(&mut self, reason: BudgetExceededReason) {
+        if self.exceeded.is_none() {
+            self.exceeded = Some(reason);
+        }
+    }
+
     /// Capture a serializable [`BudgetSnapshot`].
     pub fn snapshot(&self) -> BudgetSnapshot {
+        let elapsed_ms = match &self.exceeded {
+            Some(BudgetExceededReason::WallClockExceeded { elapsed_ms, .. }) => {
+                self.elapsed_ms().max(*elapsed_ms)
+            }
+            _ => self.elapsed_ms(),
+        };
         BudgetSnapshot {
             started_at_ms: self.started_at_ms,
-            elapsed_ms: self.elapsed_ms(),
+            elapsed_ms,
             requests_used: self.requests_used,
             soft_request_budget: self.budget.soft_request_budget,
             hard_request_limit: self.budget.effective_hard_request_limit(),
