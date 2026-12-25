@@ -1,6 +1,10 @@
 //! Subagent lifecycle manager: TTL idle parking, live-idle capping, cross-restart cold revival,
 //! and parent model/mode change isolation.
 
+mod support;
+#[cfg(test)]
+mod tests;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -11,6 +15,11 @@ use oms_sdk::Clock;
 use serde_json::Value;
 use tokio::sync::broadcast;
 
+use self::support::{
+    RevivalMode, checked_next_revision, ensure_mutable_active, in_flight_cold_revivals,
+    normalized_key, persist_manifest, sanitize_parent_change, select_live_idle_evictions,
+    validate_revival_candidate,
+};
 use crate::{
     address::MemberId,
     lifecycle::{
@@ -32,12 +41,12 @@ struct ManagedEntry {
     last_activity_ms: u64,
     /// Monotonic tie-breaker for ordering idle eviction deterministically.
     idle_order: u64,
-    /// Monotonic per-entry revision incremented on every state or metadata mutation so
-    /// asynchronous revivals detect concurrent mutations fail-closed.
+    /// Monotonic per-entry revision incremented with checked arithmetic on every state or
+    /// metadata mutation so asynchronous revivals detect concurrent mutations fail-closed.
     revision: u64,
 }
 
-struct ManagerState {
+pub(super) struct ManagerState {
     entries: BTreeMap<String, ManagedEntry>,
     reviving: BTreeSet<String>,
     idle_clock: u64,
@@ -130,12 +139,16 @@ impl SubagentLifecycleManager {
         let new_count = manifests
             .iter()
             .filter(|manifest| {
-                !guard
-                    .entries
-                    .contains_key(&normalized_key(&manifest.agent_id))
+                let key = normalized_key(&manifest.agent_id);
+                !guard.entries.contains_key(&key) && !guard.reviving.contains(&key)
             })
             .count();
-        if guard.entries.len().saturating_add(new_count) > self.config.max_managed_agents {
+        let reserved = guard
+            .entries
+            .len()
+            .saturating_add(in_flight_cold_revivals(&guard))
+            .saturating_add(new_count);
+        if reserved > self.config.max_managed_agents {
             return Err(LifecycleError::LimitReached {
                 what: "managed subagents",
                 limit: self.config.max_managed_agents,
@@ -144,10 +157,11 @@ impl SubagentLifecycleManager {
         let mut loaded = Vec::with_capacity(new_count);
         for mut manifest in manifests {
             let key = normalized_key(&manifest.agent_id);
-            if guard.entries.contains_key(&key) {
+            if guard.entries.contains_key(&key) || guard.reviving.contains(&key) {
                 continue;
             }
             manifest.sanitize_metadata();
+            manifest.validate()?;
             if manifest.state.is_active() {
                 manifest.state = SubagentLifecycleState::ParkedIdle;
                 manifest.parked_at_ms = Some(now_ms);
@@ -227,7 +241,11 @@ impl SubagentLifecycleManager {
                     return Err(LifecycleError::AlreadyExists(req.agent_id));
                 }
             }
-            if guard.entries.len() >= self.config.max_managed_agents {
+            let reserved = guard
+                .entries
+                .len()
+                .saturating_add(in_flight_cold_revivals(&guard));
+            if reserved >= self.config.max_managed_agents {
                 return Err(LifecycleError::LimitReached {
                     what: "managed subagents",
                     limit: self.config.max_managed_agents,
@@ -263,9 +281,10 @@ impl SubagentLifecycleManager {
             .get_mut(&key)
             .ok_or_else(|| LifecycleError::NotFound(agent_id.clone()))?;
         ensure_mutable_active(agent_id, &entry.manifest)?;
+        let next_revision = checked_next_revision(entry.revision, agent_id)?;
         entry.last_activity_ms = now_ms;
         entry.manifest.updated_at_ms = now_ms;
-        entry.revision = entry.revision.wrapping_add(1);
+        entry.revision = next_revision;
         Ok(())
     }
 
@@ -284,12 +303,13 @@ impl SubagentLifecycleManager {
             .get_mut(&key)
             .ok_or_else(|| LifecycleError::NotFound(agent_id.clone()))?;
         ensure_mutable_active(agent_id, &entry.manifest)?;
+        let next_revision = checked_next_revision(entry.revision, agent_id)?;
         let mut candidate = entry.manifest.clone();
         let record = candidate.push_transcript_record(now_ms, role, content);
         persist_manifest(self.store.as_ref(), &candidate)?;
         entry.manifest = candidate;
         entry.last_activity_ms = now_ms;
-        entry.revision = entry.revision.wrapping_add(1);
+        entry.revision = next_revision;
         Ok(record)
     }
 
@@ -308,6 +328,7 @@ impl SubagentLifecycleManager {
             .get_mut(&key)
             .ok_or_else(|| LifecycleError::NotFound(agent_id.clone()))?;
         ensure_mutable_active(agent_id, &entry.manifest)?;
+        let next_revision = checked_next_revision(entry.revision, agent_id)?;
         let mut candidate = entry.manifest.clone();
         if let Some(progress) = step_progress {
             candidate.step_progress = Some(progress);
@@ -316,10 +337,13 @@ impl SubagentLifecycleManager {
             candidate.budget_snapshot = Some(budget);
         }
         candidate.updated_at_ms = now_ms;
+        candidate.validate()?;
+        candidate.sanitize_metadata();
+        candidate.validate()?;
         persist_manifest(self.store.as_ref(), &candidate)?;
         entry.manifest = candidate.clone();
         entry.last_activity_ms = now_ms;
-        entry.revision = entry.revision.wrapping_add(1);
+        entry.revision = next_revision;
         Ok(candidate)
     }
 
@@ -333,7 +357,7 @@ impl SubagentLifecycleManager {
         let outcome: Result<(), LifecycleError> = (|| {
             let mut guard = lock(&self.state);
             let next_order = guard.idle_clock.saturating_add(1);
-            let (from, candidate) = {
+            let (from, candidate, next_revision) = {
                 let entry = guard
                     .entries
                     .get(&key)
@@ -346,10 +370,11 @@ impl SubagentLifecycleManager {
                         to: SubagentLifecycleState::Idle,
                     });
                 }
+                let next_rev = checked_next_revision(entry.revision, agent_id)?;
                 let mut candidate = entry.manifest.clone();
                 candidate.state = SubagentLifecycleState::Idle;
                 candidate.updated_at_ms = now_ms;
-                (from, candidate)
+                (from, candidate, next_rev)
             };
             persist_manifest(self.store.as_ref(), &candidate)?;
             guard.idle_clock = next_order;
@@ -357,7 +382,7 @@ impl SubagentLifecycleManager {
                 entry.manifest = candidate.clone();
                 entry.idle_since_ms = Some(now_ms);
                 entry.idle_order = next_order;
-                entry.revision = entry.revision.wrapping_add(1);
+                entry.revision = next_revision;
             }
             events_to_emit.push(LifecycleEvent::Transitioned {
                 agent_id: candidate.agent_id,
@@ -367,15 +392,20 @@ impl SubagentLifecycleManager {
 
             let victim_keys = select_live_idle_evictions(&guard, self.config.max_live_idle);
             for victim_key in victim_keys {
-                let Some((prev_state, evict_candidate)) =
-                    guard.entries.get(&victim_key).map(|entry| {
+                let Some((prev_state, evict_candidate, victim_next_rev)) = guard
+                    .entries
+                    .get(&victim_key)
+                    .map(|entry| -> Result<_, LifecycleError> {
+                        let next_rev =
+                            checked_next_revision(entry.revision, &entry.manifest.agent_id)?;
                         let prev = entry.manifest.state;
                         let mut next = entry.manifest.clone();
                         next.state = SubagentLifecycleState::ParkedIdle;
                         next.parked_at_ms = Some(now_ms);
                         next.updated_at_ms = now_ms;
-                        (prev, next)
+                        Ok((prev, next, next_rev))
                     })
+                    .transpose()?
                 else {
                     continue;
                 };
@@ -383,7 +413,7 @@ impl SubagentLifecycleManager {
                 if let Some(entry) = guard.entries.get_mut(&victim_key) {
                     entry.manifest = evict_candidate.clone();
                     entry.idle_since_ms = None;
-                    entry.revision = entry.revision.wrapping_add(1);
+                    entry.revision = victim_next_rev;
                 }
                 events_to_emit.push(LifecycleEvent::Transitioned {
                     agent_id: evict_candidate.agent_id.clone(),
@@ -420,6 +450,7 @@ impl SubagentLifecycleManager {
                     to: SubagentLifecycleState::Running,
                 });
             }
+            let next_revision = checked_next_revision(entry.revision, agent_id)?;
             let mut candidate = entry.manifest.clone();
             candidate.state = SubagentLifecycleState::Running;
             candidate.updated_at_ms = now_ms;
@@ -427,7 +458,7 @@ impl SubagentLifecycleManager {
             entry.manifest = candidate.clone();
             entry.idle_since_ms = None;
             entry.last_activity_ms = now_ms;
-            entry.revision = entry.revision.wrapping_add(1);
+            entry.revision = next_revision;
             (from, candidate)
         };
         self.emit(LifecycleEvent::Transitioned {
@@ -457,6 +488,7 @@ impl SubagentLifecycleManager {
                     to: SubagentLifecycleState::ParkedIdle,
                 });
             }
+            let next_revision = checked_next_revision(entry.revision, agent_id)?;
             let mut candidate = entry.manifest.clone();
             candidate.state = SubagentLifecycleState::ParkedIdle;
             candidate.parked_at_ms = Some(now_ms);
@@ -464,7 +496,7 @@ impl SubagentLifecycleManager {
             persist_manifest(self.store.as_ref(), &candidate)?;
             entry.manifest = candidate.clone();
             entry.idle_since_ms = None;
-            entry.revision = entry.revision.wrapping_add(1);
+            entry.revision = next_revision;
             (from, candidate)
         };
         self.emit(LifecycleEvent::Transitioned {
@@ -498,30 +530,40 @@ impl SubagentLifecycleManager {
                         let since = entry.idle_since_ms.unwrap_or(entry.last_activity_ms);
                         now_ms.saturating_sub(since) >= ttl
                     }
-                    SubagentLifecycleState::Running if park_running => {
-                        now_ms.saturating_sub(entry.last_activity_ms) >= ttl
+                    SubagentLifecycleState::Running => {
+                        park_running && now_ms.saturating_sub(entry.last_activity_ms) >= ttl
                     }
-                    _ => false,
+                    SubagentLifecycleState::ParkedIdle
+                    | SubagentLifecycleState::Revived
+                    | SubagentLifecycleState::Completed
+                    | SubagentLifecycleState::Killed => false,
                 })
                 .map(|(key, _)| key.clone())
                 .collect();
 
             for key in due_keys {
-                let Some((from, candidate)) = guard.entries.get(&key).map(|entry| {
-                    let prev = entry.manifest.state;
-                    let mut next = entry.manifest.clone();
-                    next.state = SubagentLifecycleState::ParkedIdle;
-                    next.parked_at_ms = Some(now_ms);
-                    next.updated_at_ms = now_ms;
-                    (prev, next)
-                }) else {
+                let Some((from, candidate, next_revision)) = guard
+                    .entries
+                    .get(&key)
+                    .map(|entry| -> Result<_, LifecycleError> {
+                        let next_rev =
+                            checked_next_revision(entry.revision, &entry.manifest.agent_id)?;
+                        let prev = entry.manifest.state;
+                        let mut next = entry.manifest.clone();
+                        next.state = SubagentLifecycleState::ParkedIdle;
+                        next.parked_at_ms = Some(now_ms);
+                        next.updated_at_ms = now_ms;
+                        Ok((prev, next, next_rev))
+                    })
+                    .transpose()?
+                else {
                     continue;
                 };
                 persist_manifest(self.store.as_ref(), &candidate)?;
                 if let Some(entry) = guard.entries.get_mut(&key) {
                     entry.manifest = candidate.clone();
                     entry.idle_since_ms = None;
-                    entry.revision = entry.revision.wrapping_add(1);
+                    entry.revision = next_revision;
                 }
                 committed.push((from, candidate));
             }
@@ -552,7 +594,8 @@ impl SubagentLifecycleManager {
         agent_id: &MemberId,
         reviver: &dyn ColdReviver,
     ) -> Result<RevivedSubagent, LifecycleError> {
-        self.revive_inner(agent_id, reviver, false).await
+        self.revive_inner(agent_id, reviver, RevivalMode::ParkedOnly)
+            .await
     }
 
     /// Explicitly clear the kill tombstone on a [`SubagentLifecycleState::Killed`] subagent and
@@ -562,14 +605,15 @@ impl SubagentLifecycleManager {
         agent_id: &MemberId,
         reviver: &dyn ColdReviver,
     ) -> Result<RevivedSubagent, LifecycleError> {
-        self.revive_inner(agent_id, reviver, true).await
+        self.revive_inner(agent_id, reviver, RevivalMode::KilledOnly)
+            .await
     }
 
     async fn revive_inner(
         &self,
         agent_id: &MemberId,
         reviver: &dyn ColdReviver,
-        allow_killed: bool,
+        mode: RevivalMode,
     ) -> Result<RevivedSubagent, LifecycleError> {
         let key = normalized_key(agent_id);
         let (candidate, expected_revision, loaded_from_disk, mut in_flight) = {
@@ -582,6 +626,8 @@ impl SubagentLifecycleManager {
             }
             let (candidate, expected_revision, loaded_from_disk) =
                 if let Some(entry) = guard.entries.get(&key) {
+                    validate_revival_candidate(agent_id, &entry.manifest, mode)?;
+                    checked_next_revision(entry.revision, agent_id)?;
                     (entry.manifest.clone(), Some(entry.revision), false)
                 } else {
                     let Some(store) = &self.store else {
@@ -590,14 +636,25 @@ impl SubagentLifecycleManager {
                     let Some(mut disk_manifest) = store.load(agent_id)? else {
                         return Err(LifecycleError::NotFound(agent_id.clone()));
                     };
-                    // A manifest left active by a previous crashed process is eligible for cold revival.
-                    if disk_manifest.state.is_active() {
+                    // A manifest left active by a previous crashed process is eligible for cold
+                    // revival under normal `revive()`, never under `reopen_killed()`.
+                    if mode == RevivalMode::ParkedOnly && disk_manifest.state.is_active() {
                         disk_manifest.state = SubagentLifecycleState::ParkedIdle;
+                    }
+                    validate_revival_candidate(agent_id, &disk_manifest, mode)?;
+                    let reserved = guard
+                        .entries
+                        .len()
+                        .saturating_add(in_flight_cold_revivals(&guard));
+                    if reserved >= self.config.max_managed_agents {
+                        return Err(LifecycleError::LimitReached {
+                            what: "managed subagents",
+                            limit: self.config.max_managed_agents,
+                        });
                     }
                     (disk_manifest, None, true)
                 };
 
-            validate_revival_candidate(agent_id, &candidate, allow_killed)?;
             guard.reviving.insert(key.clone());
             let in_flight = ReviveInFlightGuard {
                 state: Arc::clone(&self.state),
@@ -620,23 +677,23 @@ impl SubagentLifecycleManager {
                     .entries
                     .get(&key)
                     .ok_or_else(|| LifecycleError::NotFound(agent_id.clone()))?;
-                validate_revival_candidate(agent_id, &entry.manifest, allow_killed)?;
+                validate_revival_candidate(agent_id, &entry.manifest, mode)?;
                 if entry.revision != expected_rev {
                     return Err(LifecycleError::ReviveFailed {
                         agent_id: agent_id.clone(),
                         reason: "subagent state changed concurrently during revival".to_owned(),
                     });
                 }
-                entry.revision.wrapping_add(1)
+                checked_next_revision(entry.revision, agent_id)?
             } else if let Some(entry) = guard.entries.get(&key) {
-                validate_revival_candidate(agent_id, &entry.manifest, allow_killed)?;
+                validate_revival_candidate(agent_id, &entry.manifest, mode)?;
                 if entry.manifest != candidate {
                     return Err(LifecycleError::ReviveFailed {
                         agent_id: agent_id.clone(),
                         reason: "subagent manifest changed concurrently during revival".to_owned(),
                     });
                 }
-                entry.revision.wrapping_add(1)
+                checked_next_revision(entry.revision, agent_id)?
             } else {
                 let Some(store) = &self.store else {
                     return Err(LifecycleError::NotFound(agent_id.clone()));
@@ -644,10 +701,10 @@ impl SubagentLifecycleManager {
                 let Some(mut disk_live) = store.load(agent_id)? else {
                     return Err(LifecycleError::NotFound(agent_id.clone()));
                 };
-                if disk_live.state.is_active() {
+                if mode == RevivalMode::ParkedOnly && disk_live.state.is_active() {
                     disk_live.state = SubagentLifecycleState::ParkedIdle;
                 }
-                validate_revival_candidate(agent_id, &disk_live, allow_killed)?;
+                validate_revival_candidate(agent_id, &disk_live, mode)?;
                 if disk_live != candidate {
                     return Err(LifecycleError::ReviveFailed {
                         agent_id: agent_id.clone(),
@@ -730,6 +787,7 @@ impl SubagentLifecycleManager {
                     to: SubagentLifecycleState::Completed,
                 });
             }
+            let next_revision = checked_next_revision(entry.revision, agent_id)?;
             let mut candidate = entry.manifest.clone();
             candidate.state = SubagentLifecycleState::Completed;
             candidate.updated_at_ms = now_ms;
@@ -737,7 +795,7 @@ impl SubagentLifecycleManager {
             persist_manifest(self.store.as_ref(), &candidate)?;
             entry.manifest = candidate.clone();
             entry.idle_since_ms = None;
-            entry.revision = entry.revision.wrapping_add(1);
+            entry.revision = next_revision;
             (from, candidate)
         };
         self.emit(LifecycleEvent::Transitioned {
@@ -770,6 +828,7 @@ impl SubagentLifecycleManager {
                     to: SubagentLifecycleState::Killed,
                 });
             }
+            let next_revision = checked_next_revision(entry.revision, agent_id)?;
             let mut candidate = entry.manifest.clone();
             candidate.state = SubagentLifecycleState::Killed;
             candidate.tombstoned = true;
@@ -780,7 +839,7 @@ impl SubagentLifecycleManager {
             persist_manifest(self.store.as_ref(), &candidate)?;
             entry.manifest = candidate.clone();
             entry.idle_since_ms = None;
-            entry.revision = entry.revision.wrapping_add(1);
+            entry.revision = next_revision;
             (from, candidate)
         };
         self.emit(LifecycleEvent::Transitioned {
@@ -867,96 +926,4 @@ impl SubagentLifecycleManager {
             let _ = self.events.send(event);
         }
     }
-}
-
-fn normalized_key(id: &MemberId) -> String {
-    id.as_str().to_ascii_lowercase()
-}
-
-fn persist_manifest(
-    store: Option<&SubagentManifestStore>,
-    manifest: &SubagentManifest,
-) -> Result<(), LifecycleError> {
-    manifest.validate()?;
-    if let Some(store) = store {
-        store.save(manifest)?;
-    }
-    Ok(())
-}
-
-fn ensure_mutable_active(
-    agent_id: &MemberId,
-    manifest: &SubagentManifest,
-) -> Result<(), LifecycleError> {
-    if manifest.tombstoned || manifest.state == SubagentLifecycleState::Killed {
-        return Err(LifecycleError::Tombstoned(agent_id.clone()));
-    }
-    if !manifest.state.is_active() {
-        return Err(LifecycleError::InvalidTransition {
-            agent_id: agent_id.clone(),
-            from: manifest.state,
-            to: SubagentLifecycleState::Running,
-        });
-    }
-    Ok(())
-}
-
-fn validate_revival_candidate(
-    agent_id: &MemberId,
-    manifest: &SubagentManifest,
-    allow_killed: bool,
-) -> Result<(), LifecycleError> {
-    if !manifest
-        .state
-        .can_transition_to(SubagentLifecycleState::Revived)
-    {
-        return Err(LifecycleError::InvalidTransition {
-            agent_id: agent_id.clone(),
-            from: manifest.state,
-            to: SubagentLifecycleState::Revived,
-        });
-    }
-    if (manifest.tombstoned || manifest.state == SubagentLifecycleState::Killed) && !allow_killed {
-        return Err(LifecycleError::Tombstoned(agent_id.clone()));
-    }
-    Ok(())
-}
-
-fn sanitize_parent_change(change: ParentSessionChange) -> ParentSessionChange {
-    match change {
-        ParentSessionChange::ModelChanged { previous, current } => {
-            ParentSessionChange::ModelChanged {
-                previous: previous.as_ref().map(sanitize_and_redact_label),
-                current: sanitize_and_redact_label(&current),
-            }
-        }
-        ParentSessionChange::ModeChanged { previous, current } => {
-            ParentSessionChange::ModeChanged {
-                previous: sanitize_and_redact_label(&previous),
-                current: sanitize_and_redact_label(&current),
-            }
-        }
-    }
-}
-
-fn select_live_idle_evictions(guard: &ManagerState, max_live_idle: usize) -> Vec<String> {
-    if max_live_idle == 0 {
-        return Vec::new();
-    }
-    let mut idle_keys: Vec<(u64, String)> = guard
-        .entries
-        .iter()
-        .filter(|(_, entry)| entry.manifest.state == SubagentLifecycleState::Idle)
-        .map(|(key, entry)| (entry.idle_order, key.clone()))
-        .collect();
-    if idle_keys.len() <= max_live_idle {
-        return Vec::new();
-    }
-    idle_keys.sort_by_key(|(order, _)| *order);
-    let excess = idle_keys.len().saturating_sub(max_live_idle);
-    idle_keys
-        .into_iter()
-        .take(excess)
-        .map(|(_, key)| key)
-        .collect()
 }

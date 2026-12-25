@@ -206,6 +206,10 @@ pub enum LifecycleError {
     #[error("limit reached for {what}: at most {limit} allowed")]
     LimitReached { what: &'static str, limit: usize },
 
+    /// Monotonic revision counter overflowed (`CS-36`).
+    #[error("revision counter overflowed for subagent `{0}`")]
+    RevisionOverflow(MemberId),
+
     /// Manifest store path failed symlink or confinement checks.
     #[error("unsafe manifest path `{}`: {reason}", path.display())]
     UnsafePath { path: PathBuf, reason: String },

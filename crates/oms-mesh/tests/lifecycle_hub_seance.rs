@@ -13,13 +13,15 @@ use oms_mesh::{
     address::MemberId,
     hub::{
         AgentHubView, HubCommand, HubError, HubEvent, HubFilter, MAX_CLOSED_SEANCES,
-        MAX_SEANCE_EXCHANGES, SeanceCommand, SeanceManager, TangentCommand, TangentManager,
-        TangentOpenRequest, TangentStatus, TranscriptRole,
+        MAX_CLOSED_TANGENTS, MAX_SEANCE_EXCHANGES, MAX_TANGENTS, SeanceCommand, SeanceId,
+        SeanceManager, TangentCommand, TangentId, TangentManager, TangentOpenRequest,
+        TangentStatus, TranscriptRole,
     },
     lifecycle::{
         ColdReviver, LifecycleConfig, LifecycleError, MAX_PERSISTED_MANIFESTS, ManifestColdReviver,
-        ParentSessionChange, RegisterSubagentRequest, RevivedSessionContext,
-        SubagentLifecycleManager, SubagentLifecycleState, SubagentManifest, SubagentManifestStore,
+        ParentSessionChange, PersistedTranscriptRecord, RegisterSubagentRequest,
+        RevivedSessionContext, SubagentLifecycleManager, SubagentLifecycleState, SubagentManifest,
+        SubagentManifestStore,
     },
     profiles::AgentProfileName,
     structured::StepProgress,
@@ -1266,5 +1268,437 @@ fn seance_bounds_closed_sessions_and_tangent_abandon_rejects_concluded_tangents(
     assert!(matches!(
         tangents.abandon(&second.id),
         Err(HubError::Closed { .. })
+    ));
+}
+
+#[test]
+fn seance_and_tangent_ids_reject_invalid_json_deserialization_and_roundtrip_valid_ids() {
+    let valid_seance: SeanceId = serde_json::from_str("\"seance-42_ok\"").unwrap();
+    assert_eq!(valid_seance.as_str(), "seance-42_ok");
+    assert_eq!(
+        serde_json::to_string(&valid_seance).unwrap(),
+        "\"seance-42_ok\""
+    );
+
+    let valid_tangent: TangentId = serde_json::from_str("\"tan-7_ok\"").unwrap();
+    assert_eq!(valid_tangent.as_str(), "tan-7_ok");
+    assert_eq!(
+        serde_json::to_string(&valid_tangent).unwrap(),
+        "\"tan-7_ok\""
+    );
+
+    let max_len = "a".repeat(64);
+    assert!(serde_json::from_str::<SeanceId>(&serde_json::to_string(&max_len).unwrap()).is_ok());
+    assert!(serde_json::from_str::<TangentId>(&serde_json::to_string(&max_len).unwrap()).is_ok());
+
+    let oversized = "a".repeat(65);
+    let invalid_ids = [
+        "",
+        "   ",
+        " seance-1",
+        "seance-1 ",
+        "seance 1",
+        "seance-1\n",
+        "seance-1\t",
+        "seance\u{0000}1",
+        "\u{001b}[31mseance-1",
+        "seance/1",
+        &oversized,
+    ];
+    for raw in invalid_ids {
+        let json_raw = serde_json::to_string(raw).unwrap();
+        assert!(
+            serde_json::from_str::<SeanceId>(&json_raw).is_err(),
+            "expected SeanceId deserialization to reject {raw:?}"
+        );
+        assert!(
+            serde_json::from_str::<TangentId>(&json_raw).is_err(),
+            "expected TangentId deserialization to reject {raw:?}"
+        );
+    }
+}
+
+#[test]
+fn manifest_persistence_redacts_step_progress_and_transcript_tail_and_guards_delete_dir() {
+    let dir = TempDir::new().unwrap();
+    let manifest_dir = dir.path().join("manifests");
+    let clock = Arc::new(FixedClock::new(10_000));
+    let manager = SubagentLifecycleManager::new(
+        LifecycleConfig {
+            manifest_dir: Some(manifest_dir.clone()),
+            ..LifecycleConfig::default()
+        },
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    )
+    .unwrap();
+    let store = manager.manifest_store().unwrap();
+
+    let id: MemberId = "progress-redact".parse().unwrap();
+    manager
+        .register_running(register_req("progress-redact", "smol"))
+        .unwrap();
+
+    // update_progress must redact secrets and strip bidi/control characters in memory and on disk.
+    let updated = manager
+        .update_progress(
+            &id,
+            Some(StepProgress {
+                prompts: vec![
+                    "\u{202E}inspect Bearer  secret_step_token_123 for task-12345678".to_owned(),
+                    "verify key sk-abcdefghijklmnop".to_owned(),
+                ],
+                completed_steps: 1,
+            }),
+            None,
+        )
+        .unwrap();
+    let prompts = &updated.step_progress.as_ref().unwrap().prompts;
+    assert!(!prompts[0].contains("secret_step_token_123"), "{prompts:?}");
+    assert!(!prompts[0].contains('\u{202E}'), "{prompts:?}");
+    assert!(prompts[0].contains("task-12345678"), "{prompts:?}");
+    assert!(!prompts[1].contains("abcdefghijklmnop"), "{prompts:?}");
+
+    // Control-only step prompt fails closed after sanitization rather than persisting empty prompt.
+    assert!(matches!(
+        manager.update_progress(
+            &id,
+            Some(StepProgress {
+                prompts: vec!["\u{1b}[31m\u{202E}".to_owned()],
+                completed_steps: 0,
+            }),
+            None,
+        ),
+        Err(LifecycleError::Invalid { .. })
+    ));
+
+    // Direct store.save() with caller-supplied unredacted transcript_tail and step_progress redacts
+    // every field before persisting and on load/list_all.
+    let mut direct_manifest = manager.get(&id).unwrap();
+    direct_manifest.step_progress = Some(StepProgress {
+        prompts: vec!["direct Bearer  direct_step_secret_777".to_owned()],
+        completed_steps: 0,
+    });
+    direct_manifest
+        .transcript_tail
+        .push(PersistedTranscriptRecord {
+            seq: 1,
+            timestamp_ms: 10_001,
+            role: "Bearer role_secret_888".to_owned(),
+            content: "Authorization: Bearer  direct_tail_secret_999 and ghp_secret12345678"
+                .to_owned(),
+        });
+    store.save(&direct_manifest).unwrap();
+
+    for entry in std::fs::read_dir(&manifest_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".manifest.json"))
+        {
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert!(!raw.contains("secret_step_token_123"), "{raw}");
+            assert!(!raw.contains("direct_step_secret_777"), "{raw}");
+            assert!(!raw.contains("role_secret_888"), "{raw}");
+            assert!(!raw.contains("direct_tail_secret_999"), "{raw}");
+            assert!(!raw.contains("secret12345678"), "{raw}");
+        }
+    }
+
+    let loaded = store.load(&id).unwrap().unwrap();
+    assert!(!loaded.step_progress.as_ref().unwrap().prompts[0].contains("direct_step_secret_777"));
+    assert!(!loaded.transcript_tail[0].role.contains("role_secret_888"));
+    assert!(
+        !loaded.transcript_tail[0]
+            .content
+            .contains("direct_tail_secret_999")
+    );
+    assert!(!loaded.transcript_tail[0].content.contains("secret12345678"));
+
+    // On Unix, delete() enforces private owner-only directory checks identically to open/save/load.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::set_permissions(&manifest_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            store.delete(&id),
+            Err(LifecycleError::UnsafePath { .. })
+        ));
+        std::fs::set_permissions(&manifest_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    store.delete(&id).unwrap();
+    assert!(store.load(&id).unwrap().is_none());
+}
+
+struct CountingReviver {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl ColdReviver for CountingReviver {
+    async fn revive(
+        &self,
+        manifest: &SubagentManifest,
+    ) -> Result<RevivedSessionContext, LifecycleError> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        Ok(RevivedSessionContext {
+            model: manifest.model.clone(),
+            restored_transcript_entries: manifest.transcript_tail.len(),
+            note: "counted revival".to_owned(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_cold_disk_revival_checks_capacity_before_invoking_reviver() {
+    let dir = TempDir::new().unwrap();
+    let manifest_dir = dir.path().join("manifests");
+    let clock = Arc::new(FixedClock::new(1_000));
+
+    let cold_a: MemberId = "cold-alpha".parse().unwrap();
+    let cold_b: MemberId = "cold-beta".parse().unwrap();
+    let occupant: MemberId = "live-occupant".parse().unwrap();
+
+    // Persist two parked agents to disk, then drop the initial manager.
+    {
+        let initial = SubagentLifecycleManager::new(
+            LifecycleConfig {
+                max_managed_agents: 2,
+                manifest_dir: Some(manifest_dir.clone()),
+                ..LifecycleConfig::default()
+            },
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .unwrap();
+        initial
+            .register_running(register_req("cold-alpha", "smol"))
+            .unwrap();
+        initial
+            .register_running(register_req("cold-beta", "smol"))
+            .unwrap();
+        initial.park_idle(&cold_a).unwrap();
+        initial.park_idle(&cold_b).unwrap();
+    }
+
+    // Restart with max_managed_agents = 1 and occupy the sole slot.
+    let bounded = SubagentLifecycleManager::new(
+        LifecycleConfig {
+            max_managed_agents: 1,
+            manifest_dir: Some(manifest_dir.clone()),
+            ..LifecycleConfig::default()
+        },
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    )
+    .unwrap();
+    bounded
+        .register_running(register_req("live-occupant", "smol"))
+        .unwrap();
+
+    let cold_calls = Arc::new(AtomicUsize::new(0));
+    let counting = CountingReviver {
+        calls: Arc::clone(&cold_calls),
+    };
+    assert!(matches!(
+        bounded.revive(&cold_a, &counting).await,
+        Err(LifecycleError::LimitReached { limit: 1, .. })
+    ));
+    assert_eq!(
+        cold_calls.load(Ordering::Acquire),
+        0,
+        "reviver must not be invoked when cold revival exceeds max_managed_agents"
+    );
+
+    // Warm in-memory revival at capacity (1/1) still succeeds because it updates in place.
+    bounded.park_idle(&occupant).unwrap();
+    let warm = bounded.revive(&occupant, &counting).await.unwrap();
+    assert!(!warm.loaded_from_disk);
+    assert_eq!(cold_calls.load(Ordering::Acquire), 1);
+
+    // Concurrent cold disk revivals reserve capacity before invoking a second reviver.
+    let empty_bounded = SubagentLifecycleManager::new(
+        LifecycleConfig {
+            max_managed_agents: 1,
+            manifest_dir: Some(manifest_dir),
+            ..LifecycleConfig::default()
+        },
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    )
+    .unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let blocking = Arc::new(BlockingReviver {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let first_task = tokio::spawn({
+        let mgr = empty_bounded.clone();
+        let id = cold_a.clone();
+        let rev = Arc::clone(&blocking);
+        async move { mgr.revive(&id, rev.as_ref()).await }
+    });
+    entered.notified().await;
+
+    let second_calls = Arc::new(AtomicUsize::new(0));
+    let second_reviver = CountingReviver {
+        calls: Arc::clone(&second_calls),
+    };
+    assert!(matches!(
+        empty_bounded.revive(&cold_b, &second_reviver).await,
+        Err(LifecycleError::LimitReached { limit: 1, .. })
+    ));
+    assert_eq!(second_calls.load(Ordering::Acquire), 0);
+    assert!(matches!(
+        empty_bounded.register_running(register_req("late-comer", "smol")),
+        Err(LifecycleError::LimitReached { limit: 1, .. })
+    ));
+
+    release.notify_waiters();
+    let revived = first_task.await.unwrap().unwrap();
+    assert!(revived.loaded_from_disk);
+    assert_eq!(revived.manifest.agent_id, cold_a);
+}
+
+#[tokio::test]
+async fn lifecycle_reopen_killed_rejects_parked_and_active_agents() {
+    let dir = TempDir::new().unwrap();
+    let manifest_dir = dir.path().join("manifests");
+    let clock = Arc::new(FixedClock::new(2_000));
+    let config = LifecycleConfig {
+        manifest_dir: Some(manifest_dir),
+        ..LifecycleConfig::default()
+    };
+
+    let parked_id: MemberId = "parked-only".parse().unwrap();
+    let running_id: MemberId = "crashed-active".parse().unwrap();
+    let killed_id: MemberId = "truly-killed".parse().unwrap();
+    let manager =
+        SubagentLifecycleManager::new(config.clone(), Arc::clone(&clock) as Arc<dyn Clock>)
+            .unwrap();
+    manager
+        .register_running(register_req("parked-only", "smol"))
+        .unwrap();
+    manager
+        .register_running(register_req("crashed-active", "smol"))
+        .unwrap();
+    manager
+        .register_running(register_req("truly-killed", "smol"))
+        .unwrap();
+    manager.park_idle(&parked_id).unwrap();
+    manager
+        .kill(&killed_id, &"operator stop".parse().unwrap())
+        .unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let reviver = CountingReviver {
+        calls: Arc::clone(&calls),
+    };
+
+    // In-memory ParkedIdle and Running agents must be rejected by reopen_killed().
+    assert!(matches!(
+        manager.reopen_killed(&parked_id, &reviver).await,
+        Err(LifecycleError::InvalidTransition {
+            from: SubagentLifecycleState::ParkedIdle,
+            to: SubagentLifecycleState::Revived,
+            ..
+        })
+    ));
+    assert!(matches!(
+        manager.reopen_killed(&running_id, &reviver).await,
+        Err(LifecycleError::InvalidTransition {
+            from: SubagentLifecycleState::Running,
+            to: SubagentLifecycleState::Revived,
+            ..
+        })
+    ));
+    assert_eq!(calls.load(Ordering::Acquire), 0);
+
+    // Cold disk ParkedIdle and crashed-active agents must also be rejected by reopen_killed().
+    let restarted =
+        SubagentLifecycleManager::new(config, Arc::clone(&clock) as Arc<dyn Clock>).unwrap();
+    assert!(matches!(
+        restarted.reopen_killed(&parked_id, &reviver).await,
+        Err(LifecycleError::InvalidTransition {
+            from: SubagentLifecycleState::ParkedIdle,
+            to: SubagentLifecycleState::Revived,
+            ..
+        })
+    ));
+    assert!(matches!(
+        restarted.reopen_killed(&running_id, &reviver).await,
+        Err(LifecycleError::InvalidTransition {
+            from: SubagentLifecycleState::Running,
+            to: SubagentLifecycleState::Revived,
+            ..
+        })
+    ));
+    assert_eq!(calls.load(Ordering::Acquire), 0);
+
+    // Killed agent reopens cleanly and invokes reviver once.
+    let reopened = restarted.reopen_killed(&killed_id, &reviver).await.unwrap();
+    assert_eq!(reopened.manifest.state, SubagentLifecycleState::Revived);
+    assert!(!reopened.manifest.tombstoned);
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn tangent_manager_evicts_oldest_closed_tangents_and_enforces_active_cap() {
+    let clock = Arc::new(FixedClock::new(1_000));
+    let tangents = TangentManager::new(Arc::clone(&clock) as Arc<dyn Clock>);
+
+    let open_req = |idx: usize| TangentOpenRequest {
+        parent_session_id: SessionId::new(1),
+        parent_branch_id: BranchId::new(1),
+        anchor_turn_id: None,
+        topic: format!("topic {idx}").parse().unwrap(),
+        initial_prompt: None,
+    };
+
+    // Repeatedly opening and concluding/abandoning beyond MAX_TANGENTS + MAX_CLOSED_TANGENTS
+    // never exhausts the manager and retains only the newest MAX_CLOSED_TANGENTS closed entries.
+    let total_closed = MAX_TANGENTS + MAX_CLOSED_TANGENTS + 10;
+    let mut closed_ids = Vec::with_capacity(total_closed);
+    for idx in 0..total_closed {
+        let opened = tangents.open(open_req(idx)).unwrap();
+        if idx % 2 == 0 {
+            tangents.conclude(&opened.id, Some("done")).unwrap();
+        } else {
+            tangents.abandon(&opened.id).unwrap();
+        }
+        closed_ids.push(opened.id);
+    }
+    assert_eq!(tangents.list().len(), MAX_CLOSED_TANGENTS);
+    let evicted_count = total_closed - MAX_CLOSED_TANGENTS;
+    for evicted in closed_ids.iter().take(evicted_count) {
+        assert!(tangents.get(evicted).is_none());
+    }
+    for retained in closed_ids.iter().skip(evicted_count) {
+        assert!(tangents.get(retained).is_some());
+    }
+
+    // Focusing the oldest retained closed tangent clears focus when a new closure evicts it.
+    let oldest_retained = closed_ids[evicted_count].clone();
+    tangents.focus(&oldest_retained).unwrap();
+    assert_eq!(tangents.focused(), Some(oldest_retained.clone()));
+    let replacement = tangents.open(open_req(999)).unwrap();
+    tangents.focus(&oldest_retained).unwrap();
+    tangents
+        .conclude(&replacement.id, Some("evict oldest"))
+        .unwrap();
+    assert!(tangents.get(&oldest_retained).is_none());
+    assert_eq!(tangents.focused(), None);
+
+    // Concurrent active tangents remain strictly capped at MAX_TANGENTS.
+    for idx in 0..MAX_TANGENTS {
+        tangents.open(open_req(2_000 + idx)).unwrap();
+    }
+    assert!(matches!(
+        tangents.open(open_req(3_000)),
+        Err(HubError::LimitReached {
+            limit: MAX_TANGENTS,
+            ..
+        })
     ));
 }

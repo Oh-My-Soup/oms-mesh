@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    address::MemberId,
+    address::{MemberId, serde_as_text},
     hub::{HubError, TranscriptEntry, TranscriptRole, strip_command_prefix},
     lifecycle::{SubagentLifecycleManager, SubagentLifecycleState, SubagentManifest},
     runtime::lock,
@@ -36,21 +36,19 @@ pub const MAX_SEANCE_TEXT_BYTES: usize = 16 * 1024;
 const MAX_SEANCE_ID_BYTES: usize = 64;
 
 /// Validated typed identifier for a `/seance` inspection session (`seance-<seq>`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SeanceId(String);
 
 impl SeanceId {
     /// Validate and parse a [`SeanceId`].
     pub fn parse(raw: &str) -> Result<Self, HubError> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.len() > MAX_SEANCE_ID_BYTES {
+        if raw.is_empty() || raw.len() > MAX_SEANCE_ID_BYTES {
             return Err(HubError::invalid(
                 "seance_id",
                 format!("must be 1..={MAX_SEANCE_ID_BYTES} bytes"),
             ));
         }
-        if !trimmed
+        if !raw
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
         {
@@ -59,7 +57,7 @@ impl SeanceId {
                 "must contain only ASCII letters, digits, `-`, or `_`",
             ));
         }
-        Ok(Self(trimmed.to_owned()))
+        Ok(Self(raw.to_owned()))
     }
 
     /// Borrow the underlying identifier text.
@@ -81,6 +79,8 @@ impl FromStr for SeanceId {
         Self::parse(raw)
     }
 }
+
+serde_as_text!(SeanceId);
 
 /// One follow-up Q&A exchange recorded inside an open [`SeanceSession`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

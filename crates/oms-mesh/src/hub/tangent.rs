@@ -17,6 +17,7 @@ use oms_sdk::Clock;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    address::serde_as_text,
     hub::{
         HubError, MAX_TRANSCRIPT_ENTRY_BYTES, TranscriptEntry, TranscriptRole, strip_command_prefix,
     },
@@ -25,8 +26,10 @@ use crate::{
     text::{Body, Label},
 };
 
-/// Maximum tracked tangent side-conversations managed concurrently (`CS-37`).
+/// Maximum concurrent active tangent side-conversations managed at once (`CS-37`).
 pub const MAX_TANGENTS: usize = 64;
+/// Maximum concluded/abandoned tangents retained for read-only lookup before evicting oldest (`CS-37`).
+pub const MAX_CLOSED_TANGENTS: usize = 64;
 /// Maximum retained messages per tangent side-conversation (`CS-37`).
 pub const MAX_TANGENT_MESSAGES: usize = 256;
 /// Preview tail character bound on concluded tangent summary cards.
@@ -34,21 +37,19 @@ pub const TANGENT_PREVIEW_CHARS: usize = 320;
 const MAX_TANGENT_ID_BYTES: usize = 64;
 
 /// Validated typed identifier for a `/tan` tangent side-conversation (`tan-<seq>`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TangentId(String);
 
 impl TangentId {
     /// Validate and parse a [`TangentId`].
     pub fn parse(raw: &str) -> Result<Self, HubError> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.len() > MAX_TANGENT_ID_BYTES {
+        if raw.is_empty() || raw.len() > MAX_TANGENT_ID_BYTES {
             return Err(HubError::invalid(
                 "tangent_id",
                 format!("must be 1..={MAX_TANGENT_ID_BYTES} bytes"),
             ));
         }
-        if !trimmed
+        if !raw
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
         {
@@ -57,7 +58,7 @@ impl TangentId {
                 "must contain only ASCII letters, digits, `-`, or `_`",
             ));
         }
-        Ok(Self(trimmed.to_owned()))
+        Ok(Self(raw.to_owned()))
     }
 
     /// Borrow the underlying identifier string.
@@ -79,6 +80,8 @@ impl FromStr for TangentId {
         Self::parse(raw)
     }
 }
+
+serde_as_text!(TangentId);
 
 /// Lifecycle state of a tangent side-conversation branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -258,6 +261,21 @@ struct TangentState {
     next_branch: BranchId,
     focused: Option<TangentId>,
     tangents: BTreeMap<TangentId, StoredTangent>,
+    closed_order: VecDeque<TangentId>,
+}
+
+impl TangentState {
+    fn evict_closed_to(&mut self, max_closed: usize) {
+        while self.closed_order.len() > max_closed {
+            let Some(evict_id) = self.closed_order.pop_front() else {
+                break;
+            };
+            if self.focused.as_ref() == Some(&evict_id) {
+                self.focused = None;
+            }
+            self.tangents.remove(&evict_id);
+        }
+    }
 }
 
 /// Manages `/tan` side-conversation branches forked cleanly off a parent session branch.
@@ -287,6 +305,7 @@ impl TangentManager {
                 next_branch: BranchId::new(10_000),
                 focused: None,
                 tangents: BTreeMap::new(),
+                closed_order: VecDeque::new(),
             })),
         }
     }
@@ -295,11 +314,26 @@ impl TangentManager {
     pub fn open(&self, req: TangentOpenRequest) -> Result<TangentSnapshot, HubError> {
         let now_ms = self.clock.now_unix_ms();
         let mut guard = lock(&self.state);
-        if guard.tangents.len() >= MAX_TANGENTS {
+        let active_count = guard
+            .tangents
+            .values()
+            .filter(|item| item.status == TangentStatus::Active)
+            .count();
+        if active_count >= MAX_TANGENTS {
             return Err(HubError::LimitReached {
-                what: "tangents",
+                what: "active tangents",
                 limit: MAX_TANGENTS,
             });
+        }
+        let max_total = MAX_TANGENTS.saturating_add(MAX_CLOSED_TANGENTS);
+        while guard.tangents.len() >= max_total {
+            let Some(evict_id) = guard.closed_order.pop_front() else {
+                break;
+            };
+            if guard.focused.as_ref() == Some(&evict_id) {
+                guard.focused = None;
+            }
+            guard.tangents.remove(&evict_id);
         }
         let seq = guard.next_seq;
         guard.next_seq = guard
@@ -480,6 +514,8 @@ impl TangentManager {
         if guard.focused.as_ref() == Some(id) {
             guard.focused = None;
         }
+        guard.closed_order.push_back(id.clone());
+        guard.evict_closed_to(MAX_CLOSED_TANGENTS);
         Ok(card)
     }
 
@@ -505,6 +541,8 @@ impl TangentManager {
         if guard.focused.as_ref() == Some(id) {
             guard.focused = None;
         }
+        guard.closed_order.push_back(id.clone());
+        guard.evict_closed_to(MAX_CLOSED_TANGENTS);
         let focused = guard.focused.clone();
         let snap = guard
             .tangents

@@ -17,8 +17,9 @@ pub use self::{
         SeanceCommand, SeanceExchange, SeanceId, SeanceManager, SeanceSession,
     },
     tangent::{
-        MAX_TANGENT_MESSAGES, MAX_TANGENTS, TANGENT_PREVIEW_CHARS, TangentCommand, TangentId,
-        TangentManager, TangentOpenRequest, TangentSnapshot, TangentStatus, TangentSummaryCard,
+        MAX_CLOSED_TANGENTS, MAX_TANGENT_MESSAGES, MAX_TANGENTS, TANGENT_PREVIEW_CHARS,
+        TangentCommand, TangentId, TangentManager, TangentOpenRequest, TangentSnapshot,
+        TangentStatus, TangentSummaryCard,
     },
     view::{
         AgentHubView, DEFAULT_RING_CAPACITY, FocusedAgentSnapshot, HubAgentSummary, HubCommand,

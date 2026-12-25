@@ -22,8 +22,8 @@ use crate::{
     lifecycle::{LifecycleError, SubagentLifecycleState},
     profiles::AgentProfileName,
     structured::{
-        BudgetSnapshot, OutputSchemaSpec, StepProgress, StructuredError, sanitize_and_redact,
-        sanitize_and_redact_label,
+        BudgetSnapshot, MAX_STEP_TEXT_BYTES, OutputSchemaSpec, StepProgress, StructuredError,
+        sanitize_and_redact, sanitize_and_redact_label,
     },
     text::Label,
 };
@@ -39,6 +39,7 @@ pub const MAX_TRANSCRIPT_RECORD_BYTES: usize = 4 * 1024;
 /// Maximum manifest files loaded during a directory scan (`CS-37`).
 pub const MAX_PERSISTED_MANIFESTS: usize = 512;
 
+const MAX_TRANSCRIPT_ROLE_BYTES: usize = 64;
 const MANIFEST_SUFFIX: &str = ".manifest.json";
 
 /// Bounded, sanitized, redacted transcript entry persisted for cold revival and `/seance`.
@@ -128,11 +129,11 @@ impl SubagentManifest {
             });
         }
         for record in &self.transcript_tail {
-            if record.role.len() > 64 {
+            if record.role.len() > MAX_TRANSCRIPT_ROLE_BYTES {
                 return Err(LifecycleError::TooLarge {
                     what: "transcript record role",
                     size: record.role.len(),
-                    limit: 64,
+                    limit: MAX_TRANSCRIPT_ROLE_BYTES,
                 });
             }
             if record.content.len() > MAX_TRANSCRIPT_RECORD_BYTES {
@@ -146,11 +147,20 @@ impl SubagentManifest {
         Ok(())
     }
 
-    /// Sanitize and redact persisted `Label` metadata fields (`task_summary`, `model`) in place
-    /// (`CS-54`, `R19`).
+    /// Sanitize and redact persisted metadata, step prompts, and transcript tail entries in place
+    /// (`CS-54`, `CS-55`, `R19`).
     pub(super) fn sanitize_metadata(&mut self) {
         self.task_summary = sanitize_and_redact_label(&self.task_summary);
         self.model = self.model.as_ref().map(sanitize_and_redact_label);
+        if let Some(progress) = &mut self.step_progress {
+            for prompt in &mut progress.prompts {
+                *prompt = sanitize_and_redact(prompt, MAX_STEP_TEXT_BYTES);
+            }
+        }
+        for record in &mut self.transcript_tail {
+            record.role = sanitize_and_redact(&record.role, MAX_TRANSCRIPT_ROLE_BYTES);
+            record.content = sanitize_and_redact(&record.content, MAX_TRANSCRIPT_RECORD_BYTES);
+        }
     }
 
     /// Append a sanitized, redacted transcript record, evicting the oldest if at capacity.
@@ -167,7 +177,7 @@ impl SubagentManifest {
         let entry = PersistedTranscriptRecord {
             seq: next_seq,
             timestamp_ms,
-            role: sanitize_and_redact(role, 64),
+            role: sanitize_and_redact(role, MAX_TRANSCRIPT_ROLE_BYTES),
             content: sanitize_and_redact(content, MAX_TRANSCRIPT_RECORD_BYTES),
         };
         if self.transcript_tail.len() >= MAX_PERSISTED_TRANSCRIPT_ENTRIES {
@@ -207,6 +217,7 @@ impl SubagentManifestStore {
         manifest.validate()?;
         let mut sanitized = manifest.clone();
         sanitized.sanitize_metadata();
+        sanitized.validate()?;
         let encoded = serde_json::to_vec_pretty(&sanitized)
             .map_err(|error| LifecycleError::invalid("manifest", error.to_string()))?;
         if encoded.len() > MAX_MANIFEST_BYTES {
@@ -287,6 +298,7 @@ impl SubagentManifestStore {
             ));
         }
         manifest.sanitize_metadata();
+        manifest.validate()?;
         Ok(Some(manifest))
     }
 
@@ -354,6 +366,7 @@ impl SubagentManifestStore {
                 ));
             }
             manifest.sanitize_metadata();
+            manifest.validate()?;
             manifests.push(manifest);
         }
         Ok(manifests)
@@ -361,6 +374,7 @@ impl SubagentManifestStore {
 
     /// Delete the persisted manifest file for `agent_id`, ignoring missing files.
     pub fn delete(&self, agent_id: &MemberId) -> Result<(), LifecycleError> {
+        ensure_private_dir(&self.root_dir)?;
         let safe =
             SafeDir::open(&self.root_dir).map_err(|error| map_fs_error(&self.root_dir, error))?;
         let file_name = manifest_file_name(agent_id);
