@@ -15,10 +15,11 @@ use async_trait::async_trait;
 use oms_mesh::structured::{
     BatchExecutor, BatchItemStatus, BatchLaunchSpec, BatchTaskExecutionRequest, BatchTaskRunner,
     BatchTaskSpec, BatchTaskTurnOutput, BatchWakeEvent, BudgetDecision, BudgetExceededReason,
-    BudgetTracker, OutputSchemaMode, OutputSchemaSpec, StepExecutionRequest, StepPipelineExecutor,
-    StepPipelineSpec, StepProgress, StepRunner, StepSpec, StepStatus, StepTurnOutput,
-    StructuredError, SubagentBudget, WakePolicy, WorkPool, WorkPoolConfig, WorkPoolItemId,
-    WorkPoolItemStatus, WorkPoolRunner, WorkPoolTask, WorkPoolTurnOutput, render_step_prompts,
+    BudgetTracker, MAX_STEP_TEXT_BYTES, MAX_WORKPOOL_NAME_BYTES, OutputSchemaMode,
+    OutputSchemaSpec, StepExecutionRequest, StepPipelineExecutor, StepPipelineSpec, StepProgress,
+    StepRunner, StepSpec, StepStatus, StepTurnOutput, StructuredError, SubagentBudget, WakePolicy,
+    WorkPool, WorkPoolConfig, WorkPoolItemId, WorkPoolItemStatus, WorkPoolRunner, WorkPoolTask,
+    WorkPoolTurnOutput, render_step_prompts,
 };
 use oms_sdk::{CancelSignal, FixedClock};
 use serde_json::json;
@@ -927,4 +928,85 @@ async fn step_pipeline_rejects_invalid_resume_progress_and_records_wall_clock_ti
         })
     );
     assert!(timed_out.budget.elapsed_ms >= 20);
+}
+
+#[test]
+fn render_step_prompts_enforces_max_step_text_bytes_per_step() {
+    let at_limit = "a".repeat(MAX_STEP_TEXT_BYTES);
+    let over_limit = "a".repeat(MAX_STEP_TEXT_BYTES + 1);
+    let padded_over_limit = format!("{}   ", "b".repeat(MAX_STEP_TEXT_BYTES));
+
+    assert_eq!(
+        render_step_prompts(std::slice::from_ref(&at_limit), true)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(matches!(
+        render_step_prompts(std::slice::from_ref(&over_limit), true),
+        Err(StructuredError::TooLarge {
+            limit: MAX_STEP_TEXT_BYTES,
+            ..
+        })
+    ));
+    assert!(matches!(
+        render_step_prompts(&[padded_over_limit], false),
+        Err(StructuredError::TooLarge {
+            limit: MAX_STEP_TEXT_BYTES,
+            ..
+        })
+    ));
+    assert!(matches!(
+        render_step_prompts(&["ok step".to_owned(), over_limit], true),
+        Err(StructuredError::TooLarge {
+            limit: MAX_STEP_TEXT_BYTES,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn workpool_item_id_validates_format_and_bounds_on_deserialization() {
+    let valid: WorkPoolItemId = serde_json::from_str("\"audit_pool-1#42\"").unwrap();
+    assert_eq!(valid.as_str(), "audit_pool-1#42");
+    assert_eq!(
+        serde_json::to_string(&valid).unwrap(),
+        "\"audit_pool-1#42\""
+    );
+
+    let max_name_item = format!("{}#1", "a".repeat(MAX_WORKPOOL_NAME_BYTES));
+    let roundtrip: WorkPoolItemId =
+        serde_json::from_str(&serde_json::to_string(&max_name_item).unwrap()).unwrap();
+    assert_eq!(roundtrip.as_str(), max_name_item);
+
+    let too_long_pool = format!("{}#1", "a".repeat(MAX_WORKPOOL_NAME_BYTES + 1));
+    let too_long_seq = format!("pool#{}", "9".repeat(65));
+    let oversized_plain = "x".repeat(MAX_WORKPOOL_NAME_BYTES + 1);
+    let invalid_inputs = [
+        "",
+        "   ",
+        " audit#1",
+        "audit#1 ",
+        "audit #1",
+        "audit#1\n",
+        "audit#1\u{0000}",
+        "\u{001b}[31maudit#1",
+        "audit#0",
+        "audit#01",
+        "audit#abc",
+        "audit#",
+        "#1",
+        "no-hash",
+        "bad/pool#1",
+        &too_long_pool,
+        &too_long_seq,
+        &oversized_plain,
+    ];
+    for raw in invalid_inputs {
+        let json_raw = serde_json::to_string(raw).unwrap();
+        assert!(
+            serde_json::from_str::<WorkPoolItemId>(&json_raw).is_err(),
+            "expected WorkPoolItemId deserialization to reject {raw:?}"
+        );
+    }
 }

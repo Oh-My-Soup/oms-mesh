@@ -542,16 +542,25 @@ pub fn render_step_prompts(
             limit: MAX_PIPELINE_STEPS,
         });
     }
-    if steps.len() == 1 {
-        let single = steps
-            .first()
-            .map_or_default(|text| text.trim().replace("\r\n", "\n"));
-        if single.is_empty() {
+    for step_raw in steps {
+        if step_raw.len() > MAX_STEP_TEXT_BYTES {
+            return Err(StructuredError::TooLarge {
+                what: "step prompt",
+                size: step_raw.len(),
+                limit: MAX_STEP_TEXT_BYTES,
+            });
+        }
+        if step_raw.trim().is_empty() {
             return Err(StructuredError::invalid(
                 "steps",
                 "step text must not be empty",
             ));
         }
+    }
+    if steps.len() == 1 {
+        let single = steps
+            .first()
+            .map_or_default(|text| text.trim().replace("\r\n", "\n"));
         return Ok(vec![single]);
     }
 
@@ -571,12 +580,6 @@ pub fn render_step_prompts(
         let mut text = String::new();
         for (offset, step_raw) in chunk.iter().enumerate() {
             let trimmed = step_raw.trim().replace("\r\n", "\n");
-            if trimmed.is_empty() {
-                return Err(StructuredError::invalid(
-                    "steps",
-                    "step text must not be empty",
-                ));
-            }
             let num = cursor.saturating_add(offset).saturating_add(1);
             if !text.is_empty() {
                 text.push_str("\n\n");

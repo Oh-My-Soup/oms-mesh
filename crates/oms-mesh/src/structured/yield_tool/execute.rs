@@ -112,6 +112,7 @@ pub(super) fn execute_locked(
         };
         push_record(state, record);
         state.empty_failures = 0;
+        state.has_incremental_sections = false;
         state.terminated = true;
         return Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text {
@@ -173,7 +174,7 @@ pub(super) fn execute_locked(
 
     let terminal_label = match yield_type {
         Some(ParsedType::Terminal(label)) => Some(label),
-        _ => None,
+        Some(ParsedType::Incremental(_)) | None => None,
     };
     let validation = validate_terminal_with_recovery(state.schema.as_ref(), &mut data);
     Ok(settle_validated_yield(
@@ -339,6 +340,7 @@ fn handle_empty_yield(
             logical_call_id,
         };
         push_record(state, record);
+        state.has_incremental_sections = false;
         state.terminated = true;
         return error_output(
             format!("Task aborted: {message}"),
@@ -379,7 +381,7 @@ fn finalize_incremental_sections(
 ) -> ToolOutput {
     let label = match yield_type {
         Some(ParsedType::Terminal(lbl)) => Some(lbl),
-        _ => None,
+        Some(ParsedType::Incremental(_)) | None => None,
     };
     let Some(assembled) = assemble_records(&state.records, state.schema.as_ref()) else {
         return handle_empty_yield(state, label.map(ParsedType::Terminal), logical_call_id);
@@ -510,6 +512,7 @@ fn handle_validation_failure(
                 logical_call_id,
             };
             push_record(state, record);
+            state.has_incremental_sections = false;
             state.terminated = true;
             error_output(
                 summary.clone(),
@@ -638,32 +641,40 @@ fn validate_terminal_with_recovery(
     Some(initial)
 }
 
+fn validate_incremental_labels(
+    schema: &OutputSchemaSpec,
+    labels: &[String],
+    value: &Value,
+) -> Option<SchemaValidationResult> {
+    for label in labels {
+        if let Some(res) = schema.validate_section(label, value) {
+            if !res.is_valid() {
+                return Some(res);
+            }
+        }
+    }
+    None
+}
+
 fn validate_incremental_with_recovery(
     schema: Option<&OutputSchemaSpec>,
     labels: &[String],
     data: &mut Value,
 ) -> Option<SchemaValidationResult> {
     let schema = schema?;
-    for label in labels {
-        if let Some(res) = schema.validate_section(label, data) {
-            if !res.is_valid() {
-                if let Value::String(raw_str) = data {
-                    if let Ok(decoded) = serde_json::from_str::<Value>(raw_str) {
-                        if !decoded.is_null()
-                            && schema
-                                .validate_section(label, &decoded)
-                                .is_some_and(|rechecked| rechecked.is_valid())
-                        {
-                            *data = decoded;
-                            continue;
-                        }
-                    }
-                }
-                return Some(res);
+    let Some(first_failure) = validate_incremental_labels(schema, labels, data) else {
+        return Some(SchemaValidationResult::ok());
+    };
+    if let Value::String(raw_str) = data {
+        if let Ok(decoded) = serde_json::from_str::<Value>(raw_str) {
+            if !decoded.is_null() && validate_incremental_labels(schema, labels, &decoded).is_none()
+            {
+                *data = decoded;
+                return Some(SchemaValidationResult::ok());
             }
         }
     }
-    Some(SchemaValidationResult::ok())
+    Some(first_failure)
 }
 
 pub(super) fn assemble_records(
@@ -671,6 +682,12 @@ pub(super) fn assemble_records(
     schema: Option<&OutputSchemaSpec>,
 ) -> Option<AssembledYield> {
     if records.is_empty() {
+        return None;
+    }
+    if records
+        .iter()
+        .any(|rec| matches!(rec.status, YieldStatus::Aborted | YieldStatus::Rejected))
+    {
         return None;
     }
     let last_terminal_idx = records.iter().rposition(|rec| {

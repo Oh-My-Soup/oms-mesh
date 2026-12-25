@@ -10,6 +10,7 @@ use std::{
     collections::VecDeque,
     fmt,
     pin::pin,
+    str::FromStr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -24,6 +25,7 @@ use tokio::{
 };
 
 use crate::{
+    address::serde_as_text,
     runtime::lock,
     structured::{
         BudgetDecision, BudgetTracker, OutputSchemaMode, OutputSchemaSpec, StructuredError,
@@ -38,13 +40,56 @@ pub const MAX_WORKPOOL_WORKERS: usize = 64;
 pub const MAX_WORKPOOL_QUEUE: usize = 4_096;
 /// Maximum UTF-8 byte length of a [`WorkPool`] name (`CS-37`).
 pub const MAX_WORKPOOL_NAME_BYTES: usize = 64;
+/// Maximum UTF-8 byte length of a [`WorkPoolItemId`] (`<pool>#<u64>`, `CS-37`).
+const MAX_WORKPOOL_ITEM_ID_BYTES: usize = MAX_WORKPOOL_NAME_BYTES + 1 + 20;
 
 /// Stable identifier of one queued work item (`<pool>#<seq>`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorkPoolItemId(String);
 
 impl WorkPoolItemId {
+    /// Validate and parse a [`WorkPoolItemId`] (`<pool>#<seq>`).
+    pub fn parse(raw: &str) -> Result<Self, StructuredError> {
+        if raw.is_empty() || raw.len() > MAX_WORKPOOL_ITEM_ID_BYTES {
+            return Err(StructuredError::invalid(
+                "workpool_item_id",
+                format!("must be 1..={MAX_WORKPOOL_ITEM_ID_BYTES} bytes"),
+            ));
+        }
+        let Some((pool, seq_str)) = raw.split_once('#') else {
+            return Err(StructuredError::invalid(
+                "workpool_item_id",
+                "must have `<pool>#<seq>` format",
+            ));
+        };
+        if pool.is_empty() || pool.len() > MAX_WORKPOOL_NAME_BYTES {
+            return Err(StructuredError::invalid(
+                "workpool_item_id",
+                format!("pool prefix must be 1..={MAX_WORKPOOL_NAME_BYTES} bytes"),
+            ));
+        }
+        if !pool
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(StructuredError::invalid(
+                "workpool_item_id",
+                "pool prefix must contain only ASCII letters, digits, `-`, or `_`",
+            ));
+        }
+        if seq_str.is_empty()
+            || seq_str.starts_with('0')
+            || !seq_str.bytes().all(|byte| byte.is_ascii_digit())
+            || seq_str.parse::<u64>().is_err()
+        {
+            return Err(StructuredError::invalid(
+                "workpool_item_id",
+                "sequence suffix must be a positive base-10 integer",
+            ));
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
     /// Borrow the underlying item identifier string.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -56,6 +101,16 @@ impl fmt::Display for WorkPoolItemId {
         f.write_str(&self.0)
     }
 }
+
+impl FromStr for WorkPoolItemId {
+    type Err = StructuredError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+serde_as_text!(WorkPoolItemId);
 
 /// Lifecycle state of an individual queued work item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

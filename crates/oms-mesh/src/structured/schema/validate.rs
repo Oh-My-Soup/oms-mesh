@@ -171,13 +171,13 @@ fn validate_number(
             );
         }
     }
-    if let Some(divisor) = node.multiple_of {
-        if !is_multiple_of(val, divisor) {
+    if let Some(divisor) = &node.multiple_of {
+        if !is_multiple_of(num, divisor) {
             push_issue(
                 issues,
                 path,
                 "multipleOf",
-                format!("value {val} is not a multiple of {divisor}"),
+                format!("value {num} is not a multiple of {divisor}"),
             );
         }
     }
@@ -444,16 +444,142 @@ fn is_json_integer_num(num: &Number) -> bool {
             .is_some_and(|val| val.is_finite() && val.fract().total_cmp(&0.0) == Ordering::Equal)
 }
 
-fn is_multiple_of(val: f64, divisor: f64) -> bool {
-    if !val.is_finite() || !divisor.is_finite() || divisor <= 0.0 {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExactDecimal {
+    /// Unsigned integer significand with all trailing decimal zeros stripped (`0` iff value is 0).
+    mantissa: u128,
+    /// Base-10 exponent such that `|value| == mantissa * 10^exponent`.
+    exponent: i64,
+}
+
+fn parse_exact_decimal(num: &Number) -> Option<ExactDecimal> {
+    let text = num.to_string();
+    let unsigned = text
+        .strip_prefix('-')
+        .or_else(|| text.strip_prefix('+'))
+        .unwrap_or(&text);
+    let (mantissa_str, exp_part) = match unsigned.find(['e', 'E']) {
+        Some(idx) => {
+            let head = unsigned.get(..idx)?;
+            let tail = unsigned.get(idx.checked_add(1)?..)?;
+            (head, Some(tail))
+        }
+        None => (unsigned, None),
+    };
+    let mut exponent = match exp_part {
+        Some(raw_exp) => raw_exp.parse::<i64>().ok()?,
+        None => 0_i64,
+    };
+
+    let (int_raw, frac_raw) = match mantissa_str.split_once('.') {
+        Some((head, tail)) => {
+            if tail.contains('.') {
+                return None;
+            }
+            (head, tail)
+        }
+        None => (mantissa_str, ""),
+    };
+    if int_raw.is_empty() && frac_raw.is_empty() {
+        return None;
+    }
+    if !int_raw.bytes().all(|byte| byte.is_ascii_digit())
+        || !frac_raw.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let int_trimmed = int_raw.trim_start_matches('0');
+    let frac_trimmed = frac_raw.trim_end_matches('0');
+    exponent = exponent.checked_sub(i64::try_from(frac_trimmed.len()).ok()?)?;
+
+    let int_significant = if frac_trimmed.is_empty() {
+        let stripped = int_trimmed.trim_end_matches('0');
+        let trailing_zeros = int_trimmed.len().saturating_sub(stripped.len());
+        exponent = exponent.checked_add(i64::try_from(trailing_zeros).ok()?)?;
+        stripped
+    } else {
+        int_trimmed
+    };
+
+    let mut mantissa = 0_u128;
+    for byte in int_significant.bytes().chain(frac_trimmed.bytes()) {
+        let digit = u128::from(byte.checked_sub(b'0')?);
+        mantissa = mantissa.checked_mul(10)?.checked_add(digit)?;
+    }
+
+    if mantissa == 0 {
+        return Some(ExactDecimal {
+            mantissa: 0,
+            exponent: 0,
+        });
+    }
+    Some(ExactDecimal { mantissa, exponent })
+}
+
+fn gcd_u128(mut lhs: u128, mut rhs: u128) -> u128 {
+    while let Some(rem) = lhs.checked_rem(rhs) {
+        lhs = rhs;
+        rhs = rem;
+    }
+    lhs
+}
+
+fn is_exact_decimal_multiple(val: ExactDecimal, divisor: ExactDecimal) -> bool {
+    if divisor.mantissa == 0 {
         return false;
     }
-    let quotient = val / divisor;
+    if val.mantissa == 0 {
+        return true;
+    }
+    // Because both mantissas have all trailing decimal zeros stripped, a negative exponent
+    // difference would require a factor of 10 to divide `val.mantissa`, which is impossible.
+    if val.exponent < divisor.exponent {
+        return false;
+    }
+    let exp_delta = val.exponent.abs_diff(divisor.exponent);
+    let gcd = gcd_u128(val.mantissa, divisor.mantissa);
+    let Some(mut reduced) = divisor.mantissa.checked_div(gcd) else {
+        return false;
+    };
+
+    let mut twos = 0_u64;
+    while reduced.is_multiple_of(2) {
+        let Some(next) = reduced.checked_div(2) else {
+            return false;
+        };
+        reduced = next;
+        twos = twos.saturating_add(1);
+    }
+    let mut fives = 0_u64;
+    while reduced.is_multiple_of(5) {
+        let Some(next) = reduced.checked_div(5) else {
+            return false;
+        };
+        reduced = next;
+        fives = fives.saturating_add(1);
+    }
+    reduced == 1 && twos <= exp_delta && fives <= exp_delta
+}
+
+fn is_multiple_of(num: &Number, divisor: &Number) -> bool {
+    if let (Some(val_dec), Some(div_dec)) = (parse_exact_decimal(num), parse_exact_decimal(divisor))
+    {
+        return is_exact_decimal_multiple(val_dec, div_dec);
+    }
+    let Some(val) = num.as_f64().filter(|val| val.is_finite()) else {
+        return false;
+    };
+    let Some(div) = divisor.as_f64().filter(|div| div.is_finite() && *div > 0.0) else {
+        return false;
+    };
+    let quotient = val / div;
     if !quotient.is_finite() {
         return false;
     }
-    let residual = (quotient - quotient.round()).abs();
-    residual <= 1e-9
+    let reconstructed = quotient.round() * div;
+    let scale = val.abs().max(div);
+    (val - reconstructed).abs() <= 4.0 * f64::EPSILON * scale
 }
 
 fn normalize_zero(val: f64) -> f64 {

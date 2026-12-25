@@ -333,7 +333,7 @@ impl BudgetTracker {
             Some(BudgetExceededReason::WallClockExceeded { elapsed_ms, .. }) => {
                 self.elapsed_ms().max(*elapsed_ms)
             }
-            _ => self.elapsed_ms(),
+            Some(BudgetExceededReason::RequestLimitExceeded { .. }) | None => self.elapsed_ms(),
         };
         BudgetSnapshot {
             started_at_ms: self.started_at_ms,

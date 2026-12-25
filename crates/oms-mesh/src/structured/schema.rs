@@ -15,7 +15,7 @@ mod validate;
 use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 use self::{compile::compile_node, validate::validate_node};
 use crate::structured::StructuredError;
@@ -213,7 +213,7 @@ pub(super) struct SchemaNode {
     pub(super) maximum: Option<f64>,
     pub(super) exclusive_minimum: Option<f64>,
     pub(super) exclusive_maximum: Option<f64>,
-    pub(super) multiple_of: Option<f64>,
+    pub(super) multiple_of: Option<Number>,
     pub(super) enum_values: Option<Vec<Value>>,
     pub(super) const_value: Option<Value>,
     pub(super) all_of: Vec<SchemaNode>,

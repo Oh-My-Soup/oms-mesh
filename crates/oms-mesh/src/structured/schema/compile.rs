@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 use super::{
     AdditionalProperties, JsonValueType, MAX_SCHEMA_DEPTH, MAX_SCHEMA_ENUM_LEN, MAX_SCHEMA_NODES,
@@ -158,15 +158,7 @@ pub(super) fn compile_node(
             ));
         }
     }
-    let multiple_of = parse_finite_f64(map.get("multipleOf"), "multipleOf")?;
-    if let Some(divisor) = multiple_of {
-        if divisor <= 0.0 {
-            return Err(StructuredError::invalid(
-                "outputSchema.multipleOf",
-                "multipleOf must be strictly positive",
-            ));
-        }
-    }
+    let multiple_of = parse_positive_number(map.get("multipleOf"), "multipleOf")?;
 
     let enum_values = parse_enum(map.get("enum"))?;
     let const_value = map.get("const").cloned();
@@ -400,6 +392,28 @@ fn parse_finite_f64(
         return Err(StructuredError::invalid(field, "must be a finite number"));
     };
     Ok(Some(num))
+}
+
+fn parse_positive_number(
+    raw: Option<&Value>,
+    field: &'static str,
+) -> Result<Option<Number>, StructuredError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let Some(num) = value.as_number() else {
+        return Err(StructuredError::invalid(field, "must be a finite number"));
+    };
+    let Some(float_val) = num.as_f64().filter(|val| val.is_finite()) else {
+        return Err(StructuredError::invalid(field, "must be a finite number"));
+    };
+    if float_val <= 0.0 {
+        return Err(StructuredError::invalid(
+            "outputSchema.multipleOf",
+            "multipleOf must be strictly positive",
+        ));
+    }
+    Ok(Some(num.clone()))
 }
 
 fn check_usize_bounds(

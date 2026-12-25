@@ -1023,3 +1023,279 @@ fn output_schema_preserves_large_integer_precision_and_validates_unique_arrays_l
     assert!(!dup.is_valid());
     assert_eq!(dup.issues[0].keyword, "uniqueItems");
 }
+
+#[tokio::test]
+async fn yield_tool_assembled_output_returns_none_after_incremental_strict_rejection_or_abort() {
+    // Incremental section succeeds, then a second incremental section exhausts strict repair retries.
+    let inc_reject_tool = YieldTool::new(YieldToolConfig {
+        output_schema: Some(review_schema()),
+        schema_mode: OutputSchemaMode::Strict,
+        max_repair_retries: 0,
+        ..YieldToolConfig::default()
+    })
+    .unwrap();
+    assert!(
+        !inc_reject_tool
+            .execute(
+                make_invocation(1, json!({ "type": ["verdict"], "data": "approve" })),
+                make_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap()
+            .is_error
+    );
+    let inc_rejected = inc_reject_tool
+        .execute(
+            make_invocation(2, json!({ "type": ["score"], "data": "not-an-integer" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        inc_rejected.details_json["status"],
+        json!(YieldStatus::Rejected)
+    );
+    assert!(inc_reject_tool.is_terminated());
+    assert!(inc_reject_tool.assembled_output().is_none());
+
+    // Incremental section succeeds, then terminal finalize fails strict full-schema validation.
+    let finalize_reject_tool = YieldTool::new(YieldToolConfig {
+        output_schema: Some(review_schema()),
+        schema_mode: OutputSchemaMode::Strict,
+        max_repair_retries: 0,
+        ..YieldToolConfig::default()
+    })
+    .unwrap();
+    assert!(
+        !finalize_reject_tool
+            .execute(
+                make_invocation(1, json!({ "type": ["verdict"], "data": "approve" })),
+                make_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap()
+            .is_error
+    );
+    let finalize_rejected = finalize_reject_tool
+        .execute(
+            make_invocation(2, json!({ "type": "result" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        finalize_rejected.details_json["status"],
+        json!(YieldStatus::Rejected)
+    );
+    assert!(finalize_reject_tool.is_terminated());
+    assert!(finalize_reject_tool.assembled_output().is_none());
+
+    // Incremental section succeeds, then explicit abort terminates the turn.
+    let abort_tool = YieldTool::with_schema(review_schema());
+    assert!(
+        !abort_tool
+            .execute(
+                make_invocation(1, json!({ "type": ["verdict"], "data": "comment" })),
+                make_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap()
+            .is_error
+    );
+    let aborted = abort_tool
+        .execute(
+            make_invocation(2, json!({ "type": ["score"], "error": "cannot score" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(aborted.details_json["status"], json!(YieldStatus::Aborted));
+    assert!(abort_tool.is_terminated());
+    assert!(abort_tool.assembled_output().is_none());
+
+    // Incremental section succeeds, then empty-yield exhaustion aborts the turn.
+    let empty_abort_tool = YieldTool::new(YieldToolConfig {
+        output_schema: Some(review_schema()),
+        max_empty_retries: 0,
+        ..YieldToolConfig::default()
+    })
+    .unwrap();
+    assert!(
+        !empty_abort_tool
+            .execute(
+                make_invocation(1, json!({ "type": ["verdict"], "data": "approve" })),
+                make_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap()
+            .is_error
+    );
+    let exhausted = empty_abort_tool
+        .execute(
+            make_invocation(2, json!({})),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        exhausted.details_json["status"],
+        json!(YieldStatus::Aborted)
+    );
+    assert!(empty_abort_tool.is_terminated());
+    assert!(empty_abort_tool.assembled_output().is_none());
+
+    // Resetting turn state clears prior rejection/abort records for a clean follow-up turn.
+    finalize_reject_tool.reset_turn_state();
+    assert!(!finalize_reject_tool.is_terminated());
+    assert!(
+        !finalize_reject_tool
+            .execute(
+                make_invocation(
+                    3,
+                    json!({ "data": { "verdict": "approve", "score": 90, "findings": [] } }),
+                ),
+                make_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap()
+            .is_error
+    );
+    assert_eq!(
+        finalize_reject_tool.assembled_output().unwrap().data["score"],
+        90
+    );
+}
+
+#[tokio::test]
+async fn yield_tool_multi_label_incremental_recovery_revalidates_all_labels() {
+    let schema = OutputSchemaSpec::from_json_value(json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "summary": { "type": "string" },
+            "score": { "type": "integer" },
+            "count": { "type": "integer" }
+        }
+    }))
+    .unwrap();
+    let tool = YieldTool::new(YieldToolConfig {
+        output_schema: Some(schema),
+        schema_mode: OutputSchemaMode::Strict,
+        max_repair_retries: 2,
+        ..YieldToolConfig::default()
+    })
+    .unwrap();
+
+    // "42" matches `summary` (string), decodes to `42` for `score` (integer), which violates
+    // `summary`: recovery must reject in either label order without mutating and accepting.
+    let mismatch_forward = tool
+        .execute(
+            make_invocation(1, json!({ "type": ["summary", "score"], "data": "42" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(mismatch_forward.is_error);
+    assert_eq!(
+        mismatch_forward.details_json["status"],
+        json!(YieldStatus::RepairRequired)
+    );
+
+    let mismatch_reverse = tool
+        .execute(
+            make_invocation(2, json!({ "type": ["score", "summary"], "data": "42" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(mismatch_reverse.is_error);
+    assert_eq!(
+        mismatch_reverse.details_json["status"],
+        json!(YieldStatus::RepairRequired)
+    );
+    assert!(tool.assembled_output().is_none());
+
+    // When decoded `42` satisfies every label (`score` and `count`), recovery succeeds cleanly.
+    let recovered = tool
+        .execute(
+            make_invocation(3, json!({ "type": ["score", "count"], "data": "42" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(!recovered.is_error);
+    let finalized = tool
+        .execute(
+            make_invocation(4, json!({ "type": "result" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(!finalized.is_error);
+    assert_eq!(
+        tool.assembled_output().unwrap().data,
+        json!({ "score": 42, "count": 42 })
+    );
+}
+
+#[test]
+fn output_schema_multiple_of_enforces_exact_decimal_divisibility() {
+    let billion_schema = OutputSchemaSpec::from_json_value(json!({
+        "type": "number",
+        "multipleOf": 1_000_000_000
+    }))
+    .unwrap();
+    assert!(!billion_schema.validate(&json!(1_000_000_001)).is_valid());
+    assert!(billion_schema.validate(&json!(2_000_000_000)).is_valid());
+    assert!(billion_schema.validate(&json!(0)).is_valid());
+
+    let unit_schema = OutputSchemaSpec::from_json_value(json!({
+        "type": "number",
+        "multipleOf": 1
+    }))
+    .unwrap();
+    assert!(!unit_schema.validate(&json!(1e-10)).is_valid());
+    assert!(!unit_schema.validate(&json!(1.000_000_000_5)).is_valid());
+    assert!(unit_schema.validate(&json!(42.0)).is_valid());
+
+    let tenth_schema = OutputSchemaSpec::from_json_value(json!({
+        "type": "number",
+        "multipleOf": 0.1
+    }))
+    .unwrap();
+    assert!(tenth_schema.validate(&json!(0.3)).is_valid());
+    assert!(!tenth_schema.validate(&json!(0.35)).is_valid());
+
+    let cent_schema = OutputSchemaSpec::from_json_value(json!({
+        "type": "number",
+        "multipleOf": 0.01
+    }))
+    .unwrap();
+    assert!(cent_schema.validate(&json!(1.15)).is_valid());
+    assert!(cent_schema.validate(&json!(-0.0)).is_valid());
+    assert!(!cent_schema.validate(&json!(1.155)).is_valid());
+
+    let quarter_schema = OutputSchemaSpec::from_json_value(json!({
+        "type": "number",
+        "multipleOf": 0.25
+    }))
+    .unwrap();
+    assert!(quarter_schema.validate(&json!(1.0)).is_valid());
+    assert!(!quarter_schema.validate(&json!(0.3)).is_valid());
+
+    let even_schema = OutputSchemaSpec::from_json_value(json!({
+        "type": "integer",
+        "multipleOf": 2
+    }))
+    .unwrap();
+    assert!(
+        even_schema
+            .validate(&json!(9_007_199_254_740_992_u64))
+            .is_valid()
+    );
+    assert!(
+        !even_schema
+            .validate(&json!(9_007_199_254_740_993_u64))
+            .is_valid()
+    );
+}
