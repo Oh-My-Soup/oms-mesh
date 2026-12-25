@@ -120,6 +120,10 @@ struct State {
     offers: BTreeMap<ServiceName, Offer>,
     /// Workers on other nodes that act with a part of the rights of this one.
     workers: BTreeMap<MemberAddress, TrackedWorker>,
+    /// Sequence numbers of confirmed spawns whose workers are no longer tracked in `workers`
+    /// (for example because a guest giver ended before confirmation), kept only while an older
+    /// spawn for the same remote worker is still in flight.
+    ended_confirmed_spawns: BTreeMap<MemberAddress, u64>,
 }
 
 struct Inner {
@@ -205,6 +209,7 @@ impl MeshNode {
                 gates: BTreeMap::new(),
                 offers: BTreeMap::new(),
                 workers: BTreeMap::new(),
+                ended_confirmed_spawns: BTreeMap::new(),
             }),
             refresh_wanted: Notify::new(),
             renewed: Notify::new(),
