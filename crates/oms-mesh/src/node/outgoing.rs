@@ -77,10 +77,6 @@ struct PendingSpawn {
     parent_token: MeshToken,
     /// Sequence number of the most recent attempt sent for this spawn.
     seq: u64,
-    /// Set if a newer spawn for the same remote worker has already confirmed, been pruned, or
-    /// been settled by an unsigned router frame, so a reordered reply for this earlier spawn
-    /// never overwrites or renews over it.
-    superseded: bool,
 }
 
 /// The content of an envelope, kept until it is answered, because it may have to be signed again.
@@ -225,7 +221,6 @@ impl Uplink for NodeUplink {
             rights: spawn.rights,
             parent_token,
             seq: 0,
-            superseded: false,
         });
         node.post(&mut state, letter).map_err(|(_, error)| error)?;
         Ok(RelayTicket { answer, deadline })
@@ -260,15 +255,19 @@ impl State {
         Ok(id)
     }
 
-    fn has_newer_spawn(&self, worker: &MemberAddress, spawn_seq: u64) -> bool {
-        let has_newer_confirmed = self.workers.iter().any(|(existing, tracked)| {
+    fn has_newer_confirmed_spawn(&self, worker: &MemberAddress, spawn_seq: u64) -> bool {
+        let in_workers = self.workers.iter().any(|(existing, tracked)| {
             Self::same_remote_worker(existing, worker) && tracked.spawn_seq >= spawn_seq
         });
-        if has_newer_confirmed {
-            return true;
-        }
-        let has_newer_pending = self.pending.iter().any(|(seq, pending)| {
-            *seq > spawn_seq
+        in_workers
+            || self.ended_confirmed_spawns.iter().any(|(existing, seq)| {
+                Self::same_remote_worker(existing, worker) && *seq >= spawn_seq
+            })
+    }
+
+    fn has_older_pending_spawn(&self, worker: &MemberAddress, spawn_seq: u64) -> bool {
+        self.pending.iter().any(|(seq, pending)| {
+            *seq < spawn_seq
                 && matches!(
                     pending,
                     Pending::Letter(letter)
@@ -277,29 +276,33 @@ impl State {
                             .as_ref()
                             .is_some_and(|spawn| Self::same_remote_worker(&spawn.worker, worker))
                 )
-        });
-        if has_newer_pending {
-            return true;
-        }
-        self.stalled.iter().any(|letter| {
-            letter.spawn.as_ref().is_some_and(|spawn| {
-                spawn.seq > spawn_seq && Self::same_remote_worker(&spawn.worker, worker)
-            })
         })
     }
 
-    fn mark_older_spawns_superseded(&mut self, worker: &MemberAddress, spawn_seq: u64) {
-        for (seq, pending) in &mut self.pending {
-            if *seq >= spawn_seq {
-                continue;
-            }
-            if let Pending::Letter(letter) = pending {
-                if let Some(spawn) = &mut letter.spawn {
-                    if Self::same_remote_worker(&spawn.worker, worker) {
-                        spawn.superseded = true;
-                    }
-                }
-            }
+    fn note_ended_confirmed_spawn(&mut self, worker: MemberAddress, spawn_seq: u64) {
+        self.clear_ended_confirmed_spawn(&worker);
+        if self.has_older_pending_spawn(&worker, spawn_seq) {
+            self.ended_confirmed_spawns.insert(worker, spawn_seq);
+        }
+    }
+
+    fn clear_ended_confirmed_spawn(&mut self, worker: &MemberAddress) {
+        self.ended_confirmed_spawns
+            .retain(|existing, _| !Self::same_remote_worker(existing, worker));
+    }
+
+    fn prune_ended_confirmed_spawns(&mut self) {
+        if self.ended_confirmed_spawns.is_empty() {
+            return;
+        }
+        let stale: Vec<_> = self
+            .ended_confirmed_spawns
+            .iter()
+            .filter(|(worker, seq)| !self.has_older_pending_spawn(worker, **seq))
+            .map(|(worker, _)| worker.clone())
+            .collect();
+        for worker in stale {
+            self.ended_confirmed_spawns.remove(&worker);
         }
     }
 
@@ -311,7 +314,9 @@ impl State {
 
     fn remove_worker_if_entry(&mut self, worker: &MemberAddress, entry: WorkerEntryId) {
         if self.has_worker_entry(worker, entry) {
-            self.workers.remove(worker);
+            if let Some(removed) = self.workers.remove(worker) {
+                self.note_ended_confirmed_spawn(worker.clone(), removed.spawn_seq);
+            }
         }
     }
 
@@ -331,25 +336,12 @@ impl State {
 
     /// Drops pending and stalled entries whose caller has gone or whose deadline has elapsed.
     fn prune_over(&mut self) {
-        let dropped_spawns: Vec<_> = self
-            .pending
-            .iter()
-            .filter_map(|(seq, pending)| match pending {
-                Pending::Letter(letter) if letter.is_over() => letter
-                    .spawn
-                    .as_ref()
-                    .map(|spawn| (spawn.worker.clone(), *seq)),
-                _ => None,
-            })
-            .collect();
         self.pending.retain(|_, pending| match pending {
             Pending::Letter(letter) => !letter.is_over(),
             Pending::Request(caller) => !caller.is_closed(),
             Pending::Renewal | Pending::Offer => true,
         });
-        for (worker, seq) in dropped_spawns {
-            self.mark_older_spawns_superseded(&worker, seq);
-        }
+        self.prune_ended_confirmed_spawns();
         self.stalled.retain(|letter| !letter.is_over());
     }
 
@@ -405,7 +397,6 @@ impl Inner {
                 letter.attempts = letter.attempts.saturating_add(1);
                 if let Some(spawn) = &mut letter.spawn {
                     spawn.seq = seq;
-                    spawn.superseded = false;
                 }
                 state.pending.insert(seq, Pending::Letter(letter));
                 Ok(())
@@ -495,8 +486,8 @@ impl Inner {
         match (state.pending.remove(&request), error) {
             (Some(Pending::Letter(letter)), error) => {
                 // Nobody has signed this, so the other node can have begun the work.
-                if let Some(spawn) = &letter.spawn {
-                    state.mark_older_spawns_superseded(&spawn.worker, request);
+                if letter.spawn.is_some() {
+                    state.prune_ended_confirmed_spawns();
                 }
                 match error {
                     Some(error) if letter.outgoing.body.is_work() => {
@@ -535,8 +526,8 @@ impl Inner {
             match state.pending.get(&request.seq) {
                 Some(Pending::Letter(letter)) if letter.is_over() => {
                     if let Some(Pending::Letter(removed)) = state.pending.remove(&request.seq) {
-                        if let Some(spawn) = removed.spawn {
-                            state.mark_older_spawns_superseded(&spawn.worker, request.seq);
+                        if removed.spawn.is_some() {
+                            state.prune_ended_confirmed_spawns();
                         }
                     }
                     None
@@ -559,8 +550,8 @@ impl Inner {
             return Ok(());
         };
         if letter.is_over() {
-            if let Some(spawn) = letter.spawn {
-                state.mark_older_spawns_superseded(&spawn.worker, request.seq);
+            if letter.spawn.is_some() {
+                state.prune_ended_confirmed_spawns();
             }
             return Ok(());
         }
@@ -710,10 +701,11 @@ impl Inner {
         }
         let confirmed = MemberAddress::new(pending_spawn.worker.node, member.clone());
         let spawn_seq = pending_spawn.seq;
-        if pending_spawn.superseded || state.has_newer_spawn(&confirmed, spawn_seq) {
+        if state.has_newer_confirmed_spawn(&confirmed, spawn_seq) {
+            state.prune_ended_confirmed_spawns();
             return Ok(());
         }
-        state.mark_older_spawns_superseded(&confirmed, spawn_seq);
+        state.clear_ended_confirmed_spawn(&confirmed);
         let prior = (!state.workers.contains_key(&confirmed))
             .then(|| {
                 state
@@ -729,6 +721,7 @@ impl Inner {
         match self.parent_token_changed(state, &pending_spawn) {
             None => {
                 state.workers.remove(&confirmed);
+                state.note_ended_confirmed_spawn(confirmed, spawn_seq);
                 Ok(())
             }
             Some(rotated) => {
@@ -1532,7 +1525,6 @@ mod tests {
             rights: template_rights,
             parent_token,
             seq: 1,
-            superseded: false,
         });
         {
             let mut state = lock(&lab.inner.state);
@@ -1624,7 +1616,6 @@ mod tests {
                     },
                     parent_token: parent_token.clone(),
                     seq: 0,
-                    superseded: false,
                 });
                 state.stalled.push(*letter);
             }
@@ -2918,7 +2909,8 @@ mod tests {
             }
         }
 
-        // 2. Older Spawned reply arrives while a newer SpawnWorker is still in flight.
+        // 2. Older Spawned reply arrives while a newer SpawnWorker is still in flight: record the
+        // first confirmed worker immediately and replace it only once the later spawn confirms.
         let in_flight_addr = MemberAddress::new(server_id, "InFlight".parse().unwrap());
         let mut old_in_flight = {
             let bus = lab.bus().clone();
@@ -2954,7 +2946,8 @@ mod tests {
         };
         let new_in_flight_env = next_envelope(&mut conn).await;
 
-        // Deliver the older reply while `new_in_flight_env` is still pending.
+        // Deliver the older reply while `new_in_flight_env` is still pending: Lead's worker is
+        // recorded right away and immediately renewed to epoch_three.
         conn.writer
             .send(&harness.reply_from(
                 &harness.server,
@@ -2968,19 +2961,25 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(
-            !lock(&lab.inner.state).workers.contains_key(&in_flight_addr),
-            "older Spawned reply registered worker while a newer spawn was in flight"
-        );
-        while let Ok(Ok(Some(frame))) = timeout(quiet, conn.reader.receive(IDLE_DEADLINE)).await {
-            if let Frame::RelayEnvelope(env) = frame {
-                panic!(
-                    "older in-flight Spawned sent rogue envelope: {:?}",
-                    env.header
-                );
-            }
-        }
-        // Confirm the newer spawn: now Muted is registered.
+        let old_entry_id = {
+            let state = lock(&lab.inner.state);
+            let tracked = state
+                .workers
+                .get(&in_flight_addr)
+                .expect("first confirmed worker should be recorded while newer spawn is pending");
+            assert_eq!(tracked.spawn_seq, old_in_flight_env.header.seq);
+            assert_eq!(tracked.rights.spawner.as_str(), "Lead");
+            tracked.id
+        };
+        let old_in_flight_renew = next_envelope(&mut conn).await;
+        assert_eq!(old_in_flight_renew.token.grant().policy_epoch, epoch_three);
+        assert_eq!(old_in_flight_renew.header.from.member.as_str(), "Lead");
+        conn.writer
+            .send(&harness.reply_from(&harness.server, &old_in_flight_renew, &ReplyBody::Done))
+            .await
+            .unwrap();
+
+        // Confirm the newer spawn: Muted replaces Lead with a new WorkerEntryId.
         conn.writer
             .send(&harness.reply_from(
                 &harness.server,
@@ -2997,6 +2996,7 @@ mod tests {
         {
             let state = lock(&lab.inner.state);
             let tracked = state.workers.get(&in_flight_addr).unwrap();
+            assert_ne!(tracked.id, old_entry_id);
             assert_eq!(tracked.spawn_seq, new_in_flight_env.header.seq);
             assert_eq!(tracked.rights.spawner.as_str(), "Muted");
         }
@@ -3169,7 +3169,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn router_error_or_ack_evicting_newer_spawn_supersedes_older_spawn_replies() {
+    async fn a_router_error_or_ack_on_a_parallel_spawn_does_not_prevent_recording_the_confirmed_worker()
+     {
         let mut harness = SpawnRouter::start().await;
         let (lab, mut conn) = harness.connect_lab().await;
         let server_id = harness.server.node_id();
@@ -3225,12 +3226,11 @@ mod tests {
             capabilities: caps,
         };
 
-        let quiet = Duration::from_millis(120);
         for (gen1_name, gen2_name, send_error) in [
             ("RouterErr", "routererr", true),
             ("RouterAck", "routerack", false),
         ] {
-            // 1. Same spawner sends a narrower gen1 SpawnWorker that the router withholds.
+            // 1. First spawn is in flight.
             let mut gen1_spawn = {
                 let bus = lab.bus().clone();
                 let from = lead.id().clone();
@@ -3239,8 +3239,8 @@ mod tests {
             };
             let gen1_env = next_envelope(&mut conn).await;
 
-            // 2. Rotate lab's credential while gen1 is withheld so confirming gen1 later would
-            //    immediately emit a downgrading RenewCredential if it were not superseded.
+            // 2. Rotate lab's credential while gen1 is in flight so confirming gen1 immediately
+            //    renews it to the current policy epoch.
             let next_epoch = harness
                 .mesh
                 .control_plane
@@ -3262,10 +3262,11 @@ mod tests {
                             }
                         }
                         Frame::RelayEnvelope(env) => {
-                            panic!(
-                                "unexpected envelope while rotating credential for {gen1_name}: {:?}",
-                                env.header
-                            );
+                            // Renewals for previously confirmed workers from earlier loop iterations.
+                            conn.writer
+                                .send(&harness.reply_from(&harness.server, &env, &ReplyBody::Done))
+                                .await
+                                .unwrap();
                         }
                         _ => {}
                     }
@@ -3274,7 +3275,7 @@ mod tests {
             .await
             .unwrap();
 
-            // 3. Same spawner sends a wider case-variant gen2 SpawnWorker.
+            // 3. A parallel spawn for the same worker fails with a router Frame::Error or Ack.
             let mut gen2_spawn = {
                 let bus = lab.bus().clone();
                 let from = lead.id().clone();
@@ -3284,8 +3285,6 @@ mod tests {
             let gen2_env = next_envelope(&mut conn).await;
             assert!(gen2_env.header.seq > gen1_env.header.seq);
 
-            // 4. Untrusted router answers gen2 with an unsigned Frame::Error or Frame::Ack to
-            //    evict gen2 from state.pending while having forwarded gen2 to the target.
             let router_frame = if send_error {
                 Frame::Error {
                     request: Some(gen2_env.header.seq),
@@ -3322,8 +3321,8 @@ mod tests {
                     .contains_key(&gen2_env.header.seq)
             );
 
-            // 5. Router now delivers the withheld older RelayReply(gen1, Spawned): must NOT
-            //    register gen1 in state.workers or emit a renewal over gen2.
+            // 4. First spawn confirms: because gen2 was never confirmed, gen1 MUST be recorded
+            //    and immediately receive its next_epoch credential renewal.
             conn.writer
                 .send(&harness.reply_from(
                     &harness.server,
@@ -3339,24 +3338,140 @@ mod tests {
                 .unwrap();
 
             let gen1_addr = MemberAddress::new(server_id, gen1_name.parse().unwrap());
-            let gen2_addr = MemberAddress::new(server_id, gen2_name.parse().unwrap());
-            {
-                let state = lock(&lab.inner.state);
-                assert!(
-                    !state.workers.contains_key(&gen1_addr)
-                        && !state.workers.contains_key(&gen2_addr),
-                    "withheld gen1 Spawned registered worker after router completed gen2 ({gen1_name})"
-                );
-            }
-            while let Ok(Ok(Some(frame))) = timeout(quiet, conn.reader.receive(IDLE_DEADLINE)).await
-            {
-                if let Frame::RelayEnvelope(env) = frame {
-                    panic!(
-                        "withheld gen1 Spawned emitted renewal after router completed gen2 ({gen1_name}): {:?}",
-                        env.header
-                    );
-                }
-            }
+            assert_eq!(
+                lock(&lab.inner.state)
+                    .workers
+                    .get(&gen1_addr)
+                    .map(|tracked| tracked.spawn_seq),
+                Some(gen1_env.header.seq),
+                "confirmed gen1 worker was not recorded after unconfirmed parallel gen2 failed ({gen1_name})"
+            );
+            let renew_env = next_envelope(&mut conn).await;
+            let opened = renew_env
+                .open(&harness.mesh.control_plane.trust_root(), lab.bus().now_ms())
+                .unwrap();
+            assert_eq!(opened.header.to, EnvelopeTarget::Member(gen1_addr));
+            let EnvelopeBody::RenewCredential(renewed) = opened.body else {
+                panic!("expected RenewCredential, got {:?}", opened.body);
+            };
+            assert_eq!(renewed.grant().policy_epoch, next_epoch);
+            conn.writer
+                .send(&harness.reply_from(&harness.server, &renew_env, &ReplyBody::Done))
+                .await
+                .unwrap();
+            lock(&lab.inner.state).workers.clear();
         }
+    }
+
+    #[tokio::test]
+    async fn parallel_spawns_of_the_same_remote_worker_keep_renewing_the_first_confirmed_worker() {
+        let mut harness = SpawnRouter::start().await;
+        let (lab, mut conn) = harness.connect_lab().await;
+        let server_id = harness.server.node_id();
+        let worker_addr = MemberAddress::new(server_id, "Parallel".parse().unwrap());
+
+        let lead = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+
+        let spawn_req = || SpawnRequest {
+            member: worker_addr.clone().into(),
+            role: "worker".parse().unwrap(),
+            model: None,
+            task: "work".parse().unwrap(),
+            channels: BTreeSet::new(),
+            capabilities: MeshCap::worker(),
+        };
+
+        let mut first_spawn = {
+            let bus = lab.bus().clone();
+            let from = lead.id().clone();
+            let req = spawn_req();
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let first_env = next_envelope(&mut conn).await;
+
+        let mut second_spawn = {
+            let bus = lab.bus().clone();
+            let from = lead.id().clone();
+            let req = spawn_req();
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let second_env = next_envelope(&mut conn).await;
+        assert!(second_env.header.seq > first_env.header.seq);
+
+        // First spawn confirms while the second spawn is still pending.
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &first_env,
+                &ReplyBody::Spawned("Parallel".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        let confirmed = timeout(SOON, &mut first_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(confirmed, worker_addr);
+        assert_eq!(
+            lock(&lab.inner.state)
+                .workers
+                .get(&worker_addr)
+                .map(|tracked| tracked.spawn_seq),
+            Some(first_env.header.seq),
+            "first confirmed worker was not recorded while parallel spawn was pending"
+        );
+
+        // Second parallel spawn is refused because the worker name already exists.
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &second_env,
+                &ReplyBody::Refused {
+                    code: ErrorCode::Conflict,
+                    message: "member `Parallel` exists already".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let duplicate = timeout(SOON, &mut second_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(duplicate.code(), ErrorCode::Conflict, "{duplicate}");
+
+        // Worker remains tracked and receives a credential renewal on the next policy epoch.
+        let epoch_two = harness
+            .mesh
+            .control_plane
+            .bump_policy_epoch()
+            .await
+            .unwrap();
+        let signed_policy = harness.mesh.control_plane.watch_policy().borrow().clone();
+        conn.writer
+            .send(&Frame::RevokeEpoch(Box::new((*signed_policy).clone())))
+            .await
+            .unwrap();
+
+        let renew_env = next_envelope(&mut conn).await;
+        let opened = renew_env
+            .open(&harness.mesh.control_plane.trust_root(), lab.bus().now_ms())
+            .unwrap();
+        assert_eq!(opened.header.to, EnvelopeTarget::Member(worker_addr));
+        let EnvelopeBody::RenewCredential(renewed) = opened.body else {
+            panic!("expected RenewCredential, got {:?}", opened.body);
+        };
+        assert_eq!(renewed.grant().policy_epoch, epoch_two);
+        conn.writer
+            .send(&harness.reply_from(&harness.server, &renew_env, &ReplyBody::Done))
+            .await
+            .unwrap();
     }
 }

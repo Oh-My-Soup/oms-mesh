@@ -273,6 +273,7 @@ impl Inner {
             let mut state = lock(&self.state);
             state.link = None;
             state.sessions.clear();
+            state.ended_confirmed_spawns.clear();
             (
                 std::mem::take(&mut state.pending),
                 std::mem::take(&mut state.stalled),
