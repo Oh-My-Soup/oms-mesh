@@ -249,6 +249,9 @@ impl Inner {
     ) -> Result<(), MeshError> {
         let router = link.router;
         let mut state = lock(&self.state);
+        if let Some(credential) = &link.credential {
+            state.note_enrolled(credential.subject());
+        }
         state.link = Some(link);
         // Members can send only after this, and then wait for the lock.
         let members = self.bus.connect(Arc::new(NodeUplink::new(self)));
@@ -332,7 +335,11 @@ impl Inner {
             .map(|link| link.router)
             .ok_or(MeshError::NotConnected)?;
         let credential = self.check_router(router, Some(credential))?;
-        if let Some(link) = &mut lock(&self.state).link {
+        let mut state = lock(&self.state);
+        if let Some(token) = &credential {
+            state.note_enrolled(token.subject());
+        }
+        if let Some(link) = &mut state.link {
             link.credential = credential;
             link.stale_since_ms = None;
         }

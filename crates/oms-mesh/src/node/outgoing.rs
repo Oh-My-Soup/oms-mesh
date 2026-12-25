@@ -546,6 +546,7 @@ impl Inner {
             matches!(target, EnvelopeTarget::Service { .. }).then(|| target.policy_target());
         let checked = lock(&self.policy).check_answer(&token, service.as_ref());
         let mut state = lock(&self.state);
+        state.note_enrolled(token.subject());
         let Some(Pending::Letter(mut letter)) = state.pending.remove(&request.seq) else {
             return Ok(());
         };
