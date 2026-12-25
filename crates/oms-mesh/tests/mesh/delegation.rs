@@ -1277,3 +1277,200 @@ async fn renewing_a_sibling_or_replacement_worker_cannot_bypass_spawn_deny_or_re
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::StaleCredential, "{err}");
 }
+
+/// Denying an unrelated capability (such as `discover`) for a member must not prevent renewing
+/// remote workers that have explicit channels; those workers still renew and retain `send-a2a`
+/// while the kernel denies `discover` via the recorded delegators.
+#[tokio::test]
+async fn denying_discover_for_a_spawner_still_renews_remote_workers_with_channels_and_keeps_send_a2a()
+ {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use oms_mesh::{channels::WorkerHost, command::MeshCommand, joined::JoinConfig};
+    use tokio::sync::mpsc;
+
+    #[derive(Clone)]
+    struct Stage(mpsc::UnboundedSender<MemberHandle>);
+
+    #[async_trait]
+    impl WorkerHost for Stage {
+        async fn start(&self, worker: MemberHandle) -> Result<(), MeshError> {
+            self.0.send(worker).map_err(|_| MeshError::Closed)
+        }
+    }
+
+    let home = home().await;
+    let (sender, mut workers) = mpsc::unbounded_channel();
+    let stage = Stage(sender);
+    let lab = join_with(JoinConfig {
+        host: Some(Arc::new(stage.clone())),
+        ..join_config(&home, invite(&home, "lab", &[("*", MeshCap::ALL)]).await)
+    })
+    .await;
+    let desktop = join_with(JoinConfig {
+        host: Some(Arc::new(stage)),
+        ..join_config(
+            &home,
+            invite(&home, "desktop", &[("*", MeshCap::ALL)]).await,
+        )
+    })
+    .await;
+
+    let lead = agent(lab.bus(), "Lead");
+    let butler = agent(desktop.bus(), "Butler");
+    lead.begin_turn().unwrap();
+    butler.begin_turn().unwrap();
+    crate::support::sees(lab.bus(), butler.address()).await;
+    crate::support::sees(desktop.bus(), lead.address()).await;
+
+    let lab_channel: oms_mesh::address::ChannelName = "#lab".parse().unwrap();
+    lab.bus()
+        .create_channel(lead.id(), lab_channel.clone(), "".parse().unwrap())
+        .await
+        .unwrap();
+    until("desktop knows #lab", || {
+        crate::support::knows_channel(desktop.bus(), &lab_channel)
+    })
+    .await;
+    desktop.bus().join(butler.id(), &lab_channel).unwrap();
+
+    // Start a remote worker with an explicit channel and default worker capabilities
+    // (`discover,send-a2a`).
+    lab.node()
+        .execute(
+            lead.id(),
+            MeshCommand::parse("add desktop/Visitor --channel #lab --caps discover,send-a2a work")
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let visitor = crate::support::soon("visitor", workers.recv())
+        .await
+        .unwrap();
+    next_turn(&visitor).await;
+
+    // Deny `discover` for `lab/Lead` on `*`, then bump the policy epoch so `lab` must renew
+    // `desktop/Visitor`.
+    control_plane(&home)
+        .add_rule(PolicyRule::deny(
+            SubjectPattern::Member(lead.address().clone()),
+            TargetPattern::Any,
+            MeshCap::DISCOVER,
+        ))
+        .await
+        .unwrap();
+    let epoch_two = control_plane(&home).bump_policy_epoch().await.unwrap();
+    let rev = control_plane(&home).status().policy.revision;
+    until("nodes sync policy and epoch", || {
+        lab.node().status().policy_revision == rev
+            && desktop.node().status().policy_revision == rev
+            && lab.node().credential().grant().policy_epoch == epoch_two
+            && desktop.node().credential().grant().policy_epoch == epoch_two
+    })
+    .await;
+
+    // Wait for `desktop/Visitor` to receive its epoch-2 renewal.
+    crate::support::soon("visitor renewed to epoch 2", async {
+        loop {
+            let epoch = desktop
+                .node()
+                .execute(visitor.id(), MeshCommand::parse("token show").unwrap())
+                .await
+                .unwrap()
+                .data["policy_epoch"]
+                .as_u64()
+                .unwrap();
+            if epoch == epoch_two {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    // Visitor must retain `send-a2a` on `#lab` and direct messaging to `lab/Lead`.
+    let channel_receipt = visitor.send(to("#lab", "still posting")).await.unwrap();
+    assert_eq!(channel_receipt.remote, RemoteDelivery::Relayed);
+    let direct_receipt = visitor
+        .send(to_member(lead.address(), "still messaging"))
+        .await
+        .unwrap();
+    assert_eq!(direct_receipt.undelivered(), None, "{direct_receipt:?}");
+
+    // The kernel still enforces `deny lab/Lead discover *` via the recorded delegators.
+    let peers = desktop
+        .node()
+        .execute(visitor.id(), MeshCommand::parse("peers").unwrap())
+        .await
+        .unwrap()
+        .text;
+    assert!(
+        !peers.contains("lab") && !peers.contains("desktop"),
+        "denied discover leaked peers: {peers}"
+    );
+
+    // Starting another remote worker with `--channel #lab --caps discover,send-a2a` also succeeds
+    // because only `send-a2a` is checked on channels when starting a worker.
+    let desktop_hex = desktop.node().node().to_hex();
+    lab.node()
+        .execute(
+            lead.id(),
+            MeshCommand::parse(&format!(
+                "add agent://{desktop_hex}/Second --channel #lab --caps discover,send-a2a work"
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let second = crate::support::soon("second visitor", workers.recv())
+        .await
+        .unwrap();
+    next_turn(&second).await;
+    let second_receipt = second.send(to("#lab", "second posting")).await.unwrap();
+    assert_eq!(second_receipt.remote, RemoteDelivery::Relayed);
+
+    // Denying `send-a2a` on `#lab` after the worker has started still allows renewing the worker
+    // so it keeps direct messaging while the kernel blocks `#lab` via the recorded delegators.
+    control_plane(&home)
+        .add_rule(PolicyRule::deny(
+            SubjectPattern::Member(lead.address().clone()),
+            pattern("#lab"),
+            MeshCap::SEND_A2A,
+        ))
+        .await
+        .unwrap();
+    let epoch_three = control_plane(&home).bump_policy_epoch().await.unwrap();
+    let rev = control_plane(&home).status().policy.revision;
+    until("nodes sync epoch 3", || {
+        lab.node().status().policy_revision == rev
+            && desktop.node().status().policy_revision == rev
+            && lab.node().credential().grant().policy_epoch == epoch_three
+            && desktop.node().credential().grant().policy_epoch == epoch_three
+    })
+    .await;
+    crate::support::soon("visitor renewed to epoch 3", async {
+        loop {
+            let epoch = desktop
+                .node()
+                .execute(visitor.id(), MeshCommand::parse("token show").unwrap())
+                .await
+                .unwrap()
+                .data["policy_epoch"]
+                .as_u64()
+                .unwrap();
+            if epoch == epoch_three {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let denied_channel = visitor.send(to("#lab", "blocked now")).await.unwrap_err();
+    assert_eq!(denied_channel.code(), ErrorCode::Denied, "{denied_channel}");
+    let still_direct = visitor
+        .send(to_member(lead.address(), "direct still works"))
+        .await
+        .unwrap();
+    assert_eq!(still_direct.undelivered(), None, "{still_direct:?}");
+}

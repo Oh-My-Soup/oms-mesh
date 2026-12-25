@@ -12,7 +12,7 @@ mod services;
 mod test_mesh;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     sync::{
         Arc, Mutex,
@@ -41,7 +41,7 @@ use crate::{
     error::{ErrorCode, MeshError},
     identity::{MeshIdentity, NodeId, PublicKey},
     invite::Invite,
-    policy::{PolicyView, SharedPolicy, Target, TargetPattern},
+    policy::{MAX_NODES, PolicyView, SharedPolicy, Target, TargetPattern},
     protocol::{Enrollment, Outbox, RouterAddress},
     report::Report,
     runtime::{Background, lock},
@@ -107,19 +107,25 @@ struct State {
     link: Option<Link>,
     /// The last number of an envelope or another request.
     last_seq: u64,
-    /// The last ID assigned to a confirmed remote worker in `workers`.
+    /// The last ID assigned to a tracked remote worker in `workers`.
     last_worker_id: u64,
     pending: BTreeMap<u64, Pending>,
     /// Envelopes that were refused because their credential is out of date.
     stalled: Vec<Letter>,
     /// The present runs of other nodes, as far as they have told this one.
     sessions: BTreeMap<NodeId, u64>,
+    /// Enrolled nodes verified via control-plane-signed certificates or root grants.
+    enrolled_nodes: BTreeSet<NodeId>,
     /// The last envelopes of each enrolled root subject and its delegated signers, so that none is
     /// accepted twice and unenrolled delegate keys cannot grow this map without bound.
     gates: BTreeMap<NodeId, SubjectGates>,
     offers: BTreeMap<ServiceName, Offer>,
     /// Workers on other nodes that act with a part of the rights of this one.
     workers: BTreeMap<MemberAddress, TrackedWorker>,
+    /// Sequence numbers of confirmed spawns whose workers are no longer tracked in `workers`
+    /// (for example because a guest giver ended before confirmation), kept only while an older
+    /// spawn for the same remote worker is still in flight.
+    ended_confirmed_spawns: BTreeMap<MemberAddress, u64>,
 }
 
 struct Inner {
@@ -194,6 +200,7 @@ impl MeshNode {
             policy,
             state: Mutex::new(State {
                 token: enrollment.token,
+                enrolled_nodes: BTreeSet::from([enrollment.certificate.node]),
                 certificate: enrollment.certificate,
                 router,
                 link: None,
@@ -205,6 +212,7 @@ impl MeshNode {
                 gates: BTreeMap::new(),
                 offers: BTreeMap::new(),
                 workers: BTreeMap::new(),
+                ended_confirmed_spawns: BTreeMap::new(),
             }),
             refresh_wanted: Notify::new(),
             renewed: Notify::new(),
@@ -415,6 +423,16 @@ impl State {
     fn next_seq(&mut self) -> Result<u64, MeshError> {
         self.last_seq = next_sequence(self.last_seq).map_err(MeshError::Credential)?;
         Ok(self.last_seq)
+    }
+
+    pub(super) fn note_enrolled(&mut self, node: NodeId) {
+        if self.enrolled_nodes.len() < MAX_NODES {
+            self.enrolled_nodes.insert(node);
+        }
+    }
+
+    pub(super) fn is_enrolled(&self, node: &NodeId) -> bool {
+        self.enrolled_nodes.contains(node)
     }
 }
 

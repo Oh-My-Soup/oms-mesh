@@ -1478,7 +1478,7 @@ async fn renew_credential_only_propagates_to_the_target_and_its_live_local_desce
     let visitor_two_child =
         register_guest("VisitorTwoChild", visitor_two.address().clone(), &epoch_one);
 
-    // 1. Renewing WorkerA propagates ONLY to WorkerA and its live descendant WorkerAGrandchild —
+    // 1. Renewing WorkerA propagates ONLY to WorkerA and its live descendant WorkerAGrandchild,
     // never to sibling WorkerB, WorkerBChild, Visitor, VisitorTwoChild, or OrphanChild.
     let renewed_alpha = bus
         .renew_credential(alpha.id(), None, epoch_two.clone())
@@ -1510,7 +1510,7 @@ async fn renew_credential_only_propagates_to_the_target_and_its_live_local_desce
     }
 
     // 2. Renewing Visitor (second generation) propagates ONLY to Visitor (second generation) and
-    // its own live child VisitorTwoChild — never to dead first generation's OrphanChild or WorkerB.
+    // its own live child VisitorTwoChild, never to dead first generation's OrphanChild or WorkerB.
     let renewed_visitor = bus
         .renew_credential(visitor_two.id(), None, epoch_two.clone())
         .unwrap();
@@ -1839,4 +1839,402 @@ async fn renew_credential_rejects_dropped_delegators_agents_participants_or_wide
     bus.renew_credential(relay_child.id(), None, valid_relay.clone())
         .unwrap();
     assert_eq!(bus.credential(relay_child.id()).unwrap().token, valid_relay);
+}
+
+#[tokio::test]
+async fn renew_credential_rejects_larger_max_hops_even_with_self_hop_padding() {
+    use crate::{
+        channels::MemberCredential,
+        policy::{
+            NumberedRule, PolicyRule, PolicySnapshot, PolicyView, SignedPolicy, SubjectPattern,
+            TargetPattern,
+        },
+        token::{Attenuation, MeshToken, RootGrant},
+    };
+
+    let control_plane = MeshIdentity::from_secret_bytes(&[18; 32]);
+    let desktop = MeshIdentity::from_secret_bytes(&[1; 32]);
+    let lab = MeshIdentity::from_secret_bytes(&[2; 32]);
+    let bus = open(None).await;
+
+    let policy = Arc::new(Mutex::new(PolicyView::new(control_plane.public_key())));
+    let snapshot = PolicySnapshot {
+        revision: 1,
+        policy_epoch: 1,
+        revocation_epoch: 1,
+        rules: vec![NumberedRule {
+            id: 1,
+            rule: PolicyRule::allow(SubjectPattern::Any, TargetPattern::Any, MeshCap::ALL),
+        }],
+        revocations: Vec::new(),
+    };
+    lock(&policy)
+        .adopt(&SignedPolicy::sign(snapshot, &control_plane))
+        .unwrap();
+    bus.set_policy(Arc::clone(&policy));
+
+    let root = |epoch: u64, max_hops: usize| {
+        MeshToken::issue(
+            RootGrant {
+                issuer: control_plane.node_id(),
+                subject: lab.node_id(),
+                name: "lab".parse().unwrap(),
+                caps: MeshCap::ALL,
+                scope: vec![TargetPattern::Any],
+                not_before_ms: 0,
+                not_after_ms: u64::MAX,
+                policy_epoch: epoch,
+                revocation_epoch: 1,
+                max_hops,
+            },
+            &control_plane,
+        )
+    };
+    let delegate_to = |target: NodeId| Attenuation {
+        delegate: target,
+        agent: None,
+        caps: MeshCap::SEND_A2A,
+        scope: vec!["#main".parse().unwrap()],
+        not_after_ms: u64::MAX,
+    };
+    let starter = MemberAddress::new(lab.node_id(), "Lead".parse().unwrap());
+
+    // Initial credential: max_hops = 2, 1 counted hop (lab -> desktop) => remaining budget = 1.
+    let initial = root(1, 2)
+        .attenuate_as(
+            &lab,
+            vec!["Lead".parse().unwrap()],
+            delegate_to(desktop.node_id()),
+        )
+        .unwrap();
+    let worker = bus
+        .register(MemberSpec {
+            spawned_by: Some(starter.clone()),
+            credential: Some(MemberCredential {
+                token: initial.clone(),
+                identity: None,
+            }),
+            ..spec("BudgetWorker")
+        })
+        .unwrap();
+
+    // 1. Increasing root.max_hops (2 -> 3) with the same counted hop widens remaining budget
+    // (1 -> 2) and must be rejected.
+    let larger_max_hops = root(2, 3)
+        .attenuate_as(
+            &lab,
+            vec!["Lead".parse().unwrap()],
+            delegate_to(desktop.node_id()),
+        )
+        .unwrap();
+    assert!(matches!(
+        bus.renew_credential(worker.id(), Some(&starter), larger_max_hops),
+        Err(MeshError::Invalid { .. })
+    ));
+    assert_eq!(bus.credential(worker.id()).unwrap().token, initial);
+
+    // 2. Padding the chain with a pure same-principal self-hop (signer == delegate, agent = None)
+    // does not consume oms-mesh-kernel's max_hops, so max_hops = 3 still widens remaining budget
+    // (1 -> 2) and must be rejected.
+    let self_hop_padded = root(2, 3)
+        .attenuate_as(
+            &lab,
+            vec!["Lead".parse().unwrap()],
+            delegate_to(lab.node_id()),
+        )
+        .unwrap()
+        .attenuate(&lab, delegate_to(desktop.node_id()))
+        .unwrap();
+    assert!(matches!(
+        bus.renew_credential(worker.id(), Some(&starter), self_hop_padded),
+        Err(MeshError::Invalid { .. })
+    ));
+    assert_eq!(bus.credential(worker.id()).unwrap().token, initial);
+
+    // 3. Keeping remaining budget equal (1 <= 1) with a pure self-hop succeeds.
+    let same_budget_with_self_hop = root(2, 2)
+        .attenuate_as(
+            &lab,
+            vec!["Lead".parse().unwrap()],
+            delegate_to(lab.node_id()),
+        )
+        .unwrap()
+        .attenuate(&lab, delegate_to(desktop.node_id()))
+        .unwrap();
+    bus.renew_credential(
+        worker.id(),
+        Some(&starter),
+        same_budget_with_self_hop.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        bus.credential(worker.id()).unwrap().token,
+        same_budget_with_self_hop
+    );
+
+    // 4. Narrowing remaining budget (1 -> 0) succeeds, and subsequent re-widening (0 -> 1) fails.
+    let zero_remaining = root(3, 1)
+        .attenuate_as(
+            &lab,
+            vec!["Lead".parse().unwrap()],
+            delegate_to(desktop.node_id()),
+        )
+        .unwrap();
+    bus.renew_credential(worker.id(), Some(&starter), zero_remaining.clone())
+        .unwrap();
+    assert_eq!(bus.credential(worker.id()).unwrap().token, zero_remaining);
+
+    let rewidened = root(4, 2)
+        .attenuate_as(
+            &lab,
+            vec!["Lead".parse().unwrap()],
+            delegate_to(desktop.node_id()),
+        )
+        .unwrap();
+    assert!(matches!(
+        bus.renew_credential(worker.id(), Some(&starter), rewidened),
+        Err(MeshError::Invalid { .. })
+    ));
+    assert_eq!(bus.credential(worker.id()).unwrap().token, zero_remaining);
+
+    // 5. Renewing at the same zero remaining budget (0 <= 0) succeeds.
+    let zero_remaining_epoch_four = root(4, 1)
+        .attenuate_as(
+            &lab,
+            vec!["Lead".parse().unwrap()],
+            delegate_to(desktop.node_id()),
+        )
+        .unwrap();
+    bus.renew_credential(
+        worker.id(),
+        Some(&starter),
+        zero_remaining_epoch_four.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        bus.credential(worker.id()).unwrap().token,
+        zero_remaining_epoch_four
+    );
+}
+
+#[tokio::test]
+async fn renew_credential_rejects_compressed_equivalent_chain_with_fewer_counted_hops() {
+    use crate::{
+        channels::MemberCredential,
+        policy::{
+            NumberedRule, PolicyRule, PolicySnapshot, PolicyView, SignedPolicy, SubjectPattern,
+            TargetPattern,
+        },
+        token::{Attenuation, MeshToken, RootGrant},
+    };
+
+    let control_plane = MeshIdentity::from_secret_bytes(&[19; 32]);
+    let desktop = MeshIdentity::from_secret_bytes(&[1; 32]);
+    let lab = MeshIdentity::from_secret_bytes(&[2; 32]);
+    let middle = MeshIdentity::from_secret_bytes(&[3; 32]);
+    let bus = open(None).await;
+
+    let policy = Arc::new(Mutex::new(PolicyView::new(control_plane.public_key())));
+    let snapshot = PolicySnapshot {
+        revision: 1,
+        policy_epoch: 1,
+        revocation_epoch: 1,
+        rules: vec![NumberedRule {
+            id: 1,
+            rule: PolicyRule::allow(SubjectPattern::Any, TargetPattern::Any, MeshCap::ALL),
+        }],
+        revocations: Vec::new(),
+    };
+    lock(&policy)
+        .adopt(&SignedPolicy::sign(snapshot, &control_plane))
+        .unwrap();
+    bus.set_policy(Arc::clone(&policy));
+
+    let root = |epoch: u64, max_hops: usize| {
+        MeshToken::issue(
+            RootGrant {
+                issuer: control_plane.node_id(),
+                subject: lab.node_id(),
+                name: "lab".parse().unwrap(),
+                caps: MeshCap::ALL,
+                scope: vec![TargetPattern::Any],
+                not_before_ms: 0,
+                not_after_ms: u64::MAX,
+                policy_epoch: epoch,
+                revocation_epoch: 1,
+                max_hops,
+            },
+            &control_plane,
+        )
+    };
+    let delegate_to = |target: NodeId, agent: Option<&str>| Attenuation {
+        delegate: target,
+        agent: agent.map(|name| name.parse().unwrap()),
+        caps: MeshCap::SEND_A2A,
+        scope: vec!["#main".parse().unwrap()],
+        not_after_ms: u64::MAX,
+    };
+
+    // 1. Cross-principal cycle compression: lab -> middle -> lab -> desktop (3 counted hops,
+    // max_hops = 4 => remaining = 1) vs equivalent lab -> middle -> desktop (2 counted hops,
+    // same participant set {lab, middle, desktop} and delegator (lab, Lead), max_hops = 4 =>
+    // remaining = 2).
+    let cycled = root(1, 4)
+        .attenuate_as(
+            &lab,
+            vec!["Lead".parse().unwrap()],
+            delegate_to(middle.node_id(), None),
+        )
+        .unwrap()
+        .attenuate(&middle, delegate_to(lab.node_id(), None))
+        .unwrap()
+        .attenuate(&lab, delegate_to(desktop.node_id(), None))
+        .unwrap();
+    let cycle_worker = bus
+        .register(MemberSpec {
+            credential: Some(MemberCredential {
+                token: cycled.clone(),
+                identity: None,
+            }),
+            ..spec("CycleWorker")
+        })
+        .unwrap();
+
+    let compressed_cycle = root(2, 4)
+        .attenuate_as(
+            &lab,
+            vec!["Lead".parse().unwrap()],
+            delegate_to(middle.node_id(), None),
+        )
+        .unwrap()
+        .attenuate(&middle, delegate_to(desktop.node_id(), None))
+        .unwrap();
+    assert!(matches!(
+        bus.renew_credential(cycle_worker.id(), None, compressed_cycle),
+        Err(MeshError::Invalid { .. })
+    ));
+    assert_eq!(bus.credential(cycle_worker.id()).unwrap().token, cycled);
+
+    // Compressing the chain while lowering max_hops proportionally (3 - 2 = 1 <= 4 - 3 = 1)
+    // keeps remaining delegation authority non-widening and succeeds.
+    let compressed_same_budget = root(2, 3)
+        .attenuate_as(
+            &lab,
+            vec!["Lead".parse().unwrap()],
+            delegate_to(middle.node_id(), None),
+        )
+        .unwrap()
+        .attenuate(&middle, delegate_to(desktop.node_id(), None))
+        .unwrap();
+    bus.renew_credential(cycle_worker.id(), None, compressed_same_budget.clone())
+        .unwrap();
+    assert_eq!(
+        bus.credential(cycle_worker.id()).unwrap().token,
+        compressed_same_budget
+    );
+
+    // 2. Agent-bound same-principal hop compression: repeated (lab -> lab, agent = Some("Bot"))
+    // hops each count toward max_hops in oms-mesh-kernel. Compressing 2 such hops into 1 keeps
+    // the exact same (signer, agent) and participant set while widening remaining budget (1 -> 2),
+    // so it must be rejected.
+    let agent_bound = root(1, 4)
+        .attenuate_as(
+            &lab,
+            vec!["Lead".parse().unwrap()],
+            delegate_to(lab.node_id(), Some("Bot")),
+        )
+        .unwrap()
+        .attenuate(&lab, delegate_to(lab.node_id(), Some("Bot")))
+        .unwrap()
+        .attenuate(&lab, delegate_to(desktop.node_id(), None))
+        .unwrap();
+    let agent_worker = bus
+        .register(MemberSpec {
+            credential: Some(MemberCredential {
+                token: agent_bound.clone(),
+                identity: None,
+            }),
+            ..spec("AgentBudgetWorker")
+        })
+        .unwrap();
+
+    let compressed_agent = root(2, 4)
+        .attenuate_as(
+            &lab,
+            vec!["Lead".parse().unwrap()],
+            delegate_to(lab.node_id(), Some("Bot")),
+        )
+        .unwrap()
+        .attenuate(&lab, delegate_to(desktop.node_id(), None))
+        .unwrap();
+    assert!(matches!(
+        bus.renew_credential(agent_worker.id(), None, compressed_agent),
+        Err(MeshError::Invalid { .. })
+    ));
+    assert_eq!(
+        bus.credential(agent_worker.id()).unwrap().token,
+        agent_bound
+    );
+
+    // Matching remaining budget (3 - 2 = 1 <= 4 - 3 = 1) succeeds.
+    let compressed_agent_same_budget = root(2, 3)
+        .attenuate_as(
+            &lab,
+            vec!["Lead".parse().unwrap()],
+            delegate_to(lab.node_id(), Some("Bot")),
+        )
+        .unwrap()
+        .attenuate(&lab, delegate_to(desktop.node_id(), None))
+        .unwrap();
+    bus.renew_credential(
+        agent_worker.id(),
+        None,
+        compressed_agent_same_budget.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        bus.credential(agent_worker.id()).unwrap().token,
+        compressed_agent_same_budget
+    );
+}
+
+#[tokio::test]
+async fn register_rejects_ended_or_unknown_local_spawner() {
+    let bus = open(None).await;
+
+    let unknown_local = MemberAddress::new(bus.node(), "Ghost".parse().unwrap());
+    let missing = bus.register(MemberSpec {
+        spawned_by: Some(unknown_local),
+        ..spec("OrphanOfGhost")
+    });
+    assert!(
+        matches!(missing, Err(MeshError::NotFound { .. })),
+        "expected NotFound for unknown local spawner, got {missing:?}"
+    );
+
+    let spawner = bus.register(spec("ShortLived")).unwrap();
+    let spawner_addr = spawner.address().clone();
+    drop(spawner);
+
+    let ended = bus.register(MemberSpec {
+        spawned_by: Some(spawner_addr),
+        ..spec("OrphanOfEnded")
+    });
+    assert!(
+        matches!(ended, Err(MeshError::NotRunning(_))),
+        "expected NotRunning for ended local spawner, got {ended:?}"
+    );
+
+    // Remote spawners are not local members and must still register with remote controller ancestry.
+    let remote_spawner = MemberAddress::new(
+        MeshIdentity::from_secret_bytes(&[91; 32]).node_id(),
+        "RemoteLead".parse().unwrap(),
+    );
+    let guest = bus
+        .register(MemberSpec {
+            spawned_by: Some(remote_spawner),
+            ..spec("RemoteSpawnedWorker")
+        })
+        .expect("remote spawner should still be accepted");
+    drop(guest);
 }

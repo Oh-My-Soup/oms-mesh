@@ -85,6 +85,22 @@ impl BusState {
         Err(self.not_found_member_for(viewer, &member.member, now_ms))
     }
 
+    /// Resolves a member name for `wait <member>`: anyone permitted to `DISCOVER` or `SEND_A2A`
+    /// to the member (matching `post`) may resolve and wait for it; hidden remote node names and
+    /// unauthorized targets fail with `NotFound` without leaking existence.
+    pub(in crate::channels) fn resolve_for_wait(
+        &self,
+        viewer: &MemberId,
+        member: &MemberRef,
+        now_ms: u64,
+    ) -> Result<MemberAddress, MeshError> {
+        let candidate = self.target_for_auth(viewer, member, now_ms)?;
+        if !self.can_wait_for(viewer, &candidate, now_ms) {
+            return Err(self.not_found_member_for(viewer, &member.member, now_ms));
+        }
+        self.resolve_authorized(viewer, member, now_ms)
+    }
+
     /// Resolves a local member after the caller has already been authorized to target it (for
     /// example with `SEND_A2A` without `DISCOVER`), keeping `elsewhere` hints filtered by what
     /// `viewer` may `DISCOVER`.

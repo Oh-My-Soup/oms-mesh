@@ -42,8 +42,9 @@ pub(crate) trait Uplink: Send + Sync {
     /// Waits until the credential of this node is good.
     async fn await_credential(&self) -> Result<(), MeshError>;
 
-    /// Attenuates a worker's credential and sends `SpawnWorker` atomically. The worker is only
-    /// registered for credential renewals once `ReplyBody::Spawned` confirms it is running.
+    /// Attenuates a worker's credential and sends `SpawnWorker` atomically. The worker is tracked
+    /// for credential renewals once `ReplyBody::Spawned` confirms it (or speculatively if a router
+    /// error or link drop interrupts the spawn before a signed refusal arrives).
     fn spawn_worker(&self, spawn: RemoteSpawn) -> Result<RelayTicket, MeshError>;
 }
 
@@ -151,13 +152,13 @@ impl ChannelBus {
         self.resolve_node_for_now(viewer, node)
     }
 
-    pub(crate) async fn resolve_for(
+    pub(crate) async fn resolve_for_wait(
         &self,
         viewer: &MemberId,
         member: &MemberRef,
     ) -> Result<MemberAddress, MeshError> {
         self.await_credential(viewer).await?;
-        self.with_state(|state, now_ms| state.resolve_for(viewer, member, now_ms))
+        self.with_state(|state, now_ms| state.resolve_for_wait(viewer, member, now_ms))
     }
 
     pub(crate) fn set_node_name(&self, name: NodeName) {
@@ -257,8 +258,8 @@ impl ChannelBus {
             .await
     }
 
-    /// Delivers a message from a member of another node. `wake_source` is the enrolled root
-    /// subject of the sender's credential, which pays for any turn started here.
+    /// Delivers a message from a member of another node. `wake_source` is the enrolled node that
+    /// pays for any turn started here (the enrolled signer, or the root subject if unenrolled).
     pub(crate) async fn receive_direct(
         &self,
         from: MemberAddress,

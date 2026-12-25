@@ -586,14 +586,15 @@ impl PolicyView {
                 {
                     continue;
                 }
-                for pattern in scope {
-                    if rule.target.covers(&pattern.kernel()) {
-                        return Err(MeshError::Refused {
-                            action: caps.to_string(),
-                            target: pattern.to_string(),
-                            reason: MeshKernelError::ExplicitDeny,
-                        });
-                    }
+                let denied = scope
+                    .iter()
+                    .find(|pattern| rule.target.covers(&pattern.kernel()));
+                if let Some(pattern) = denied {
+                    return Err(MeshError::Refused {
+                        action: caps.to_string(),
+                        target: pattern.to_string(),
+                        reason: MeshKernelError::ExplicitDeny,
+                    });
                 }
             }
         }

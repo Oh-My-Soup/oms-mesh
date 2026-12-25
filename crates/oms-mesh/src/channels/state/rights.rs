@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use oms_mesh_kernel::{DelegationHop, RootGrant, scope_within};
+
 use super::{BusState, LocalMember, MemberCredential, MemberKey};
 use crate::{
     address::{ChannelName, MemberAddress, MemberId, NodeName},
@@ -99,9 +101,9 @@ impl OwnCredential {
     }
 
     /// Whether `renewed` is a valid non-widening replacement for this credential: same root
-    /// subject and holder, no capability or scope widening, bound task preserved, and every
-    /// `(signer, delegator)`, `(signer, agent)`, and intermediate delegate in `self` remains
-    /// present in `renewed`.
+    /// subject and holder, no capability, scope, or remaining delegation-hop budget widening,
+    /// bound task preserved, and every `(signer, delegator)`, `(signer, agent)`, and intermediate
+    /// delegate in `self` remains present in `renewed`.
     fn can_be_renewed_by(&self, renewed: &Self) -> bool {
         let (old_root, old_hops) = self.verified.kernel();
         let (new_root, new_hops) = renewed.verified.kernel();
@@ -110,6 +112,15 @@ impl OwnCredential {
             || self.identity.is_some()
             || renewed.identity.is_some()
         {
+            return false;
+        }
+        let (Some(old_remaining_hops), Some(new_remaining_hops)) = (
+            remaining_delegation_hops(old_root, old_hops),
+            remaining_delegation_hops(new_root, new_hops),
+        ) else {
+            return false;
+        };
+        if new_remaining_hops > old_remaining_hops {
             return false;
         }
         let old_caps = old_hops.last().map_or(old_root.caps, |hop| hop.caps);
@@ -123,7 +134,7 @@ impl OwnCredential {
         let new_scope = new_hops
             .last()
             .map_or(new_root.scope.as_slice(), |hop| hop.scope.as_slice());
-        if !oms_mesh_kernel::scope_within(new_scope, old_scope) {
+        if !scope_within(new_scope, old_scope) {
             return false;
         }
         let old_task = old_hops.last().and_then(|hop| hop.task.as_ref());
@@ -153,6 +164,18 @@ impl OwnCredential {
         });
         keeps_participants && keeps_delegators && keeps_agents
     }
+}
+
+/// Remaining cross-principal or agent-bound delegation hops allowed by `root.max_hops`, matching
+/// `oms_mesh_kernel::chain`'s hop counting semantics (pure same-principal hops with
+/// `signer == delegate && agent.is_none()` do not consume `max_hops`). Returns `None` if `hops`
+/// already exceeds `root.max_hops`.
+fn remaining_delegation_hops(root: &RootGrant, hops: &[DelegationHop]) -> Option<usize> {
+    let counted = hops
+        .iter()
+        .filter(|hop| !(hop.signer == hop.delegate && hop.agent.is_none()))
+        .count();
+    root.max_hops.checked_sub(counted)
 }
 
 impl BusState {
@@ -503,6 +526,33 @@ impl BusState {
             viewer,
             &Target::Member(member.clone()),
             MeshCap::DISCOVER,
+            now_ms,
+        )
+        .is_ok()
+    }
+
+    /// Whether `viewer` may target `member` in a named `wait`: anyone permitted to `DISCOVER` or
+    /// `SEND_A2A` to `member` (matching `post`).
+    pub(super) fn can_wait_for(
+        &self,
+        viewer: &MemberId,
+        member: &MemberAddress,
+        now_ms: u64,
+    ) -> bool {
+        if self.can_discover(viewer, member, now_ms) {
+            return true;
+        }
+        let is_live = self
+            .members
+            .get(viewer)
+            .is_some_and(|local| local.live.is_some());
+        if !is_live {
+            return false;
+        }
+        self.check(
+            viewer,
+            &Target::Member(member.clone()),
+            MeshCap::SEND_A2A,
             now_ms,
         )
         .is_ok()
