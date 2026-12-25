@@ -389,7 +389,6 @@ struct RawAgentProfile {
     allowed_spawn_targets: SpawnTargets,
     #[serde(default)]
     skill_allowlist: SkillAllowlist,
-    source: AgentProfileSource,
 }
 
 fn deserialize_description<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -495,7 +494,7 @@ impl<'de> Deserialize<'de> for AgentProfile {
             max_spawn_depth: raw.max_spawn_depth,
             allowed_spawn_targets: raw.allowed_spawn_targets,
             skill_allowlist: raw.skill_allowlist,
-            source: raw.source,
+            source: AgentProfileSource::Project,
         };
         profile.validate().map_err(de::Error::custom)?;
         Ok(profile)

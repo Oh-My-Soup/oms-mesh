@@ -300,23 +300,27 @@ fn expect_bool(
             text,
             quoted: false,
         } if text == "false" => Ok(false),
-        _ => Err(ProfileError::InvalidField {
-            field,
-            reason: format!("line {line_no}: expected boolean `true` or `false`"),
-        }),
+        YamlValue::Scalar { .. } | YamlValue::Null | YamlValue::List(_) => {
+            Err(ProfileError::InvalidField {
+                field,
+                reason: format!("line {line_no}: expected boolean `true` or `false`"),
+            })
+        }
     }
 }
 
 fn parse_max_spawn_depth(line_no: usize, value: YamlValue) -> Result<u8, ProfileError> {
-    let YamlValue::Scalar {
-        text,
-        quoted: false,
-    } = value
-    else {
-        return Err(ProfileError::InvalidField {
-            field: "max_spawn_depth",
-            reason: format!("line {line_no}: expected integer in 0..={MAX_SPAWN_DEPTH_CAP}"),
-        });
+    let text = match value {
+        YamlValue::Scalar {
+            text,
+            quoted: false,
+        } => text,
+        YamlValue::Scalar { quoted: true, .. } | YamlValue::Null | YamlValue::List(_) => {
+            return Err(ProfileError::InvalidField {
+                field: "max_spawn_depth",
+                reason: format!("line {line_no}: expected integer in 0..={MAX_SPAWN_DEPTH_CAP}"),
+            });
+        }
     };
     let parsed = text.parse::<u8>().map_err(|_| ProfileError::InvalidField {
         field: "max_spawn_depth",

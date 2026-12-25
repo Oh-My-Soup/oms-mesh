@@ -1,8 +1,12 @@
 //! Strictly attenuating subagent spawn policy (`RFC-0001` `R13`: `G_subagent ⊆ G_parent`).
 //!
-//! [`attenuate_rights_for_profile`] guarantees mathematically that spawning a profile can only
-//! narrow capabilities, tools, skills, mesh rights, spawn depth, and spawn targets, and fails
-//! closed on recursion depth overflow, spawn cycles, or disallowed targets.
+//! [`attenuate_rights_for_profile`] enforces that spawning a profile can only narrow
+//! capabilities, tools, skills, mesh rights, spawn depth, and spawn targets, and fails closed on
+//! recursion depth overflow, spawn cycles, or disallowed targets.
+//!
+//! This policy is enforced in Rust and verified by tests rather than proved by Verus in
+//! `oms-mesh-kernel`, and is not yet wired into [`crate::channels::ChannelBus::spawn`]. When
+//! worker spawning adopts this policy, `TCB.md` should list it under "What the runtime has to do".
 
 use std::collections::BTreeSet;
 
@@ -19,8 +23,11 @@ use crate::{
 
 /// Canonical sorted list of tools classified as strictly read-only.
 ///
-/// Fail-closed (`CS-34`): any tool name not listed here (including unknown, custom, or MCP tools)
-/// is treated as potentially mutating and stripped whenever `read_only` is active.
+/// Fail-closed (`CS-34`): any tool name not listed here (including unknown, custom, network, or
+/// MCP tools) is treated as potentially mutating or secret/network-requiring and stripped whenever
+/// `read_only` is active. Includes `mesh` and `swarm` (`crate::command::TOOL_NAMES`) so read-only
+/// agents can exchange swarm messages and, when permitted by [`MeshCap::SPAWN_WORKER`], spawn
+/// read-only children (for example, `reviewer` delegating to `scout`).
 pub const READ_ONLY_TOOL_NAMES: &[&str] = &[
     "ask",
     "ast_grep",
@@ -32,6 +39,7 @@ pub const READ_ONLY_TOOL_NAMES: &[&str] = &[
     "grep",
     "impact",
     "list_dir",
+    "mesh",
     "notes",
     "read",
     "read_file",
@@ -40,20 +48,11 @@ pub const READ_ONLY_TOOL_NAMES: &[&str] = &[
     "slice",
     "stat",
     "survey",
+    "swarm",
     "todo",
     "wait",
-    "web_search",
     "yield",
 ];
-
-/// Tool identifiers that invoke subagent spawning; stripped whenever further spawning is blocked.
-pub const SPAWN_TOOL_NAMES: &[&str] = &["spawn", "task"];
-
-/// Mesh capabilities permitted for strictly read-only subagents (mutations/admin stripped).
-const READ_ONLY_MESH_CAP_MASK: MeshCap = MeshCap::DISCOVER
-    .union(MeshCap::INVOKE_TOOL)
-    .union(MeshCap::SEND_A2A)
-    .union(MeshCap::SPAWN_WORKER);
 
 /// Returns `true` iff `tool` is in the strict fail-closed [`READ_ONLY_TOOL_NAMES`] allowlist.
 pub fn is_read_only_tool(tool: &ToolName) -> bool {
@@ -192,12 +191,11 @@ pub struct AttenuatedSpawnRights {
     pub read_only: bool,
     /// Attenuated resource-scoped capabilities (`⊆ parent.granted_capabilities`).
     pub capabilities: Vec<CapabilitySpec>,
-    /// Attenuated mesh capabilities (`⊆ parent.granted_mesh_caps`).
+    /// Attenuated mesh capabilities (`⊆ parent.granted_mesh_caps ∩ (MeshCap::worker() [| SPAWN_WORKER])`).
     pub mesh_caps: MeshCap,
     /// Effective tool allowlist (`⊆ parent.granted_tools`, strictly read-only if `read_only`).
     pub tools: BTreeSet<ToolName>,
-    /// Tools declared by the profile that were stripped by parent bounds, `read_only`, or spawn
-    /// depth limits.
+    /// Tools declared by the profile that were stripped by parent bounds or `read_only`.
     pub stripped_tools: BTreeSet<ToolName>,
     /// Effective skills (`⊆ parent.granted_skills`).
     pub skills: BTreeSet<SkillSelector>,
@@ -231,7 +229,7 @@ impl AttenuatedSpawnRights {
         }
     }
 
-    /// Verify the mathematical non-amplification invariant `G_subagent ⊆ G_parent` (`R13`).
+    /// Verify the non-amplification invariant `G_subagent ⊆ G_parent` (`R13`).
     pub fn is_strictly_within(&self, parent: &ParentSpawnContext) -> bool {
         let parent_cap = parent.max_spawn_depth.min(MAX_SPAWN_DEPTH_CAP);
         let parent_effective_depth = parent
@@ -241,6 +239,15 @@ impl AttenuatedSpawnRights {
             return false;
         }
         if !parent.granted_mesh_caps.contains(self.mesh_caps) {
+            return false;
+        }
+        let max_worker_caps =
+            if self.remaining_spawn_depth == 0 || self.allowed_spawn_targets.is_none() {
+                MeshCap::worker()
+            } else {
+                MeshCap::worker().union(MeshCap::SPAWN_WORKER)
+            };
+        if !max_worker_caps.contains(self.mesh_caps) {
             return false;
         }
         if !self.tools.is_subset(&parent.granted_tools) {
@@ -254,9 +261,6 @@ impl AttenuatedSpawnRights {
                 return false;
             }
             if !self.capabilities.iter().all(is_read_only_capability) {
-                return false;
-            }
-            if !READ_ONLY_MESH_CAP_MASK.contains(self.mesh_caps) {
                 return false;
             }
         }
@@ -316,9 +320,13 @@ impl AttenuatedSpawnRights {
 /// 3. `max(parent.current_depth, parent.ancestor_profiles.len()) < min(parent.max_spawn_depth, MAX_SPAWN_DEPTH_CAP)`.
 /// 4. `parent.allowed_spawn_targets` permits `profile.name`.
 /// 5. Monotonic `read_only = parent.read_only || profile.read_only`: when `true`, strips all
-///    write/shell/mutate [`CapabilitySpec`]s, non-read-only tools, and mutating [`MeshCap`]s.
-/// 6. Strict intersection of tools, skills, spawn targets, mesh capabilities, and spawn depth,
-///    including decrementing top-level `CapabilitySpec::Delegate.max_depth` on every spawn hop.
+///    write/shell/network/secret/mutate [`CapabilitySpec`]s and non-read-only tools.
+/// 6. Least-privilege mesh capabilities: starts from [`MeshCap::worker()`], adds
+///    [`MeshCap::SPAWN_WORKER`] only when the child may spawn further, and intersects with
+///    `parent.granted_mesh_caps` (never forwarding `admin-policy`, `route-relay`,
+///    `expose-service`, or `invoke-tool`).
+/// 7. Strict intersection of tools, skills, spawn targets, and spawn depth, including
+///    decrementing top-level `CapabilitySpec::Delegate.max_depth` on every spawn hop.
 pub fn attenuate_rights_for_profile(
     parent: &ParentSpawnContext,
     profile: &AgentProfile,
@@ -396,7 +404,6 @@ pub fn attenuate_rights_for_profile(
         &parent.granted_tools,
         &profile.tool_allowlist,
         effective_read_only,
-        can_spawn_further,
     );
 
     let capabilities = attenuate_capabilities(
@@ -408,16 +415,11 @@ pub fn attenuate_rights_for_profile(
         usize::from(MAX_SPAWN_DEPTH_CAP),
     );
 
-    let mut mesh_mask = MeshCap::ALL;
-    if effective_read_only {
-        mesh_mask = mesh_mask.intersection(READ_ONLY_MESH_CAP_MASK);
-    }
-    if !can_spawn_further {
-        mesh_mask = remove_mesh_cap(mesh_mask, MeshCap::SPAWN_WORKER);
-    }
-    if tools.is_empty() {
-        mesh_mask = remove_mesh_cap(mesh_mask, MeshCap::INVOKE_TOOL);
-    }
+    let mesh_mask = if can_spawn_further {
+        MeshCap::worker().union(MeshCap::SPAWN_WORKER)
+    } else {
+        MeshCap::worker()
+    };
     let mesh_caps = parent.granted_mesh_caps.intersection(mesh_mask);
 
     let skills = profile.skill_allowlist.attenuate(&parent.granted_skills);
@@ -447,7 +449,6 @@ fn attenuate_tools(
     parent_tools: &BTreeSet<ToolName>,
     profile_allowlist: &ToolAllowlist,
     read_only: bool,
-    can_spawn_further: bool,
 ) -> (BTreeSet<ToolName>, BTreeSet<ToolName>) {
     let mut effective: BTreeSet<ToolName> = match profile_allowlist {
         ToolAllowlist::InheritParent => parent_tools.clone(),
@@ -456,9 +457,6 @@ fn attenuate_tools(
 
     if read_only {
         effective.retain(is_read_only_tool);
-    }
-    if !can_spawn_further {
-        effective.retain(|tool| !SPAWN_TOOL_NAMES.contains(&tool.as_str()));
     }
 
     let stripped = match profile_allowlist {
@@ -547,22 +545,6 @@ fn attenuate_capabilities(
     out
 }
 
-fn remove_mesh_cap(set: MeshCap, removed: MeshCap) -> MeshCap {
-    let all_bits = [
-        MeshCap::DISCOVER,
-        MeshCap::INVOKE_TOOL,
-        MeshCap::SEND_A2A,
-        MeshCap::SPAWN_WORKER,
-        MeshCap::EXPOSE_SERVICE,
-        MeshCap::ROUTE_RELAY,
-        MeshCap::ADMIN_POLICY,
-    ];
-    all_bits
-        .into_iter()
-        .filter(|cap| set.contains(*cap) && !removed.contains(*cap))
-        .fold(MeshCap::NONE, MeshCap::union)
-}
-
 fn capability_subsumed_by(
     child: &CapabilitySpec,
     parent: &CapabilitySpec,
@@ -609,6 +591,45 @@ fn capability_subsumed_by(
                 })
             })
         }
-        _ => child == parent,
+        (
+            CapabilitySpec::FsRead { .. }
+            | CapabilitySpec::FsWrite { .. }
+            | CapabilitySpec::ProcessSpawn { .. }
+            | CapabilitySpec::NetworkConnect { .. }
+            | CapabilitySpec::SecretUse { .. }
+            | CapabilitySpec::SessionRead { .. }
+            | CapabilitySpec::SessionAppend { .. }
+            | CapabilitySpec::ArtifactRead { .. },
+            CapabilitySpec::FsRead { .. }
+            | CapabilitySpec::FsWrite { .. }
+            | CapabilitySpec::ProcessSpawn { .. }
+            | CapabilitySpec::NetworkConnect { .. }
+            | CapabilitySpec::SecretUse { .. }
+            | CapabilitySpec::SessionRead { .. }
+            | CapabilitySpec::SessionAppend { .. }
+            | CapabilitySpec::ArtifactRead { .. },
+        ) => child == parent,
+        (
+            CapabilitySpec::Delegate { .. },
+            CapabilitySpec::FsRead { .. }
+            | CapabilitySpec::FsWrite { .. }
+            | CapabilitySpec::ProcessSpawn { .. }
+            | CapabilitySpec::NetworkConnect { .. }
+            | CapabilitySpec::SecretUse { .. }
+            | CapabilitySpec::SessionRead { .. }
+            | CapabilitySpec::SessionAppend { .. }
+            | CapabilitySpec::ArtifactRead { .. },
+        )
+        | (
+            CapabilitySpec::FsRead { .. }
+            | CapabilitySpec::FsWrite { .. }
+            | CapabilitySpec::ProcessSpawn { .. }
+            | CapabilitySpec::NetworkConnect { .. }
+            | CapabilitySpec::SecretUse { .. }
+            | CapabilitySpec::SessionRead { .. }
+            | CapabilitySpec::SessionAppend { .. }
+            | CapabilitySpec::ArtifactRead { .. },
+            CapabilitySpec::Delegate { .. },
+        ) => false,
     }
 }

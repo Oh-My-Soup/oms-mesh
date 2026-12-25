@@ -136,11 +136,12 @@ fn read_only_profile_strips_write_shell_mutate_capabilities_and_tools() {
     assert!(scout_rights.is_strictly_within(&parent));
     assert!(scout_rights.read_only);
     assert_eq!(scout_rights.tools, tool_set(&["read", "grep"]));
+    assert_eq!(scout_rights.mesh_caps, MeshCap::worker());
     assert!(!scout_rights.mesh_caps.contains(MeshCap::SPAWN_WORKER));
     assert!(!scout_rights.mesh_caps.contains(MeshCap::ADMIN_POLICY));
     assert!(!scout_rights.mesh_caps.contains(MeshCap::EXPOSE_SERVICE));
     assert!(!scout_rights.mesh_caps.contains(MeshCap::ROUTE_RELAY));
-    assert!(scout_rights.mesh_caps.contains(MeshCap::INVOKE_TOOL));
+    assert!(!scout_rights.mesh_caps.contains(MeshCap::INVOKE_TOOL));
     assert_eq!(scout_rights.remaining_spawn_depth, 0);
     assert_eq!(scout_rights.allowed_spawn_targets, SpawnTargets::None);
     assert!(
@@ -228,7 +229,7 @@ fn project_profile_requesting_write_and_shell_under_read_only_parent_intersects_
     )));
 
     // A project profile requesting ONLY write/shell under a read-only parent gets zero tools and
-    // loses `INVOKE_TOOL`.
+    // only basic worker mesh caps (never `INVOKE_TOOL`, `SPAWN_WORKER`, or admin caps).
     let write_only_profile = custom_profile(
         "shell-only",
         false,
@@ -243,6 +244,7 @@ fn project_profile_requesting_write_and_shell_under_read_only_parent_intersects_
     assert!(stripped.is_strictly_within(&read_only_parent));
     assert!(stripped.read_only);
     assert!(stripped.tools.is_empty());
+    assert_eq!(stripped.mesh_caps, MeshCap::worker());
     assert!(!stripped.mesh_caps.contains(MeshCap::INVOKE_TOOL));
     assert!(stripped.capabilities.iter().all(is_read_only_capability));
 }
@@ -738,4 +740,141 @@ fn spawn_depth_enforcement_clamps_against_effective_ancestor_chain_length() {
             max_depth: 5,
         })
     );
+}
+
+#[test]
+fn mutable_subagents_receive_only_worker_caps_plus_optional_spawn_never_admin_relay_or_expose() {
+    let root = ParentSpawnContext::root(
+        2,
+        false,
+        full_capabilities(),
+        tool_set(&["read", "write", "edit", "swarm"]),
+    );
+
+    // Non-read-only `task` (can spawn) gets ONLY `MeshCap::worker() | SPAWN_WORKER`.
+    let task = bundled_profile(&profile_name("task")).unwrap();
+    let task_rights = attenuate_rights_for_profile(&root, &task).unwrap();
+    assert!(task_rights.is_strictly_within(&root));
+    assert!(!task_rights.read_only);
+    assert_eq!(
+        task_rights.mesh_caps,
+        MeshCap::worker().union(MeshCap::SPAWN_WORKER)
+    );
+    for forbidden in [
+        MeshCap::ADMIN_POLICY,
+        MeshCap::ROUTE_RELAY,
+        MeshCap::EXPOSE_SERVICE,
+        MeshCap::INVOKE_TOOL,
+    ] {
+        assert!(
+            !task_rights.mesh_caps.contains(forbidden),
+            "mutable `task` subagent must never inherit {forbidden:?}"
+        );
+    }
+
+    // Tampered child carrying `ADMIN_POLICY` fails `is_strictly_within`.
+    let mut escalated_caps = task_rights;
+    escalated_caps.mesh_caps = escalated_caps.mesh_caps.union(MeshCap::ADMIN_POLICY);
+    assert!(!escalated_caps.is_strictly_within(&root));
+
+    // Non-read-only `sonic` (cannot spawn) gets ONLY `MeshCap::worker()`.
+    let sonic = bundled_profile(&profile_name("sonic")).unwrap();
+    let sonic_rights = attenuate_rights_for_profile(&root, &sonic).unwrap();
+    assert!(sonic_rights.is_strictly_within(&root));
+    assert!(!sonic_rights.read_only);
+    assert_eq!(sonic_rights.mesh_caps, MeshCap::worker());
+    assert!(!sonic_rights.mesh_caps.contains(MeshCap::SPAWN_WORKER));
+
+    // Intersection with a narrower parent mesh cap set never widens beyond parent.
+    let mut narrow_parent = root;
+    narrow_parent.granted_mesh_caps = MeshCap::DISCOVER | MeshCap::SPAWN_WORKER;
+    let narrow_task = attenuate_rights_for_profile(&narrow_parent, &task).unwrap();
+    assert!(narrow_task.is_strictly_within(&narrow_parent));
+    assert_eq!(
+        narrow_task.mesh_caps,
+        MeshCap::DISCOVER | MeshCap::SPAWN_WORKER
+    );
+    assert!(!narrow_task.mesh_caps.contains(MeshCap::SEND_A2A));
+}
+
+#[test]
+fn reviewer_retains_swarm_tool_to_delegate_to_scout_and_keeps_swarm_when_spawn_depth_exhausted() {
+    let root = ParentSpawnContext::root(
+        2,
+        false,
+        full_capabilities(),
+        tool_set(&["read", "grep", "swarm", "mesh", "write"]),
+    );
+    let reviewer = bundled_profile(&profile_name("reviewer")).unwrap();
+    let scout = bundled_profile(&profile_name("scout")).unwrap();
+
+    let reviewer_rights = attenuate_rights_for_profile(&root, &reviewer).unwrap();
+    assert!(reviewer_rights.is_strictly_within(&root));
+    assert!(reviewer_rights.read_only);
+    assert!(reviewer_rights.tools.contains(&tool_name("swarm")));
+    assert_eq!(
+        reviewer_rights.mesh_caps,
+        MeshCap::worker().union(MeshCap::SPAWN_WORKER)
+    );
+
+    // `reviewer` can actually delegate to `scout`.
+    let scout_rights =
+        attenuate_rights_for_profile(&reviewer_rights.to_child_context(), &scout).unwrap();
+    assert!(scout_rights.is_strictly_within(&reviewer_rights.to_child_context()));
+    assert_eq!(scout_rights.mesh_caps, MeshCap::worker());
+
+    // When `reviewer` cannot spawn further (depth 1 parent), it loses `SPAWN_WORKER` but retains
+    // `swarm` so it can still send messages.
+    let shallow_root = ParentSpawnContext::root(
+        1,
+        false,
+        full_capabilities(),
+        tool_set(&["read", "grep", "swarm"]),
+    );
+    let shallow_reviewer = attenuate_rights_for_profile(&shallow_root, &reviewer).unwrap();
+    assert!(shallow_reviewer.is_strictly_within(&shallow_root));
+    assert_eq!(shallow_reviewer.remaining_spawn_depth, 0);
+    assert_eq!(shallow_reviewer.mesh_caps, MeshCap::worker());
+    assert!(!shallow_reviewer.mesh_caps.contains(MeshCap::SPAWN_WORKER));
+    assert!(shallow_reviewer.tools.contains(&tool_name("swarm")));
+}
+
+#[test]
+fn read_only_profiles_strip_web_search_alongside_network_and_secret_capabilities() {
+    let parent = ParentSpawnContext::root(
+        2,
+        false,
+        full_capabilities(),
+        tool_set(&["read", "grep", "swarm", "web_search"]),
+    );
+
+    for name in ["scout", "reviewer", "security-reviewer"] {
+        let profile = bundled_profile(&profile_name(name)).unwrap();
+        let rights = attenuate_rights_for_profile(&parent, &profile).unwrap();
+        assert!(rights.is_strictly_within(&parent));
+        assert!(
+            !rights.tools.contains(&tool_name("web_search")),
+            "{name} must not receive `web_search` without NetworkConnect/SecretUse"
+        );
+        assert!(!rights.capabilities.iter().any(|cap| matches!(
+            cap,
+            CapabilitySpec::NetworkConnect { .. } | CapabilitySpec::SecretUse { .. }
+        )));
+    }
+
+    // Even a custom read-only profile explicitly listing `web_search` has it stripped.
+    let custom_ro = custom_profile(
+        "web-reader",
+        true,
+        0,
+        SpawnTargets::None,
+        ToolAllowlist::AllowOnly {
+            tools: tool_set(&["read", "web_search"]),
+        },
+        AgentProfileSource::User,
+    );
+    let rights = attenuate_rights_for_profile(&parent, &custom_ro).unwrap();
+    assert!(rights.is_strictly_within(&parent));
+    assert_eq!(rights.tools, tool_set(&["read"]));
+    assert!(rights.stripped_tools.contains(&tool_name("web_search")));
 }

@@ -1,20 +1,16 @@
-//! Registry of active OMS agent profiles with operator model overrides, disable lists, and
-//! bundled profile unpacking.
+//! Registry of active OMS agent profiles with operator model overrides and disable lists.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use oms_contracts::ModelRole;
 use serde::Serialize;
 
-use super::discovery::discover_profiles_with_baselines;
+use super::discovery::{DiscoveredState, discover_profiles_with_baselines};
 use crate::profiles::{
     AgentProfile, AgentProfileName, AgentProfileSource, AttenuatedSpawnRights, DiscoveryConfig,
-    DiscoveryWarning, MAX_REGISTRY_PROFILES, ModelOverride, ParentSpawnContext, ProfileError,
-    SpawnDenial, UnpackOptions, UnpackReport, attenuate_rights_for_profile, bundled_profiles,
-    check_non_escalation, unpack_bundled_profiles, unpack_bundled_profiles_with_options,
+    DiscoveryWarning, EscalationReason, MAX_REGISTRY_PROFILES, ModelOverride, ParentSpawnContext,
+    ProfileError, SpawnDenial, attenuate_rights_for_profile, bundled_profiles,
+    check_non_escalation, is_project_protected_profile,
 };
 
 /// Operator-supplied model selection override for a named agent profile.
@@ -61,6 +57,7 @@ pub enum EffectiveModel {
 pub struct AgentProfileRegistry {
     profiles: BTreeMap<AgentProfileName, AgentProfile>,
     trusted_baselines: BTreeMap<AgentProfileName, AgentProfile>,
+    failed_user_profiles: BTreeSet<AgentProfileName>,
     agent_model_overrides: BTreeMap<AgentProfileName, ModelSelectionOverride>,
     disabled_agents: BTreeSet<AgentProfileName>,
     discovery_warnings: Vec<DiscoveryWarning>,
@@ -83,6 +80,7 @@ impl AgentProfileRegistry {
         Self {
             profiles,
             trusted_baselines,
+            failed_user_profiles: BTreeSet::new(),
             agent_model_overrides: BTreeMap::new(),
             disabled_agents: BTreeSet::new(),
             discovery_warnings: Vec::new(),
@@ -91,6 +89,9 @@ impl AgentProfileRegistry {
 
     /// Discover profiles from Bundled, User, and Project tiers and apply `config`'s operator
     /// overrides and disabled-agent list.
+    ///
+    /// Fails closed (`Err`) when a profile directory is unreadable, a symlink, or exceeds scan
+    /// bounds; any individual `<name>.md` profile that fails to load is disabled automatically.
     pub fn discover(config: &DiscoveryConfig) -> Result<Self, ProfileError> {
         if config.agent_model_overrides.len() > MAX_REGISTRY_PROFILES {
             return Err(ProfileError::LimitReached {
@@ -104,32 +105,69 @@ impl AgentProfileRegistry {
                 limit: MAX_REGISTRY_PROFILES,
             });
         }
-        let (report, trusted_baselines) = discover_profiles_with_baselines(config);
+        let DiscoveredState {
+            report,
+            trusted_baselines,
+            failed_user_profiles,
+        } = discover_profiles_with_baselines(config)?;
+        let mut disabled_agents = config.disabled_agents.clone();
+        disabled_agents.extend(report.disabled_profiles);
         Ok(Self {
             profiles: report.profiles,
             trusted_baselines,
+            failed_user_profiles,
             agent_model_overrides: config.agent_model_overrides.clone(),
-            disabled_agents: config.disabled_agents.clone(),
+            disabled_agents,
             discovery_warnings: report.warnings,
         })
     }
 
-    /// Register or replace a profile in the registry.
+    /// Register or replace a profile in the registry with an explicit authoritative `source`.
     ///
-    /// Enforces profile validation, [`MAX_REGISTRY_PROFILES`], and strict non-escalation whenever
-    /// a `Project` profile shadows a retained `User` or `Bundled` trusted baseline (even if an
-    /// earlier narrowed `Project` profile is currently active under the same name).
-    pub fn register(&mut self, profile: AgentProfile) -> Result<(), ProfileError> {
+    /// Ignores any pre-existing `profile.source` value (preventing deserialized payloads from
+    /// forging a trusted tier), rejects [`AgentProfileSource::Bundled`], validates bounds, and
+    /// enforces protected-profile and strict non-escalation checks whenever a `Project` profile
+    /// shadows a retained `User` or `Bundled` trusted baseline.
+    pub fn register(
+        &mut self,
+        mut profile: AgentProfile,
+        source: AgentProfileSource,
+    ) -> Result<(), ProfileError> {
         profile.validate()?;
-        if profile.source == AgentProfileSource::Project {
-            if let Some(baseline) = self.trusted_baselines.get(&profile.name) {
-                check_non_escalation(&profile, baseline).map_err(|reason| {
-                    ProfileError::PrivilegeEscalation {
-                        profile: profile.name.clone(),
-                        reason,
-                    }
-                })?;
+        match source {
+            AgentProfileSource::Bundled => {
+                return Err(ProfileError::InvalidField {
+                    field: "source",
+                    reason: "bundled profiles are built-in and cannot be registered dynamically"
+                        .to_owned(),
+                });
             }
+            AgentProfileSource::Project => {
+                if is_project_protected_profile(&profile.name) {
+                    return Err(ProfileError::PrivilegeEscalation {
+                        profile: profile.name,
+                        reason: EscalationReason::ProtectedProfileOverride,
+                    });
+                }
+                if self.failed_user_profiles.contains(&profile.name) {
+                    return Err(ProfileError::InvalidField {
+                        field: "profile",
+                        reason: format!(
+                            "profile `{}` is disabled because its user-tier definition failed to load",
+                            profile.name
+                        ),
+                    });
+                }
+                if let Some(baseline) = self.trusted_baselines.get(&profile.name) {
+                    check_non_escalation(&profile, baseline).map_err(|reason| {
+                        ProfileError::PrivilegeEscalation {
+                            profile: profile.name.clone(),
+                            reason,
+                        }
+                    })?;
+                }
+            }
+            AgentProfileSource::User => {}
         }
         if !self.profiles.contains_key(&profile.name)
             && self.profiles.len() >= MAX_REGISTRY_PROFILES
@@ -139,10 +177,9 @@ impl AgentProfileRegistry {
                 limit: MAX_REGISTRY_PROFILES,
             });
         }
-        if matches!(
-            profile.source,
-            AgentProfileSource::Bundled | AgentProfileSource::User
-        ) {
+        profile.source = source;
+        if source == AgentProfileSource::User {
+            self.failed_user_profiles.remove(&profile.name);
             self.trusted_baselines
                 .insert(profile.name.clone(), profile.clone());
         }
@@ -280,19 +317,5 @@ impl AgentProfileRegistry {
             .get(target)
             .ok_or_else(|| SpawnDenial::UnknownProfile(target.clone()))?;
         attenuate_rights_for_profile(parent, profile)
-    }
-
-    /// Export all bundled profiles into `target_dir` without overwriting existing files
-    /// (backing `oms-next agents unpack`).
-    pub fn unpack_bundled_profiles(target_dir: &Path) -> Result<UnpackReport, ProfileError> {
-        unpack_bundled_profiles(target_dir)
-    }
-
-    /// Export all bundled profiles into `target_dir` with explicit [`UnpackOptions`].
-    pub fn unpack_bundled_profiles_with_options(
-        target_dir: &Path,
-        options: UnpackOptions,
-    ) -> Result<UnpackReport, ProfileError> {
-        unpack_bundled_profiles_with_options(target_dir, options)
     }
 }
