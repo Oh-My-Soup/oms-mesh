@@ -485,3 +485,269 @@ async fn a_node_changes_the_policy_only_if_the_policy_allows_it() {
         .unwrap();
     assert_eq!(desk.node().status().name.as_str(), "desk");
 }
+
+/// A local worker spawned by `main` or another member must keep per-member `allow` rules
+/// (`SubjectPattern::Member`) for both messaging and admin calls, while still respecting explicit
+/// deny rules on its local ancestors.
+#[tokio::test]
+async fn a_spawned_local_worker_keeps_its_per_member_allow_rules_for_messaging_and_admin() {
+    use async_trait::async_trait;
+    use oms_mesh::{
+        channels::{MemberHandle, MemberSpec, WorkerHost},
+        command::MeshCommand,
+        error::ErrorCode,
+        policy::{PolicyRule, SubjectPattern, Target, TargetPattern},
+    };
+    use tokio::sync::mpsc;
+
+    #[derive(Clone)]
+    struct Stage(mpsc::UnboundedSender<MemberHandle>);
+
+    #[async_trait]
+    impl WorkerHost for Stage {
+        async fn start(&self, worker: MemberHandle) -> Result<(), MeshError> {
+            self.0.send(worker).map_err(|_| MeshError::Closed)
+        }
+    }
+
+    let home = home().await;
+    let (sender, mut workers) = mpsc::unbounded_channel();
+    // Laptop joins with NO node-wide allow rules at all.
+    let laptop = join_with(JoinConfig {
+        host: Some(Arc::new(Stage(sender))),
+        ..join_config(&home, invite(&home, "laptop", &[]).await)
+    })
+    .await;
+    let server = join_as_peer(&home, "server").await;
+    let scout = agent(server.bus(), "Scout");
+    scout.begin_turn().unwrap();
+    let release: ChannelName = "#release".parse().unwrap();
+
+    let laptop_id = laptop.node().node();
+    let deployer_addr = MemberAddress::new(laptop_id, "Deployer".parse().unwrap());
+    let admin_addr = MemberAddress::new(laptop_id, "Admin".parse().unwrap());
+    for rule in [
+        PolicyRule::allow(
+            SubjectPattern::Member(deployer_addr.clone()),
+            TargetPattern::Exact(Target::Channel(release.clone())),
+            MeshCap::SEND_A2A,
+        ),
+        PolicyRule::allow(
+            SubjectPattern::Member(deployer_addr),
+            TargetPattern::Exact(Target::Member(scout.address().clone())),
+            MeshCap::SEND_A2A,
+        ),
+        PolicyRule::allow(
+            SubjectPattern::Member(admin_addr),
+            TargetPattern::Exact(Target::Policy),
+            MeshCap::ADMIN_POLICY,
+        ),
+    ] {
+        control_plane(&home).add_rule(rule).await.unwrap();
+    }
+    let rev = control_plane(&home).status().policy.revision;
+    until("policy sync", || {
+        laptop.node().status().policy_revision == rev
+            && server.node().status().policy_revision == rev
+    })
+    .await;
+
+    let main_agent = laptop.bus().register(MemberSpec::main()).unwrap();
+    laptop
+        .node()
+        .execute(
+            main_agent.id(),
+            MeshCommand::parse("add Deployer --caps all deploy").unwrap(),
+        )
+        .await
+        .unwrap();
+    let deployer = soon("deployer", workers.recv()).await.unwrap();
+    next_turn(&deployer).await;
+
+    laptop
+        .node()
+        .execute(
+            main_agent.id(),
+            MeshCommand::parse("add Admin --caps all govern").unwrap(),
+        )
+        .await
+        .unwrap();
+    let admin = soon("admin", workers.recv()).await.unwrap();
+    next_turn(&admin).await;
+
+    // Both per-member allow rules must work for the spawned local workers.
+    let direct = deployer
+        .send(to_member(scout.address(), "shipping now"))
+        .await
+        .unwrap();
+    assert_eq!(direct.undelivered(), None, "{direct:?}");
+    let created = laptop
+        .bus()
+        .create_channel(deployer.id(), release.clone(), "".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(created.remote, RemoteDelivery::Relayed);
+    let channel_post = deployer.send(to("#release", "v1.0")).await.unwrap();
+    assert_eq!(channel_post.remote, RemoteDelivery::Relayed);
+    laptop
+        .node()
+        .execute(admin.id(), MeshCommand::parse("policy bump").unwrap())
+        .await
+        .unwrap();
+
+    // Explicit deny on `main` (the spawner) still blocks both local workers.
+    for (target, cap) in [
+        (
+            TargetPattern::Exact(Target::Channel(release)),
+            MeshCap::SEND_A2A,
+        ),
+        (TargetPattern::Exact(Target::Policy), MeshCap::ADMIN_POLICY),
+    ] {
+        control_plane(&home)
+            .add_rule(PolicyRule::deny(
+                SubjectPattern::Member(main_agent.address().clone()),
+                target,
+                cap,
+            ))
+            .await
+            .unwrap();
+    }
+    let rev = control_plane(&home).status().policy.revision;
+    until("deny sync", || {
+        laptop.node().status().policy_revision == rev
+    })
+    .await;
+    let denied_post = deployer.send(to("#release", "blocked")).await.unwrap_err();
+    assert_eq!(denied_post.code(), ErrorCode::Denied, "{denied_post}");
+    let denied_admin = laptop
+        .node()
+        .execute(admin.id(), MeshCommand::parse("policy bump").unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(denied_admin.code(), ErrorCode::Denied, "{denied_admin}");
+}
+
+/// Remote workers carry a delegated credential rooted at their initiator, so each enrolled host
+/// running those workers must pay from its own wake budget rather than sharing the initiator's.
+#[tokio::test]
+async fn remote_workers_across_enrolled_nodes_each_use_their_hosts_wake_budget() {
+    use std::collections::BTreeSet;
+
+    use async_trait::async_trait;
+    use oms_mesh::{
+        channels::{MemberHandle, MemberSpec, SpawnRequest, WorkerHost},
+        roster::MemberState,
+    };
+    use tokio::sync::mpsc;
+
+    #[derive(Clone)]
+    struct Stage(mpsc::UnboundedSender<MemberHandle>);
+
+    #[async_trait]
+    impl WorkerHost for Stage {
+        async fn start(&self, worker: MemberHandle) -> Result<(), MeshError> {
+            self.0.send(worker).map_err(|_| MeshError::Closed)
+        }
+    }
+
+    let home = home().await;
+    let (sender, mut workers_rx) = mpsc::unbounded_channel();
+    let stage = Stage(sender);
+    let mut hosts = Vec::new();
+    for name in ["alpha", "beta", "gamma"] {
+        let host = join_with(JoinConfig {
+            host: Some(Arc::new(stage.clone())),
+            ..join_config(&home, invite(&home, name, &[("*", MeshCap::ALL)]).await)
+        })
+        .await;
+        hosts.push(host);
+    }
+
+    let lead = home
+        .bus()
+        .register(MemberSpec {
+            answers_automatically: false,
+            capabilities: MeshCap::ALL,
+            ..MemberSpec::worker("Lead".parse().unwrap(), "lead".parse().unwrap())
+        })
+        .unwrap();
+    // Register one anchor member per host so rosters sync to home before spawning.
+    let anchors: Vec<_> = hosts
+        .iter()
+        .map(|host| agent(host.bus(), "Anchor"))
+        .collect();
+    for anchor in &anchors {
+        sees(home.bus(), anchor.address()).await;
+    }
+
+    // Start 24 remote workers (8 on each of the 3 enrolled hosts).
+    let mut remote_workers = Vec::with_capacity(24);
+    for (host_index, host) in hosts.iter().enumerate() {
+        for worker_index in 0..8 {
+            let member = MemberAddress::new(
+                host.node().node(),
+                format!("Worker{host_index}_{worker_index}")
+                    .parse()
+                    .unwrap(),
+            );
+            let request = SpawnRequest {
+                member: member.into(),
+                role: "worker".parse().unwrap(),
+                model: None,
+                task: format!("job {host_index}-{worker_index}").parse().unwrap(),
+                channels: BTreeSet::new(),
+                capabilities: MeshCap::worker(),
+            };
+            home.bus().spawn(lead.id(), request).await.unwrap();
+            let handle = soon("remote worker", workers_rx.recv()).await.unwrap();
+            next_turn(&handle).await;
+            remote_workers.push(handle);
+        }
+    }
+    assert_eq!(remote_workers.len(), 24);
+    assert_eq!(
+        state_of(home.bus(), lead.address()),
+        Some(MemberState::Idle),
+        "lead should be idle before remote workers report back"
+    );
+
+    // Every one of the 24 remote workers reports back and must wake the idle lead.
+    for (index, worker) in remote_workers.iter().enumerate() {
+        worker
+            .finish_turn(TurnOutcome::Finished(format!("result {index}")))
+            .await;
+        let turn = next_turn(&lead).await;
+        assert_eq!(
+            bodies(&turn),
+            [format!("result {index}")],
+            "idle lead missed result {index}"
+        );
+        lead.finish_turn(TurnOutcome::Finished("noted".into()))
+            .await;
+    }
+
+    // Control: a single enrolled host (alpha, which already spent 8 wakes) still hits WAKE_BUDGET
+    // after 12 more wakes (20 total) and cannot start a 21st turn.
+    let alpha_anchor = &anchors[0];
+    alpha_anchor.begin_turn().unwrap();
+    for extra in 8..WAKE_BUDGET {
+        let receipt = alpha_anchor
+            .send(to_member(lead.address(), &format!("extra {extra}")))
+            .await
+            .unwrap();
+        assert_eq!(receipt.undelivered(), None, "extra {extra}");
+        next_turn(&lead).await;
+        lead.finish_turn(TurnOutcome::Finished("noted".into()))
+            .await;
+    }
+    let throttled = alpha_anchor
+        .send(to_member(lead.address(), "one too many"))
+        .await
+        .unwrap();
+    let reason = throttled.undelivered().unwrap();
+    assert!(reason.contains("too many turns"), "{reason}");
+    assert_eq!(
+        state_of(home.bus(), lead.address()),
+        Some(MemberState::Idle)
+    );
+}

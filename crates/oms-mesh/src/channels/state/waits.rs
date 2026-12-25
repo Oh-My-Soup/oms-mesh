@@ -4,16 +4,18 @@ use std::sync::Arc;
 
 use tokio::sync::oneshot;
 
-use super::{BusState, Origin};
+use super::BusState;
 use crate::{
     address::{MemberAddress, MemberId},
     channels::{BusMessage, WaitRequest},
-    error::MeshError,
-    roster::MemberState,
+    error::{ErrorCode, MeshError},
+    identity::NodeId,
+    protocol::{CycleEntry, WaitRefusal},
+    roster::{MemberState, WaitTarget},
     waiting::WaitView,
 };
 
-type WaitResult = Result<Arc<BusMessage>, MeshError>;
+type WaitResult = Result<(Arc<BusMessage>, Option<NodeId>), MeshError>;
 
 /// The one wait of a member.
 #[derive(Debug)]
@@ -65,7 +67,27 @@ impl BusState {
             }
         }
         let target = request.target();
-        WaitView::of_node(self.node, self.all_records()).admit(&address, &target)?;
+        if !matches!(target, WaitTarget::Independent) {
+            if let Err(error) = self.check_credential(id, now_ms) {
+                if error.code() == ErrorCode::StaleCredential {
+                    return Err(error);
+                }
+            }
+        }
+        if let WaitTarget::Member(member) = &target {
+            if !self.can_wait_for(id, member, now_ms) {
+                return Err(MeshError::not_found("member", member));
+            }
+        }
+        if let Err(error) =
+            WaitView::of_node(self.node, self.all_records()).admit(&address, &target)
+        {
+            let sanitized = match WaitRefusal::of(&error) {
+                Some(refusal) => self.sanitize_wait_refusal(id, refusal, now_ms).into(),
+                None => error,
+            };
+            return Err(sanitized);
+        }
         let ticket = self.next_number()?;
         let (resolve, result) = oneshot::channel();
         let (_, live) = self.live(id)?;
@@ -115,13 +137,39 @@ impl BusState {
     }
 
     /// Puts a message back that ended a wait whose caller was gone already.
-    pub(in crate::channels) fn return_message(&mut self, id: &MemberId, message: &Arc<BusMessage>) {
-        let origin = if message.from.node == self.node {
-            Origin::Local
-        } else {
-            Origin::Remote
-        };
-        self.enqueue(id, message, true, false, origin);
+    pub(in crate::channels) fn return_message(
+        &mut self,
+        id: &MemberId,
+        message: &Arc<BusMessage>,
+        wake_source: Option<NodeId>,
+    ) {
+        self.enqueue(id, message, true, false, wake_source);
+    }
+
+    /// Hides members in a wait cycle that `viewer` may not `DISCOVER`, matching how the router
+    /// sanitizes cross-node wait refusals.
+    pub(in crate::channels) fn sanitize_wait_refusal(
+        &self,
+        viewer: &MemberId,
+        refusal: WaitRefusal,
+        now_ms: u64,
+    ) -> WaitRefusal {
+        match refusal {
+            WaitRefusal::Cycle(entries) => WaitRefusal::Cycle(
+                entries
+                    .into_iter()
+                    .map(|entry| match entry {
+                        CycleEntry::Member(address)
+                            if !self.can_discover(viewer, &address, now_ms) =>
+                        {
+                            CycleEntry::Hidden
+                        }
+                        shown => shown,
+                    })
+                    .collect(),
+            ),
+            other => other,
+        }
     }
 
     /// Ends each wait on this node that nobody can end any more. Has to be called whenever a member
@@ -129,9 +177,16 @@ impl BusState {
     pub(in crate::channels) fn end_hanging_waits(&mut self, now_ms: u64) {
         let hopeless = WaitView::of_node(self.node, self.all_records()).hopeless();
         for (address, reason) in hopeless {
-            if address.node == self.node {
-                self.refuse_wait(&address.member, reason, now_ms);
+            if address.node != self.node {
+                continue;
             }
+            let sanitized = match WaitRefusal::of(&reason) {
+                Some(refusal) => self
+                    .sanitize_wait_refusal(&address.member, refusal, now_ms)
+                    .into(),
+                None => reason,
+            };
+            self.refuse_wait(&address.member, sanitized, now_ms);
         }
     }
 }

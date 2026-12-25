@@ -15,7 +15,10 @@ use crate::{
 };
 #[cfg(verus_only)]
 use crate::{
-    chain::{allowed_member_spec, chain_valid_spec, hop_attenuates_spec, participant_denied_spec},
+    chain::{
+        allowed_member_spec, chain_valid_spec, delegation_hops_spec, delegator_denied_spec,
+        hop_attenuates_spec, is_self_hop_spec, participant_denied_spec, stays_with_root_spec,
+    },
     fence::fenced_spec,
     pattern::{pattern_covered_spec, scope_admits_spec, scope_within_spec},
     policy::{allowed_caps_spec, denied_spec},
@@ -152,6 +155,7 @@ fn pass_on(from: PrincipalId, to: PrincipalId, caps: CapSet) -> (hops: Vec<Deleg
         hops@[0].signer == from,
         hops@[0].delegate == to,
         hops@[0].agent is None,
+        hops@[0].delegators@.len() == 0,
         hops@[0].caps == caps,
         hops@[0].scope@.len() == 1,
         hops@[0].scope@[0] matches Pattern::Exact(text) && text@ == seq![35u8],
@@ -169,6 +173,7 @@ fn pass_on(from: PrincipalId, to: PrincipalId, caps: CapSet) -> (hops: Vec<Deleg
             signer: from,
             delegate: to,
             agent: None,
+            delegators: Vec::new(),
             caps,
             scope,
             not_after_ms: 500,
@@ -207,7 +212,12 @@ pub fn verified_trace_delegation() -> (res: (
     let mut rules: Vec<PolicyRule> = Vec::new();
     rules.push(allow_read(alice));
     proof {
+        reveal_with_fuel(delegation_hops_spec, 3);
         assert(1u32 & 1u32 == 1u32) by (bit_vector);
+        assert(hops@.drop_last() =~= Seq::<DelegationHop>::empty());
+        assert(hops@.last() == hops@[0]);
+        assert(!is_self_hop_spec(hops@[0]));
+        assert(delegation_hops_spec(hops@) == 1);
         assert(root.scope@[0].covers_spec(hops@[0].scope@[0]));
         assert(pattern_covered_spec(root.scope@, hops@[0].scope@[0]));
         assert(scope_within_spec(hops@[0].scope@, root.scope@));
@@ -215,7 +225,8 @@ pub fn verified_trace_delegation() -> (res: (
         assert(chain_valid_spec(root, hops@, fence, 100));
         assert(hops@[0].scope@[0].matches_spec(target@));
         assert(scope_admits_spec(hops@[0].scope@, target@));
-        assert(allowed_member_spec(hops@, member@) =~= Seq::<u8>::empty());
+        assert(!stays_with_root_spec(root, hops@));
+        assert(allowed_member_spec(root, hops@, member@) =~= Seq::<u8>::empty());
         lemma_one_rule_allows_read(rules@, alice, target@);
         assert forall|count: int| 0 <= count <= hops@.len() implies !(
         #[trigger] participant_denied_spec(
@@ -244,6 +255,11 @@ pub fn verified_trace_delegation() -> (res: (
 
     let greedy = pass_on(alice, bob, CapSet(READ | WRITE));
     proof {
+        reveal_with_fuel(delegation_hops_spec, 3);
+        assert(greedy@.drop_last() =~= Seq::<DelegationHop>::empty());
+        assert(greedy@.last() == greedy@[0]);
+        assert(!is_self_hop_spec(greedy@[0]));
+        assert(delegation_hops_spec(greedy@) == 1);
         assert((1u32 | 2u32) & 1u32 != (1u32 | 2u32)) by (bit_vector);
         assert(root.scope@[0].covers_spec(greedy@[0].scope@[0]));
         assert(pattern_covered_spec(root.scope@, greedy@[0].scope@[0]));
@@ -256,6 +272,158 @@ pub fn verified_trace_delegation() -> (res: (
     assert(fenced_spec(fence.fences@, hops@[0].delegate, root.revocation_epoch));
     let revoked = evaluate_chain(&root, hops.as_slice(), &fence, 100);
     (used, escalated, revoked)
+}
+
+/// A credential with a recorded delegator can still be used when a deny rule targets another
+/// member, and is refused once a deny rule targets the recorded delegator.
+pub fn verified_trace_delegator_deny() -> (res: (
+    Result<EffectiveGrant, MeshKernelError>,
+    Result<EffectiveGrant, MeshKernelError>,
+))
+    ensures
+        res.0 matches Ok(grant) && grant.caps == CapSet(READ) && grant.not_after_ms == 500
+            && grant.hops == 1,
+        res.1 is Err,
+{
+    let alice = PrincipalId::from_fill(1);
+    let bob = PrincipalId::from_fill(2);
+    assert(alice.0@[0] != bob.0@[0]);
+    let root = root_for(alice);
+    let mut exact: Vec<u8> = Vec::new();
+    exact.push(35);
+    assert(exact@ =~= seq![35u8]);
+    let mut scope: Vec<Pattern> = Vec::new();
+    scope.push(Pattern::Exact(exact));
+    let mut delegator: Vec<u8> = Vec::new();
+    delegator.push(97);
+    assert(delegator@ =~= seq![97u8]);
+    let mut delegators: Vec<Vec<u8>> = Vec::new();
+    delegators.push(delegator);
+    let mut hops: Vec<DelegationHop> = Vec::new();
+    hops.push(
+        DelegationHop {
+            signer: alice,
+            delegate: bob,
+            agent: None,
+            delegators,
+            caps: CapSet(READ),
+            scope,
+            not_after_ms: 500,
+            task: None,
+        },
+    );
+    let fence = FenceState::new();
+    let member: Vec<u8> = Vec::new();
+    assert(member@ =~= Seq::<u8>::empty());
+    let mut target: Vec<u8> = Vec::new();
+    target.push(35);
+    assert(target@ =~= seq![35u8]);
+    let mut other_member: Vec<u8> = Vec::new();
+    other_member.push(98);
+    assert(other_member@ =~= seq![98u8]);
+    let mut rules: Vec<PolicyRule> = Vec::new();
+    rules.push(allow_read(alice));
+    rules.push(
+        PolicyRule {
+            effect: RuleEffect::Deny,
+            subject: SubjectPattern::Member { principal: alice, member: other_member },
+            target: Pattern::Any,
+            caps: CapSet(READ),
+        },
+    );
+    proof {
+        reveal_with_fuel(delegation_hops_spec, 3);
+        assert(1u32 & 1u32 == 1u32) by (bit_vector);
+        assert(hops@.drop_last() =~= Seq::<DelegationHop>::empty());
+        assert(hops@.last() == hops@[0]);
+        assert(!is_self_hop_spec(hops@[0]));
+        assert(delegation_hops_spec(hops@) == 1);
+        assert(root.scope@[0].covers_spec(hops@[0].scope@[0]));
+        assert(pattern_covered_spec(root.scope@, hops@[0].scope@[0]));
+        assert(scope_within_spec(hops@[0].scope@, root.scope@));
+        assert(hop_attenuates_spec(root, hops@, 0));
+        assert(chain_valid_spec(root, hops@, fence, 100));
+        assert(hops@[0].scope@[0].matches_spec(target@));
+        assert(scope_admits_spec(hops@[0].scope@, target@));
+        assert(!stays_with_root_spec(root, hops@));
+        assert(allowed_member_spec(root, hops@, member@) =~= Seq::<u8>::empty());
+        assert(rules@.drop_last().len() == 1);
+        assert(rules@.drop_last()[0] == rules@[0]);
+        lemma_one_rule_allows_read(rules@.drop_last(), alice, target@);
+        reveal_with_fuel(allowed_caps_spec, 2);
+        assert(rules@.last() == rules@[1]);
+        assert(CapSet(READ).subset_of_spec(allowed_caps_spec(rules@, alice, Seq::empty(), target@)));
+        assert(member@.len() == 0);
+        assert(!rules@[1].denies_spec(alice, member@, target@, CapSet(READ)));
+        assert(!rules@[1].denies_spec(bob, member@, target@, CapSet(READ)));
+        assert(hops@[0].delegators@[0]@[0] != 98u8);
+        assert(hops@[0].delegators@[0]@ != seq![98u8]);
+        assert(!rules@[1].denies_spec(alice, hops@[0].delegators@[0]@, target@, CapSet(READ)));
+        assert(!denied_spec(rules@, alice, member@, target@, CapSet(READ)));
+        assert(!denied_spec(rules@, bob, member@, target@, CapSet(READ)));
+        assert(!denied_spec(rules@, alice, hops@[0].delegators@[0]@, target@, CapSet(READ)));
+        assert forall|count: int| 0 <= count <= hops@.len() implies !(
+        #[trigger] participant_denied_spec(
+            rules@,
+            root,
+            hops@,
+            count,
+            member@,
+            target@,
+            CapSet(READ),
+        )) by {};
+        assert(!delegator_denied_spec(rules@, hops@[0], target@, CapSet(READ)));
+    }
+    let allowed = authorize_request(
+        rules.as_slice(),
+        &root,
+        hops.as_slice(),
+        &fence,
+        100,
+        Access {
+            member: member.as_slice(),
+            target: target.as_slice(),
+            requested: CapSet(READ),
+            task: None,
+        },
+    );
+
+    let mut denied_delegator: Vec<u8> = Vec::new();
+    denied_delegator.push(97);
+    assert(denied_delegator@ =~= seq![97u8]);
+    rules.push(
+        PolicyRule {
+            effect: RuleEffect::Deny,
+            subject: SubjectPattern::Member { principal: alice, member: denied_delegator },
+            target: Pattern::Any,
+            caps: CapSet(READ),
+        },
+    );
+    proof {
+        assert(1u32 & 1u32 != 0u32) by (bit_vector);
+        assert(rules@[2].denies_spec(
+            hops@[0].signer,
+            hops@[0].delegators@[0]@,
+            target@,
+            CapSet(READ),
+        ));
+        assert(denied_spec(rules@, hops@[0].signer, hops@[0].delegators@[0]@, target@, CapSet(READ)));
+        assert(delegator_denied_spec(rules@, hops@[0], target@, CapSet(READ)));
+    }
+    let denied = authorize_request(
+        rules.as_slice(),
+        &root,
+        hops.as_slice(),
+        &fence,
+        100,
+        Access {
+            member: member.as_slice(),
+            target: target.as_slice(),
+            requested: CapSet(READ),
+            task: None,
+        },
+    );
+    (allowed, denied)
 }
 
 /// The first wait is admitted. The wait in the other direction would close a cycle.

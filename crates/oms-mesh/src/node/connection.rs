@@ -213,7 +213,9 @@ impl Inner {
             };
             let announcement = Outgoing {
                 from: MemberId::main(),
+                from_key: None,
                 credential: None,
+                local_ancestors: Vec::new(),
                 to: EnvelopeTarget::Channel(channel.name),
                 body: EnvelopeBody::ChannelEvent(event),
             };
@@ -247,6 +249,9 @@ impl Inner {
     ) -> Result<(), MeshError> {
         let router = link.router;
         let mut state = lock(&self.state);
+        if let Some(credential) = &link.credential {
+            state.note_enrolled(credential.subject());
+        }
         state.link = Some(link);
         // Members can send only after this, and then wait for the lock.
         let members = self.bus.connect(Arc::new(NodeUplink::new(self)));
@@ -271,10 +276,11 @@ impl Inner {
             let mut state = lock(&self.state);
             state.link = None;
             state.sessions.clear();
-            (
-                std::mem::take(&mut state.pending),
-                std::mem::take(&mut state.stalled),
-            )
+            let mut pending = std::mem::take(&mut state.pending);
+            let stalled = std::mem::take(&mut state.stalled);
+            self.retain_uncertain_spawns(&mut state, &mut pending);
+            state.ended_confirmed_spawns.clear();
+            (pending, stalled)
         };
         drop((pending, stalled));
         self.bus.disconnect();
@@ -329,7 +335,11 @@ impl Inner {
             .map(|link| link.router)
             .ok_or(MeshError::NotConnected)?;
         let credential = self.check_router(router, Some(credential))?;
-        if let Some(link) = &mut lock(&self.state).link {
+        let mut state = lock(&self.state);
+        if let Some(token) = &credential {
+            state.note_enrolled(token.subject());
+        }
+        if let Some(link) = &mut state.link {
             link.credential = credential;
             link.stale_since_ms = None;
         }
@@ -414,7 +424,13 @@ impl Inner {
             };
             let is_good = {
                 let state = lock(&self.state);
-                self.check_own_credential(&state).is_ok() && !self.precedes_revocation(&state)
+                let has_stalled_own = state
+                    .stalled
+                    .iter()
+                    .any(super::outgoing::Letter::has_node_credential);
+                !has_stalled_own
+                    && self.check_own_credential(&state).is_ok()
+                    && !self.precedes_revocation(&state)
             };
             if is_good && !is_due {
                 self.resend_stalled(&mut lock(&self.state));
@@ -441,7 +457,7 @@ impl Inner {
 
     /// Gets a new credential, the present policy and the router from the control plane.
     /// Passes the credential on to the router and to workers elsewhere.
-    async fn refresh(&self) -> Result<(), MeshError> {
+    pub(super) async fn refresh(&self) -> Result<(), MeshError> {
         let enrollment = self.control_plane.refresh(&self.identity).await?;
         let router = assigned_router(&self.control_plane, &enrollment);
         let mut state = lock(&self.state);

@@ -17,7 +17,7 @@ use oms_mesh::{
     joined::{JoinConfig, JoinedMesh},
     node::{ServiceCall, ServiceHandler},
     one::{MeshOne, MeshOneConfig},
-    policy::TargetPattern,
+    policy::{PolicyRule, SubjectPattern, TargetPattern},
     protocol::ServiceResponse,
     token::{Attenuation, MeshToken},
 };
@@ -188,6 +188,8 @@ async fn a_guest_cannot_borrow_the_rights_of_the_node_that_runs_it() {
     ] {
         run(desktop, &butler, command).await.unwrap();
     }
+    let server_post = format!("post {}Anchor hello", members_of(&server));
+    let server_add = format!("add {}Visitor help me", members_of(&server));
     for command in [
         "policy show",
         "policy allow * all *",
@@ -201,8 +203,8 @@ async fn a_guest_cannot_borrow_the_rights_of_the_node_that_runs_it() {
         "steer Butler stop",
         "kill Butler",
         "add Helper help me",
-        "post server/Anchor hello",
-        "add server/Visitor help me",
+        server_post.as_str(),
+        server_add.as_str(),
         "expose svc://files",
         "expose svc://files --withdraw",
         "call svc://files list",
@@ -211,6 +213,16 @@ async fn a_guest_cannot_borrow_the_rights_of_the_node_that_runs_it() {
             Err(error) => assert_eq!(error.code(), ErrorCode::Denied, "{command}: {error}"),
             Ok(output) => panic!("{command} should have been refused: {}", output.text),
         }
+    }
+    // Hidden remote node names must not even resolve to a node ID.
+    let server_hex = server.node().node().to_hex();
+    for command in ["post server/Anchor hello", "add server/Visitor help me"] {
+        let error = run(desktop, guest, command).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::NotFound, "{command}: {error}");
+        assert!(
+            !error.to_string().contains(&server_hex),
+            "{command} leaked node ID: {error}"
+        );
     }
 
     let status = run(desktop, guest, "status").await.unwrap().text;
@@ -523,4 +535,439 @@ async fn a_worker_can_be_started_elsewhere_after_the_credential_of_its_node_has_
     lab.bus().spawn(lead.id(), request).await.unwrap();
     let guest = soon("the guest", workers.recv()).await.unwrap();
     assert_eq!(bodies(&next_turn(&guest).await), ["look around"]);
+}
+
+/// Stopping or dropping a guest must never escalate its replies to the host node's credential.
+#[tokio::test]
+async fn an_ended_guest_never_answers_forbidden_targets_with_host_rights() {
+    let visit = Visit::begin().await;
+    let Visit {
+        home,
+        lab,
+        desktop,
+        lead,
+        guest,
+        ..
+    } = visit;
+    let server = join_as_peer(&home, "server").await;
+    let anchor = agent(server.bus(), "Anchor");
+    sees(server.bus(), guest.address()).await;
+    // Finish the initial task turn so the guest is idle when Anchor wakes it.
+    guest
+        .finish_turn(TurnOutcome::Finished("ready".into()))
+        .await;
+    next_turn(&lead).await;
+
+    // Anchor wakes the guest directly; the guest is not permitted to message server/Anchor.
+    anchor.begin_turn().unwrap();
+    let receipt = anchor
+        .send(to_member(guest.address(), "status?"))
+        .await
+        .unwrap();
+    assert_eq!(receipt.undelivered(), None);
+    next_turn(&guest).await;
+
+    // Killing the guest with an attacker-chosen reason must not send that reason to Anchor
+    // under desktop's unrestricted host credential.
+    let target = guest.address().clone().into();
+    lab.bus()
+        .kill(lead.id(), &target, "exfiltrated secret".parse().unwrap())
+        .await
+        .unwrap();
+    tokio::time::sleep(crate::support::QUIET).await;
+    assert_eq!(
+        server.bus().unread_count(anchor.id()),
+        0,
+        "ended guest escalated to desktop's credential and reached server/Anchor"
+    );
+    drop((desktop, guest, anchor, server, lab, home));
+}
+
+/// Without `discover`, a guest must not learn about hidden local/remote members or remote nodes
+/// through name resolution, mentions, or `wait`.
+#[tokio::test]
+async fn a_guest_cannot_probe_hidden_nodes_or_members_through_resolution_mentions_or_waits() {
+    use std::time::Duration;
+
+    use oms_mesh::channels::WaitRequest;
+
+    let visit = Visit::begin().await;
+    let Visit {
+        home,
+        desktop,
+        lead,
+        guest,
+        ..
+    } = &visit;
+    let butler = agent(desktop.bus(), "Butler");
+    let server = join_as_peer(home, "server").await;
+    let anchor = agent(server.bus(), "Anchor");
+    let secret = agent(server.bus(), "Secret");
+    sees(desktop.bus(), anchor.address()).await;
+    sees(desktop.bus(), secret.address()).await;
+
+    let lab_channel = "#lab".parse().unwrap();
+    desktop.bus().join(butler.id(), &lab_channel).unwrap();
+    server.bus().join(secret.id(), &lab_channel).unwrap();
+    until("secret in #lab on desktop", || {
+        desktop.bus().members().iter().any(|record| {
+            record.address() == *secret.address() && record.channels.contains(&lab_channel)
+        })
+    })
+    .await;
+
+    let server_hex = server.node().node().to_hex();
+
+    // 1. Bare hidden remote member name must not produce an `only server/Anchor` hint.
+    let err = run(desktop, guest, "post Anchor hi").await.unwrap_err();
+    let text = err.to_string();
+    assert!(
+        !text.contains("server") && !text.contains("only"),
+        "bare name leaked hidden remote member: {text}"
+    );
+
+    // 2. Hidden remote node name must not resolve to its 64-hex NodeId in any command.
+    let dummy_key = MeshIdentity::generate().unwrap().node_id();
+    for cmd in [
+        "post server/Anchor hi".to_owned(),
+        "add server/Helper hi".to_owned(),
+        "wait server/Anchor".to_owned(),
+        format!("token delegate {dummy_key} --caps send-a2a --scope agent://server/*"),
+    ] {
+        let err = run(desktop, guest, &cmd).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NotFound, "{cmd}: {err}");
+        assert!(
+            !err.to_string().contains(&server_hex),
+            "{cmd} leaked hidden node ID: {err}"
+        );
+    }
+
+    // 3. `wait` must not leak existence or Working vs Idle state of hidden members.
+    butler.begin_turn().unwrap();
+    anchor.begin_turn().unwrap();
+    let err_working = run(desktop, guest, "wait Butler").await.unwrap_err();
+    assert_eq!(err_working.code(), ErrorCode::NotFound, "{err_working}");
+    let err_direct = guest
+        .wait(WaitRequest::for_member(
+            butler.address().clone(),
+            Duration::from_millis(50),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err_direct.code(), ErrorCode::NotFound, "{err_direct}");
+
+    // `wait` for anyone counts hidden running members (Butler / server/Anchor) as runnable,
+    // matching how a node treats hidden members of other nodes.
+    let timed_out = guest
+        .wait(WaitRequest::for_anyone(Duration::from_millis(50)))
+        .await
+        .unwrap();
+    assert!(
+        timed_out.is_none(),
+        "wait-for-anyone with hidden working peers should wait until timeout: {timed_out:?}"
+    );
+
+    // 4. Mentions in `#lab` must not resolve hidden local or remote members in `#lab`.
+    let receipt = guest
+        .send(to("#lab", "ping @Secret @server/Secret @Butler @Lead"))
+        .await
+        .unwrap();
+    for hidden in ["agent://Secret", "agent://server/Secret", "agent://Butler"] {
+        assert!(
+            receipt.unreached.iter().any(|entry| entry == hidden),
+            "hidden member {hidden} was resolved in mention: {:?}",
+            receipt.unreached
+        );
+    }
+    assert!(
+        !receipt.unreached.iter().any(|entry| entry.contains("Lead")),
+        "visible member Lead should be reached: {:?}",
+        receipt.unreached
+    );
+
+    // Control: visible lab/Lead is still resolvable and waitable when working.
+    lead.begin_turn().unwrap();
+    let receipt = run(desktop, guest, "post lab/Lead hello").await.unwrap();
+    assert!(!receipt.text.contains("not found"), "{}", receipt.text);
+    drop((anchor, secret, server, butler));
+}
+
+/// Ended/unknown guests, regular members lacking `discover`, and regular members (plus their local
+/// children) denied `discover` must all fail closed across resolution, mentions, `peers`, and
+/// `wait`.
+#[tokio::test]
+async fn ended_guests_and_members_without_discover_cannot_probe_hidden_targets() {
+    use std::time::Duration;
+
+    use oms_mesh::channels::WaitRequest;
+
+    let visit = Visit::begin().await;
+    let Visit {
+        home,
+        desktop,
+        guest,
+        mut workers,
+        ..
+    } = visit;
+    let butler = agent(desktop.bus(), "Butler");
+    let server = join_as_peer(&home, "server").await;
+    let anchor = agent(server.bus(), "Anchor");
+    sees(desktop.bus(), anchor.address()).await;
+
+    let server_hex = server.node().node().to_hex();
+    let dummy_key = MeshIdentity::generate().unwrap().node_id();
+    butler.begin_turn().unwrap();
+    anchor.begin_turn().unwrap();
+
+    // 1. Ended guest and unknown member fail closed without leaking `only server/Anchor` or
+    // distinguishing hidden local members / hidden remote nodes.
+    let ended_id = guest.id().clone();
+    drop(guest);
+    for cmd in [
+        "wait Anchor".to_owned(),
+        "wait Butler".to_owned(),
+        "wait NonExistent".to_owned(),
+        format!("token delegate {dummy_key} --caps send-a2a --scope agent://server/*"),
+        format!("token delegate {dummy_key} --caps send-a2a --scope agent://missing/*"),
+    ] {
+        let err = desktop
+            .node()
+            .execute(&ended_id, MeshCommand::parse(&cmd).unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MeshError::NotRunning(_)),
+            "ended guest {cmd} should fail NotRunning: {err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            !text.contains("server") && !text.contains("only") && !text.contains(&server_hex),
+            "ended guest {cmd} leaked hidden info: {text}"
+        );
+    }
+    let ghost_err = desktop
+        .node()
+        .execute(&id("Ghost"), MeshCommand::parse("wait Anchor").unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(ghost_err, MeshError::NotFound { what: "member", .. }),
+        "unknown member should fail NotFound: {ghost_err:?}"
+    );
+    assert!(
+        !ghost_err.to_string().contains("server") && !ghost_err.to_string().contains("only"),
+        "unknown member leaked hidden remote member: {ghost_err}"
+    );
+
+    // 2. Live regular member lacking MeshCap::DISCOVER (with SEND_A2A only):
+    //    - hidden remote node names and `only server/Anchor` hints stay hidden,
+    //    - `peers` and mentions stay hidden,
+    //    - `wait <member>` (when SEND_A2A is allowed, matching `post`) and `wait` for anyone work!
+    let blind = desktop
+        .bus()
+        .register(MemberSpec {
+            capabilities: MeshCap::SEND_A2A,
+            ..MemberSpec::worker(id("Blind"), "worker".parse().unwrap())
+        })
+        .unwrap();
+    blind.begin_turn().unwrap();
+
+    let err_anchor = run(&desktop, &blind, "wait Anchor").await.unwrap_err();
+    assert_eq!(err_anchor.code(), ErrorCode::NotFound, "{err_anchor}");
+    assert!(
+        !err_anchor.to_string().contains("server") && !err_anchor.to_string().contains("only"),
+        "member without DISCOVER leaked remote hint: {err_anchor}"
+    );
+    let err_node = run(&desktop, &blind, "wait server/Anchor")
+        .await
+        .unwrap_err();
+    assert_eq!(err_node.code(), ErrorCode::NotFound, "{err_node}");
+    assert!(!err_node.to_string().contains(&server_hex), "{err_node}");
+
+    // `Blind` has `SEND_A2A` on `Butler`, so both `wait Butler` and `wait` for anyone return
+    // `Butler`'s answer while `Butler` is working.
+    let (waited_named, ()) = tokio::join!(run(&desktop, &blind, "wait Butler"), async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        butler
+            .send(to_member(blind.address(), "named reply from butler"))
+            .await
+            .unwrap();
+    });
+    assert!(
+        waited_named
+            .unwrap()
+            .text
+            .contains("named reply from butler"),
+        "member with SEND_A2A without DISCOVER could not wait by name"
+    );
+    let (waited_any, ()) = tokio::join!(run(&desktop, &blind, "wait"), async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        butler
+            .send(to_member(blind.address(), "any reply from butler"))
+            .await
+            .unwrap();
+    });
+    assert!(
+        waited_any.unwrap().text.contains("any reply from butler"),
+        "member with SEND_A2A without DISCOVER could not wait for anyone"
+    );
+    let err_peers = run(&desktop, &blind, "peers").await.unwrap_err();
+    assert!(
+        matches!(err_peers, MeshError::MissingCapability { .. }),
+        "{err_peers:?}"
+    );
+    let receipt = blind
+        .send(to("#main", "ping @Butler @Anchor @server/Anchor"))
+        .await
+        .unwrap();
+    for hidden in ["agent://Butler", "agent://Anchor", "agent://server/Anchor"] {
+        assert!(
+            receipt.unreached.iter().any(|entry| entry == hidden),
+            "member without DISCOVER resolved mention {hidden}: {:?}",
+            receipt.unreached
+        );
+    }
+
+    // 3. Live regular member WITH DISCOVER denied `discover` on `server/*` and denied `discover` +
+    // `send-a2a` on `desktop/Butler`, plus its local child, must have those targets hidden across
+    // peers, named waits, and mentions.
+    let filtered = agent(desktop.bus(), "Filtered");
+    run(&desktop, &filtered, "add FilteredChild --caps all work")
+        .await
+        .unwrap();
+    let child = soon("filtered child", workers.recv()).await.unwrap();
+    next_turn(&child).await;
+
+    for (target, caps) in [
+        (
+            TargetPattern::members_of(server.node().node()),
+            MeshCap::DISCOVER,
+        ),
+        (
+            TargetPattern::Exact(oms_mesh::policy::Target::Member(butler.address().clone())),
+            MeshCap::DISCOVER | MeshCap::SEND_A2A,
+        ),
+    ] {
+        control_plane(&home)
+            .add_rule(PolicyRule::deny(
+                SubjectPattern::Member(filtered.address().clone()),
+                target,
+                caps,
+            ))
+            .await
+            .unwrap();
+    }
+    know_the_policy(&home, &[&desktop]).await;
+
+    for member in [&filtered, &child] {
+        let peers = run(&desktop, member, "peers").await.unwrap().text;
+        assert!(
+            peers.contains("lab") && !peers.contains("server"),
+            "{} saw denied node in peers: {peers}",
+            member.id()
+        );
+        let err_anchor = run(&desktop, member, "wait Anchor").await.unwrap_err();
+        assert_eq!(err_anchor.code(), ErrorCode::NotFound, "{err_anchor}");
+        assert!(
+            !err_anchor.to_string().contains("server") && !err_anchor.to_string().contains("only"),
+            "{} leaked denied remote hint: {err_anchor}",
+            member.id()
+        );
+        let err_node = run(&desktop, member, "wait server/Anchor")
+            .await
+            .unwrap_err();
+        assert_eq!(err_node.code(), ErrorCode::NotFound, "{err_node}");
+        assert!(!err_node.to_string().contains(&server_hex), "{err_node}");
+        let err_butler = run(&desktop, member, "wait Butler").await.unwrap_err();
+        assert_eq!(err_butler.code(), ErrorCode::NotFound, "{err_butler}");
+        let err_direct = member
+            .wait(WaitRequest::for_member(
+                butler.address().clone(),
+                Duration::from_millis(50),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err_direct.code(), ErrorCode::NotFound, "{err_direct}");
+        let receipt = member
+            .send(to("#main", "ping @Butler @server/Anchor"))
+            .await
+            .unwrap();
+        for hidden in ["agent://Butler", "agent://server/Anchor"] {
+            assert!(
+                receipt.unreached.iter().any(|entry| entry == hidden),
+                "{} resolved denied mention {hidden}: {:?}",
+                member.id(),
+                receipt.unreached
+            );
+        }
+    }
+
+    drop((child, filtered, blind, anchor, server, butler));
+}
+
+/// A guest calling `wait` (`from: None`) or `MemberHandle::wait(for_member(...))` right after a
+/// policy epoch bump must await credential renewal instead of immediately failing with
+/// `NoRunnablePeer` or `NotFound`.
+#[tokio::test]
+async fn a_guest_waiting_across_a_policy_epoch_bump_awaits_credential_renewal() {
+    use std::time::Duration;
+
+    use oms_mesh::channels::WaitRequest;
+
+    let visit = Visit::begin().await;
+    let Visit {
+        home,
+        lab,
+        desktop,
+        lead,
+        guest,
+        mut workers,
+    } = visit;
+
+    // Spawn a second visible guest `VisitorPeer` on desktop so `guest` can wait on a local visible
+    // member as well as via `execute("wait")` (`from: None`).
+    let peer_addr = format!("{}VisitorPeer", members_of(&desktop));
+    lab.bus()
+        .spawn(lead.id(), request(&peer_addr))
+        .await
+        .unwrap();
+    let peer = soon("visitor peer", workers.recv()).await.unwrap();
+    next_turn(&peer).await;
+
+    // Bump policy epoch and wait until desktop knows the new policy (so guest's token is stale
+    // until lab renews it), then immediately issue both `execute("wait")` and `wait(for_member)`.
+    control_plane(&home).bump_policy_epoch().await.unwrap();
+    know_the_policy(&home, &[&desktop]).await;
+
+    let (waited_anyone, ()) = tokio::join!(run(&desktop, &guest, "wait"), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        peer.send(to_member(guest.address(), "hello after bump"))
+            .await
+            .unwrap();
+    });
+    assert!(
+        waited_anyone.unwrap().text.contains("hello after bump"),
+        "execute(wait) failed across policy epoch bump"
+    );
+
+    control_plane(&home).bump_policy_epoch().await.unwrap();
+    know_the_policy(&home, &[&desktop]).await;
+
+    let (waited_member, ()) = tokio::join!(
+        guest.wait(WaitRequest::for_member(
+            peer.address().clone(),
+            Duration::from_secs(10),
+        )),
+        async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            peer.send(to_member(guest.address(), "direct after bump"))
+                .await
+                .unwrap();
+        }
+    );
+    assert_eq!(
+        waited_member.unwrap().unwrap().body.as_str(),
+        "direct after bump"
+    );
+    drop((peer, guest, lead, desktop, lab, home));
 }

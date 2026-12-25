@@ -8,8 +8,9 @@ use oms_mesh_kernel::{
     automatic_reply, check_wait_admission, check_wait_edge_acyclic, evaluate_chain,
     find_hanging_wait, next_sequence,
     proof::traces::{
-        READ, WRITE, verified_trace_delegation, verified_trace_last_runner, verified_trace_mailbox,
-        verified_trace_policy, verified_trace_wait_cycle, verified_trace_wake_reply,
+        READ, WRITE, verified_trace_delegation, verified_trace_delegator_deny,
+        verified_trace_last_runner, verified_trace_mailbox, verified_trace_policy,
+        verified_trace_wait_cycle, verified_trace_wake_reply,
     },
     scope_admits, scope_within, should_trigger_wake_reply,
 };
@@ -54,6 +55,7 @@ fn hop(signer: PrincipalId, delegate: PrincipalId) -> DelegationHop {
         signer,
         delegate,
         agent: None,
+        delegators: Vec::new(),
         caps: CapSet(READ),
         scope: vec![prefix("agent://laptop/")],
         not_after_ms: 500,
@@ -93,6 +95,9 @@ fn the_traces_reach_what_they_promise() {
         Some(MeshKernelError::CapabilityEscalation { hop: 0 })
     );
     assert_eq!(revoked.err(), Some(MeshKernelError::Revoked));
+    let (delegator_allowed, delegator_denied) = verified_trace_delegator_deny();
+    assert!(delegator_allowed.is_ok_and(|grant| grant.holder == BOB && grant.hops == 1));
+    assert_eq!(delegator_denied.err(), Some(MeshKernelError::ExplicitDeny));
     assert_eq!(
         verified_trace_wait_cycle(),
         (Ok(()), Err(MeshKernelError::WaitCycle))
@@ -358,6 +363,171 @@ fn a_rule_against_a_member_with_its_own_key_also_binds_whom_it_starts() {
     assert_eq!(decide(&against(ALICE, "other"), &courier), None);
     assert_eq!(decide(&against(CAROL, "courier"), &courier), None);
     assert_eq!(decide(&against(ALICE, "courier"), &chain(None)), None);
+
+    // A normal node member that delegates without an agent key is still bound by deny rules.
+    let delegated_by_muted = [
+        DelegationHop {
+            delegators: vec![b"muted".to_vec()],
+            ..hop(ALICE, BOB)
+        },
+        hop(BOB, CAROL),
+    ];
+    assert_eq!(
+        decide(&against(ALICE, "muted"), &delegated_by_muted),
+        denied
+    );
+    assert_eq!(decide(&against(BOB, "muted"), &delegated_by_muted), None);
+    assert_eq!(decide(&against(ALICE, "other"), &delegated_by_muted), None);
+}
+
+#[test]
+fn pure_self_hops_preserve_root_member_allows_and_do_not_consume_max_hops() {
+    let deployer_allow = || {
+        rule(
+            RuleEffect::Allow,
+            SubjectPattern::Member {
+                principal: ALICE,
+                member: b"deployer".to_vec(),
+            },
+            prefix("agent://laptop/"),
+            READ,
+        )
+    };
+    let access = Access {
+        member: b"deployer",
+        target: b"agent://laptop/Scout",
+        requested: CapSet(READ),
+        task: None,
+    };
+    let fence = FenceState::new();
+
+    // Pure same-principal hop on ALICE keeps ALICE/deployer's allow rule and counts as 0 hops.
+    let self_hop = [DelegationHop {
+        delegators: vec![b"main".to_vec()],
+        ..hop(ALICE, ALICE)
+    }];
+    let granted =
+        authorize_request(&[deployer_allow()], &root(), &self_hop, &fence, NOW, access).unwrap();
+    assert_eq!(granted.hops, 0);
+
+    // Delegator deny on the same-principal hop still overrides the per-member allow rule.
+    let deny_main = rule(
+        RuleEffect::Deny,
+        SubjectPattern::Member {
+            principal: ALICE,
+            member: b"main".to_vec(),
+        },
+        prefix("agent://laptop/"),
+        READ,
+    );
+    assert_eq!(
+        authorize_request(
+            &[deployer_allow(), deny_main],
+            &root(),
+            &self_hop,
+            &fence,
+            NOW,
+            access,
+        )
+        .err(),
+        Some(MeshKernelError::ExplicitDeny)
+    );
+
+    // Cross-principal round-trip (ALICE -> BOB -> ALICE) and agent-bound self-hop both drop
+    // per-member allow rules and consume max_hops.
+    let round_trip = [hop(ALICE, BOB), hop(BOB, ALICE)];
+    assert_eq!(
+        authorize_request(
+            &[deployer_allow()],
+            &root(),
+            &round_trip,
+            &fence,
+            NOW,
+            access,
+        )
+        .err(),
+        Some(MeshKernelError::NoMatchingAllow)
+    );
+    let agent_bound = [DelegationHop {
+        agent: Some(b"deployer".to_vec()),
+        ..hop(ALICE, ALICE)
+    }];
+    assert_eq!(
+        authorize_request(
+            &[deployer_allow()],
+            &root(),
+            &agent_bound,
+            &fence,
+            NOW,
+            access,
+        )
+        .err(),
+        Some(MeshKernelError::NoMatchingAllow)
+    );
+    assert_eq!(
+        evaluate_chain(&root(), &agent_bound, &fence, NOW)
+            .unwrap()
+            .hops,
+        1
+    );
+
+    // A chain already at max_hops (2) still accepts a same-principal local ancestry hop on CAROL,
+    // while refusing a further cross-principal delegation.
+    let at_max_plus_self = [
+        hop(ALICE, BOB),
+        hop(BOB, CAROL),
+        DelegationHop {
+            delegators: vec![b"visitor".to_vec()],
+            ..hop(CAROL, CAROL)
+        },
+    ];
+    let grant = evaluate_chain(&root(), &at_max_plus_self, &fence, NOW).unwrap();
+    assert_eq!(grant.holder, CAROL);
+    assert_eq!(grant.hops, 2);
+
+    let allow_alice = rule(
+        RuleEffect::Allow,
+        SubjectPattern::Principal(ALICE),
+        Pattern::Any,
+        READ,
+    );
+    let deny_visitor = rule(
+        RuleEffect::Deny,
+        SubjectPattern::Member {
+            principal: CAROL,
+            member: b"visitor".to_vec(),
+        },
+        prefix("agent://laptop/"),
+        READ,
+    );
+    assert!(
+        authorize_request(
+            std::slice::from_ref(&allow_alice),
+            &root(),
+            &at_max_plus_self,
+            &fence,
+            NOW,
+            access,
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        authorize_request(
+            &[allow_alice, deny_visitor],
+            &root(),
+            &at_max_plus_self,
+            &fence,
+            NOW,
+            access,
+        )
+        .err(),
+        Some(MeshKernelError::ExplicitDeny)
+    );
+    let over_max = [hop(ALICE, BOB), hop(BOB, CAROL), hop(CAROL, ALICE)];
+    assert_eq!(
+        evaluate_chain(&root(), &over_max, &fence, NOW).err(),
+        Some(MeshKernelError::TooManyHops)
+    );
 }
 
 /// A holder can renew a credential that is out of date, but not one that is revoked.

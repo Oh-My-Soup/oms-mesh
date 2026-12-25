@@ -100,7 +100,7 @@ impl MemberHandle {
         }
     }
 
-    pub(super) fn key(&self) -> &MemberKey {
+    pub(crate) fn key(&self) -> &MemberKey {
         &self.key
     }
 

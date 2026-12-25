@@ -41,6 +41,9 @@ pub struct DelegationHop {
     pub delegate: PrincipalId,
     /// The member of `signer` whose key the delegate is, if it is one.
     pub agent: Option<Vec<u8>>,
+    /// Members of `signer` on whose behalf this delegation was made. Any deny rule covering one of
+    /// them ends the request, whoever acts now.
+    pub delegators: Vec<Vec<u8>>,
     pub caps: CapSet,
     pub scope: Vec<Pattern>,
     pub not_after_ms: u64,
@@ -154,6 +157,39 @@ pub open spec fn participant_fenced_spec(
         )
 }
 
+/// Whether a hop stays with the same principal and is not bound to an agent key.
+///
+/// A holder can self-attenuate to narrow its own rights or record local spawn ancestors without
+/// delegating to another principal.
+pub open spec fn is_self_hop_spec(hop: DelegationHop) -> bool {
+    hop.signer == hop.delegate && hop.agent is None
+}
+
+/// Number of cross-principal or agent-bound delegations in `hops`. Pure same-principal hops do not
+/// consume `max_hops`.
+pub open spec fn delegation_hops_spec(hops: Seq<DelegationHop>) -> nat
+    decreases hops.len(),
+{
+    if hops.len() == 0 {
+        0
+    } else {
+        delegation_hops_spec(hops.drop_last()) + if is_self_hop_spec(hops.last()) {
+            0nat
+        } else {
+            1nat
+        }
+    }
+}
+
+/// Whether every hop in the chain stayed with `root.subject` and was not bound to an agent key.
+pub open spec fn stays_with_root_spec(root: RootGrant, hops: Seq<DelegationHop>) -> bool {
+    forall|k: int|
+        0 <= k < hops.len() ==> (
+            (#[trigger] hops[k]).signer == root.subject && hops[k].delegate == root.subject
+                && hops[k].agent is None
+        )
+}
+
 pub open spec fn chain_valid_spec(
     root: RootGrant,
     hops: Seq<DelegationHop>,
@@ -162,16 +198,22 @@ pub open spec fn chain_valid_spec(
 ) -> bool {
     &&& fence.policy_epoch <= root.policy_epoch
     &&& !participant_fenced_spec(root, hops, fence.fences@)
-    &&& hops.len() <= root.max_hops
+    &&& delegation_hops_spec(hops) <= root.max_hops
     &&& forall|k: int| 0 <= k < hops.len() ==> #[trigger] hop_attenuates_spec(root, hops, k)
     &&& root.not_before_ms <= now_ms
     &&& now_ms < expiry_after_spec(root, hops, hops.len() as int)
 }
 
-/// The member whose allow rules count. A credential that was passed on does not carry the rules for
-/// single members of the root subject, whatever name the acting member has.
-pub open spec fn allowed_member_spec(hops: Seq<DelegationHop>, member: Seq<u8>) -> Seq<u8> {
-    if hops.len() == 0 {
+/// The member whose allow rules count. A credential that was passed on to another principal or
+/// bound to an agent key does not carry the rules for single members of the root subject, whatever
+/// name the acting member has. Pure same-principal hops on `root.subject` keep the acting member's
+/// allow rules.
+pub open spec fn allowed_member_spec(
+    root: RootGrant,
+    hops: Seq<DelegationHop>,
+    member: Seq<u8>,
+) -> Seq<u8> {
+    if stays_with_root_spec(root, hops) {
         member
     } else {
         Seq::empty()
@@ -202,9 +244,27 @@ pub open spec fn agent_denied_spec(
     hop.agent matches Some(name) && denied_spec(rules, hop.signer, name@, target, requested)
 }
 
+/// A member of `hop.signer` that passed the credential on is covered by a deny rule, whoever acts
+/// now.
+pub open spec fn delegator_denied_spec(
+    rules: Seq<PolicyRule>,
+    hop: DelegationHop,
+    target: Seq<u8>,
+    requested: CapSet,
+) -> bool {
+    exists|j: int|
+        0 <= j < hop.delegators@.len() && denied_spec(
+            rules,
+            hop.signer,
+            (#[trigger] hop.delegators@[j])@,
+            target,
+            requested,
+        )
+}
+
 /// The complete decision: the chain is valid and covers the request, the policy allows it to the
 /// root subject, and no rule denies it to anybody who ever held the credential, also not under the
-/// name of the member that a hop was made out to.
+/// name of the member that a hop was made out to or created by.
 pub open spec fn request_allowed_spec(
     rules: Seq<PolicyRule>,
     root: RootGrant,
@@ -223,7 +283,7 @@ pub open spec fn request_allowed_spec(
     &&& policy_allows_spec(
         rules,
         root.subject,
-        allowed_member_spec(hops, member),
+        allowed_member_spec(root, hops, member),
         target,
         requested,
     )
@@ -239,6 +299,13 @@ pub open spec fn request_allowed_spec(
         ))
     &&& forall|k: int|
         0 <= k < hops.len() ==> !agent_denied_spec(rules, #[trigger] hops[k], target, requested)
+    &&& forall|k: int|
+        0 <= k < hops.len() ==> !delegator_denied_spec(
+            rules,
+            #[trigger] hops[k],
+            target,
+            requested,
+        )
 }
 
 /// Between any two points of a chain, capabilities, lifetime and scope only shrink, and a task that
@@ -318,7 +385,7 @@ pub open spec fn refusal_is_true_spec(
     match reason {
         MeshKernelError::StalePolicyEpoch => root.policy_epoch < fence.policy_epoch,
         MeshKernelError::Revoked => participant_fenced_spec(root, hops, fence.fences@),
-        MeshKernelError::TooManyHops => hops.len() > root.max_hops,
+        MeshKernelError::TooManyHops => delegation_hops_spec(hops) > root.max_hops,
         MeshKernelError::NotYetValid => now_ms < root.not_before_ms,
         MeshKernelError::Expired => now_ms >= expiry_after_spec(root, hops, hops.len() as int),
         MeshKernelError::WrongSigner { hop } => hop < hops.len() && hops[hop as int].signer
@@ -356,7 +423,7 @@ pub fn evaluate_chain(
             &&& grant.holder == holder_after_spec(*root, hops@, hops@.len() as int)
             &&& grant.caps == caps_after_spec(*root, hops@, hops@.len() as int)
             &&& grant.not_after_ms == expiry_after_spec(*root, hops@, hops@.len() as int)
-            &&& grant.hops == hops@.len()
+            &&& grant.hops == delegation_hops_spec(hops@)
             &&& grant.caps.subset_of_spec(root.caps)
             &&& grant.not_after_ms <= root.not_after_ms
             &&& grant.hops <= root.max_hops
@@ -400,7 +467,30 @@ pub fn evaluate_chain(
     if root.policy_epoch < fence.policy_epoch {
         return Err(MeshKernelError::StalePolicyEpoch);
     }
-    if hops.len() > root.max_hops {
+    let mut delegation_hops: usize = 0;
+    let mut count_idx: usize = 0;
+    while count_idx < hops.len()
+        invariant
+            0 <= count_idx <= hops@.len(),
+            delegation_hops <= count_idx,
+            delegation_hops == delegation_hops_spec(hops@.take(count_idx as int)),
+        decreases hops.len() - count_idx,
+    {
+        let next = &hops[count_idx];
+        let no_agent = match &next.agent {
+            None => true,
+            Some(_) => false,
+        };
+        let is_self = next.signer.equals(&next.delegate) && no_agent;
+        assert(hops@.take(count_idx + 1).drop_last() =~= hops@.take(count_idx as int));
+        assert(hops@.take(count_idx + 1).last() == hops@[count_idx as int]);
+        if !is_self {
+            delegation_hops = delegation_hops + 1;
+        }
+        count_idx = count_idx + 1;
+    }
+    assert(hops@.take(hops@.len() as int) =~= hops@);
+    if delegation_hops > root.max_hops {
         return Err(MeshKernelError::TooManyHops);
     }
     if now_ms < root.not_before_ms {
@@ -463,7 +553,7 @@ pub fn evaluate_chain(
     proof {
         lemma_chain_only_narrows(*root, hops@, 0, hops@.len() as int);
     }
-    Ok(EffectiveGrant { holder, caps, not_after_ms, hops: hops.len() })
+    Ok(EffectiveGrant { holder, caps, not_after_ms, hops: delegation_hops })
 }
 
 /// Makes the complete decision about one request.
@@ -496,7 +586,7 @@ pub fn authorize_request(
             &&& grant.holder == holder_after_spec(*root, hops@, hops@.len() as int)
             &&& grant.caps == access.requested
             &&& grant.not_after_ms == expiry_after_spec(*root, hops@, hops@.len() as int)
-            &&& grant.hops == hops@.len()
+            &&& grant.hops == delegation_hops_spec(hops@)
             &&& grant.caps.subset_of_spec(root.caps)
             &&& grant.not_after_ms <= root.not_after_ms
             &&& grant.hops <= root.max_hops
@@ -520,9 +610,32 @@ pub fn authorize_request(
     if !scope_admits(scope, access.target) {
         return Err(MeshKernelError::OutOfScope);
     }
+    let mut stays_with_root = true;
+    let mut root_idx: usize = 0;
+    while root_idx < hops.len()
+        invariant
+            0 <= root_idx <= hops@.len(),
+            stays_with_root <==> forall|k: int|
+                0 <= k < root_idx ==> (
+                    (#[trigger] hops@[k]).signer == root.subject
+                        && hops@[k].delegate == root.subject && hops@[k].agent is None
+                ),
+        decreases hops.len() - root_idx,
+    {
+        let next = &hops[root_idx];
+        let no_agent = match &next.agent {
+            None => true,
+            Some(_) => false,
+        };
+        if !(next.signer.equals(&root.subject) && next.delegate.equals(&root.subject) && no_agent) {
+            stays_with_root = false;
+        }
+        root_idx = root_idx + 1;
+    }
+    assert(stays_with_root <==> stays_with_root_spec(*root, hops@));
     let nobody: Vec<u8> = Vec::new();
     assert(nobody@ =~= Seq::<u8>::empty());
-    let root_member: &[u8] = if hops.len() == 0 {
+    let root_member: &[u8] = if stays_with_root {
         access.member
     } else {
         nobody.as_slice()
@@ -564,6 +677,13 @@ pub fn authorize_request(
                     access.target@,
                     access.requested,
                 ),
+            forall|k: int|
+                0 <= k < hop ==> !delegator_denied_spec(
+                    rules@,
+                    #[trigger] hops@[k],
+                    access.target@,
+                    access.requested,
+                ),
         decreases hops.len() - hop,
     {
         let delegate = &hops[hop].delegate;
@@ -591,6 +711,50 @@ pub fn authorize_request(
                 return Err(MeshKernelError::ExplicitDeny);
             }
         }
+        let delegators = &hops[hop].delegators;
+        let signer = &hops[hop].signer;
+        let mut idx: usize = 0;
+        while idx < delegators.len()
+            invariant
+                0 <= hop < hops@.len(),
+                *signer == hops@[hop as int].signer,
+                delegators@ == hops@[hop as int].delegators@,
+                0 <= idx <= delegators@.len(),
+                forall|j: int|
+                    0 <= j < idx ==> !denied_spec(
+                        rules@,
+                        *signer,
+                        (#[trigger] delegators@[j])@,
+                        access.target@,
+                        access.requested,
+                    ),
+            decreases delegators.len() - idx,
+        {
+            if is_denied(rules, signer, delegators[idx].as_slice(), access.target, access.requested)
+            {
+                assert(denied_spec(
+                    rules@,
+                    hops@[hop as int].signer,
+                    hops@[hop as int].delegators@[idx as int]@,
+                    access.target@,
+                    access.requested,
+                ));
+                assert(delegator_denied_spec(
+                    rules@,
+                    hops@[hop as int],
+                    access.target@,
+                    access.requested,
+                ));
+                return Err(MeshKernelError::ExplicitDeny);
+            }
+            idx = idx + 1;
+        }
+        assert(!delegator_denied_spec(
+            rules@,
+            hops@[hop as int],
+            access.target@,
+            access.requested,
+        ));
         hop = hop + 1;
     }
     proof {

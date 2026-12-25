@@ -235,10 +235,14 @@ impl MeshNode {
         operation: Label,
         payload: Value,
     ) -> Result<ServiceResponse, MeshError> {
-        self.check_service(by, service, MeshCap::INVOKE_TOOL)
+        let target = Target::Service(service.clone());
+        let (caller_key, authority) = self
+            .inner
+            .bus
+            .check_authority(by, &target, MeshCap::INVOKE_TOOL)
             .await?;
         let node = if let Some(node) = node {
-            self.inner.bus.resolve_node(node)?
+            self.inner.bus.resolve_node_for(by, node).await?
         } else {
             let pattern = TargetPattern::Exact(Target::Service(service.clone()));
             match &self.discover(by, pattern).await?[..] {
@@ -262,7 +266,7 @@ impl MeshNode {
             };
             return run(&*handler, call).await;
         }
-        if self.inner.bus.credential(by).is_none() {
+        if authority.credential.is_none() {
             self.inner.await_credential().await?;
         }
         let call = InvokeService { operation, payload };
@@ -270,10 +274,12 @@ impl MeshNode {
             node,
             service: service.clone(),
         };
-        let ticket = self
-            .inner
-            .bus
-            .relay_for(by, to, EnvelopeBody::InvokeService(call))?;
+        let ticket = self.inner.bus.relay_with(
+            &caller_key,
+            authority,
+            to,
+            EnvelopeBody::InvokeService(call),
+        )?;
         match ticket.outcome().await? {
             Some(ReplyBody::ServiceResponse(response)) => Ok(response),
             _ => Err(MeshError::malformed("reply", "it does not fit the request")),

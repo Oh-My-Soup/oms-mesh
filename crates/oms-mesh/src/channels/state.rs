@@ -1,6 +1,7 @@
 //! The state of a bus. No method waits for anything, so one lock around it is enough.
 
 mod delivery;
+mod names;
 mod rights;
 mod rooms;
 mod waits;
@@ -14,10 +15,10 @@ use std::{
 use oms_mesh_kernel::{BoundedMailbox, next_sequence};
 use tokio::sync::{broadcast, watch};
 
-pub(crate) use self::rights::OwnCredential;
+pub(crate) use self::rights::{MemberAuthority, OwnCredential};
 use self::{delivery::Turn, rooms::Channel, waits::ActiveWait};
 pub(super) use self::{
-    delivery::{AutomaticReply, Composed, Incoming, Route, Runner},
+    delivery::{AutomaticReply, Composed, Incoming, Route, Runner, Sender},
     rooms::ChannelPlan,
     waits::WaitStart,
 };
@@ -26,7 +27,7 @@ use super::{
     message::same_name,
 };
 use crate::{
-    address::{ChannelName, MemberAddress, MemberId, MemberRef, NodeName, NodeRef},
+    address::{ChannelName, MemberAddress, MemberId, NodeName},
     caps::MeshCap,
     error::MeshError,
     identity::{MeshIdentity, NodeId},
@@ -36,7 +37,7 @@ use crate::{
         MAX_CHANNELS_PER_MEMBER, MAX_MEMBERS_PER_NODE, MemberRecord, MemberState, WaitTarget,
     },
     text::Label,
-    token::MeshToken,
+    token::{MAX_DELEGATORS_PER_HOP, MeshToken},
 };
 
 /// How often the members of one other node may start or steer turns here within
@@ -57,8 +58,8 @@ pub(crate) enum Origin {
 
 /// A member of this node, and no other one that gets its name later.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct MemberKey {
-    pub(super) id: MemberId,
+pub(crate) struct MemberKey {
+    pub(crate) id: MemberId,
     generation: u64,
 }
 
@@ -166,10 +167,23 @@ impl Live {
     }
 }
 
+/// Immutable ownership and policy ancestry captured when a member is registered.
+#[derive(Debug, Default)]
+struct Ancestry {
+    /// Live generations of local ancestors that may steer or end this worker.
+    local_controllers: Vec<MemberKey>,
+    /// Distinct local member names in the spawn chain, kept even after those generations end so
+    /// per-member deny rules and delegation stamping stay intact without truncation.
+    local_ancestors: Vec<MemberId>,
+    /// The remote member that started this local spawn chain, if any.
+    remote_controller: Option<MemberAddress>,
+}
+
 #[derive(Debug)]
 struct LocalMember {
     record: MemberRecord,
     live: Option<Live>,
+    ancestry: Ancestry,
 }
 
 /// What this node knows about another one.
@@ -280,17 +294,23 @@ impl BusState {
 
     // --- Members of this node ---
 
-    /// Adds a member. `credential` is the checked form of the one in `spec`.
+    /// Adds a member. `credential` is the checked form of the one in `spec`. When `spawner` is
+    /// provided (a local `spawn`), verifies that the spawner generation is still live under the
+    /// same lock before capturing its ancestry and checking channel denies.
     pub(super) fn register(
         &mut self,
         spec: MemberSpec,
         credential: Option<Arc<OwnCredential>>,
+        spawner: Option<&MemberKey>,
         news: watch::Sender<()>,
         killed: watch::Sender<Option<Label>>,
         now_ms: u64,
     ) -> Result<MemberKey, MeshError> {
         if self.is_closed {
             return Err(MeshError::Closed);
+        }
+        if let Some(spawner) = spawner {
+            self.ensure_current(spawner)?;
         }
         // Whoever calls somebody by name does not have to know how it is written.
         let namesake = self
@@ -312,12 +332,25 @@ impl BusState {
                 limit: MAX_MEMBERS_PER_NODE,
             });
         }
-        let may_use = |channel: &ChannelName| match &credential {
-            Some(own) => {
-                let target = Target::Channel(channel.clone());
-                self.authorize(&spec.id, own, &target, MeshCap::SEND_A2A, now_ms)
+        let ancestry = self.ancestry_for(spec.spawned_by.as_ref())?;
+        if ancestry.local_ancestors.len() >= MAX_DELEGATORS_PER_HOP {
+            return Err(MeshError::LimitReached {
+                what: "nested local workers",
+                limit: MAX_DELEGATORS_PER_HOP,
+            });
+        }
+        let may_use = |channel: &ChannelName| {
+            let target = Target::Channel(channel.clone());
+            self.check_not_denied(
+                &spec.id,
+                &ancestry.local_ancestors,
+                &target,
+                MeshCap::SEND_A2A,
+            )?;
+            match &credential {
+                Some(own) => self.authorize(&spec.id, own, &target, MeshCap::SEND_A2A, now_ms),
+                None => Ok(()),
             }
-            None => Ok(()),
         };
         for channel in &spec.channels {
             may_use(channel)?;
@@ -369,10 +402,72 @@ impl BusState {
             LocalMember {
                 record,
                 live: Some(live),
+                ancestry,
             },
         );
         self.note_change(&id);
         Ok(MemberKey { id, generation })
+    }
+
+    /// Captures the immutable ownership and policy ancestry of a newly registered member while its
+    /// local spawner is live, so later name reuse, eviction, or deep alternating respawns cannot
+    /// hijack control or silently truncate ancestors. Fails closed when a local `spawned_by`
+    /// member is unknown or has already ended so deny rules cannot be dropped.
+    fn ancestry_for(&self, spawned_by: Option<&MemberAddress>) -> Result<Ancestry, MeshError> {
+        let Some(spawner) = spawned_by else {
+            return Ok(Ancestry::default());
+        };
+        if spawner.node != self.node {
+            return Ok(Ancestry {
+                remote_controller: Some(spawner.clone()),
+                ..Ancestry::default()
+            });
+        }
+        let parent = self
+            .members
+            .get(&spawner.member)
+            .ok_or_else(|| MeshError::not_found("member", &spawner.member))?;
+        let live = parent
+            .live
+            .as_ref()
+            .ok_or_else(|| MeshError::NotRunning(spawner.member.to_string()))?;
+        let parent_key = MemberKey {
+            id: spawner.member.clone(),
+            generation: live.generation,
+        };
+        // Only live generations can steer or kill this worker later, and at most
+        // `MAX_MEMBERS_PER_NODE` members can be live at once, so pruning ended generations keeps
+        // `local_controllers` bounded without ever dropping a live controller.
+        let mut local_controllers = Vec::with_capacity(
+            parent
+                .ancestry
+                .local_controllers
+                .len()
+                .saturating_add(1)
+                .min(MAX_MEMBERS_PER_NODE),
+        );
+        local_controllers.push(parent_key);
+        for key in &parent.ancestry.local_controllers {
+            if self.is_current(key) && !local_controllers.contains(key) {
+                local_controllers.push(key.clone());
+            }
+        }
+        let mut local_ancestors =
+            Vec::with_capacity(parent.ancestry.local_ancestors.len().saturating_add(1));
+        local_ancestors.push(spawner.member.clone());
+        for ancestor in &parent.ancestry.local_ancestors {
+            if !local_ancestors
+                .iter()
+                .any(|existing| same_name(existing, ancestor))
+            {
+                local_ancestors.push(ancestor.clone());
+            }
+        }
+        Ok(Ancestry {
+            local_controllers,
+            local_ancestors,
+            remote_controller: parent.ancestry.remote_controller.clone(),
+        })
     }
 
     fn forget_oldest_ended(&mut self) -> bool {
@@ -531,11 +626,13 @@ impl BusState {
     }
 
     /// Interrupts a member. An idle one starts a turn with the instruction, and so does one whose
-    /// turn ends before its host has taken the instruction.
+    /// turn ends before its host has taken the instruction. `wake_source` is the enrolled node
+    /// that pays for a remote instruction, or `None` for a local one.
     pub(super) fn steer(
         &mut self,
         id: &MemberId,
         note: SteerNote,
+        wake_source: Option<NodeId>,
         now_ms: u64,
     ) -> Result<(), MeshError> {
         let (record, live) = self.live(id)?;
@@ -550,11 +647,13 @@ impl BusState {
         }
         let is_idle = matches!(record.state, MemberState::Idle | MemberState::Parked);
         // A turn starts again with each instruction, so one for a working member costs as much.
-        if note.from.node != self.node && !self.spend_wake(&note.from.node, now_ms) {
-            return Err(MeshError::LimitReached {
-                what: "turns for another node in 10 minutes",
-                limit: WAKE_BUDGET,
-            });
+        if let Some(source) = wake_source {
+            if !self.spend_wake(&source, now_ms) {
+                return Err(MeshError::LimitReached {
+                    what: "turns for another node in 10 minutes",
+                    limit: WAKE_BUDGET,
+                });
+            }
         }
         let (_, live) = self.live(id)?;
         live.push_event(MemberEvent::Steer(note));
@@ -565,31 +664,30 @@ impl BusState {
         Ok(())
     }
 
-    /// Whether `actor` may steer and end a member of this node: if it has started the member,
+    /// Distinct members of this node in `id`'s immutable spawn ancestry.
+    fn local_ancestors(&self, id: &MemberId) -> Vec<MemberId> {
+        self.members
+            .get(id)
+            .map_or_else(Vec::new, |member| member.ancestry.local_ancestors.clone())
+    }
+
+    /// Whether a live member of this node may steer and end `id`, because this exact generation
+    /// started `id` directly or through other workers here.
+    pub(super) fn is_controlled_by_local(&self, id: &MemberId, actor: &MemberKey) -> bool {
+        self.members
+            .get(id)
+            .is_some_and(|member| member.ancestry.local_controllers.contains(actor))
+    }
+
+    /// Whether a member of another node may steer and end `id`: if it has started the member,
     /// directly or through others. The main agent and the operator of a node may do so for all
-    /// members of their node.
+    /// workers that their node started here.
     pub(super) fn is_controlled_by(&self, id: &MemberId, actor: &MemberAddress) -> bool {
         let leads = [MemberId::main(), MemberId::operator()].contains(&actor.member);
-        let mut next = self
-            .record(id)
-            .ok()
-            .and_then(|record| record.spawned_by.clone());
-        // Each step moves to a member that existed earlier, but names can be used again.
-        for _ in 0..self.members.len() {
-            match next {
-                Some(address) if address == *actor || (leads && address.node == actor.node) => {
-                    return true;
-                }
-                Some(address) if address.node == self.node => {
-                    next = self
-                        .record(&address.member)
-                        .ok()
-                        .and_then(|record| record.spawned_by.clone());
-                }
-                _ => return false,
-            }
-        }
-        false
+        self.members
+            .get(id)
+            .and_then(|member| member.ancestry.remote_controller.as_ref())
+            .is_some_and(|address| address == actor || (leads && address.node == actor.node))
     }
 
     pub(super) fn take_unread(&mut self, id: &MemberId) -> Result<Unread, MeshError> {
@@ -741,13 +839,17 @@ impl BusState {
         }
     }
 
-    /// Whether a member of `node` may start one more turn here now. Counts it if so.
+    /// Whether `node` (an enrolled node) may start one more turn here now. Counts it if so.
+    /// Only prunes all entries when the map reaches `MAX_NODES`, keeping normal wakes O(1).
     fn spend_wake(&mut self, node: &NodeId, now_ms: u64) -> bool {
-        self.wakes.retain(|_, times| {
-            times.retain(|at| now_ms.saturating_sub(*at) < WAKE_WINDOW_MS);
-            !times.is_empty()
-        });
+        if !self.wakes.contains_key(node) && self.wakes.len() >= MAX_NODES {
+            self.wakes.retain(|_, times| {
+                times.retain(|at| now_ms.saturating_sub(*at) < WAKE_WINDOW_MS);
+                !times.is_empty()
+            });
+        }
         let times = self.wakes.entry(*node).or_default();
+        times.retain(|at| now_ms.saturating_sub(*at) < WAKE_WINDOW_MS);
         if times.len() >= WAKE_BUDGET {
             return false;
         }
@@ -759,83 +861,4 @@ impl BusState {
     pub(super) fn reset_wake_budgets(&mut self) {
         self.wakes.clear();
     }
-
-    // --- Names ---
-
-    /// Finds the member that a person or a model means, however they write its name.
-    ///
-    /// A name without a node always means this node. It never reaches somebody who has the same name
-    /// elsewhere, but the error mentions them.
-    pub(super) fn resolve(&self, member: &MemberRef) -> Result<MemberAddress, MeshError> {
-        let node = self.resolve_node(member.node.as_ref())?;
-        if node != self.node {
-            let known = self
-                .remote
-                .get(&node)
-                .and_then(|node| find_name(node.members.values(), &member.member));
-            // The policy can hide a member that is there. Its node knows better.
-            let id = known.unwrap_or(&member.member);
-            return Ok(MemberAddress::new(node, id.clone()));
-        }
-        let own = self.members.values().map(|member| &member.record);
-        if let Some(id) = find_name(own, &member.member) {
-            return Ok(MemberAddress::new(node, id.clone()));
-        }
-        let elsewhere: Vec<_> = self
-            .remote
-            .values()
-            .filter(|node| node.members.keys().any(|id| same_name(id, &member.member)))
-            .map(|node| format!("{}/{}", node.name, member.member))
-            .collect();
-        let name = if elsewhere.is_empty() {
-            member.member.to_string()
-        } else {
-            format!(
-                "{}` on this node, only `{}",
-                member.member,
-                elsewhere.join("`, `")
-            )
-        };
-        Err(MeshError::NotFound {
-            what: "member",
-            name,
-        })
-    }
-
-    /// Finds a node by its name or ID. Nothing means this node.
-    pub(super) fn resolve_node(&self, node: Option<&NodeRef>) -> Result<NodeId, MeshError> {
-        match node {
-            None => Ok(self.node),
-            Some(NodeRef::Id(id)) => Ok(*id),
-            Some(NodeRef::Name(name)) if self.node_name.as_ref() == Some(name) => Ok(self.node),
-            Some(NodeRef::Name(name)) => self
-                .remote
-                .iter()
-                .find(|(_, node)| node.name == *name)
-                .map(|(id, _)| *id)
-                .ok_or_else(|| MeshError::not_found("node", name)),
-        }
-    }
-
-    /// The short form of an address, as people write it.
-    pub(super) fn display(&self, address: &MemberAddress) -> String {
-        if address.node == self.node {
-            return address.member.to_string();
-        }
-        match self.remote.get(&address.node) {
-            Some(node) => format!("{}/{}", node.name, address.member),
-            None => format!("{}…/{}", address.node.short(), address.member),
-        }
-    }
-}
-
-/// Finds the member with a name. One that has ended counts only if its name was not used again.
-fn find_name<'a>(
-    records: impl Iterator<Item = &'a MemberRecord>,
-    name: &MemberId,
-) -> Option<&'a MemberId> {
-    records
-        .filter(|record| same_name(&record.member_id, name))
-        .min_by_key(|record| (record.state.has_ended(), record.member_id != *name))
-        .map(|record| &record.member_id)
 }

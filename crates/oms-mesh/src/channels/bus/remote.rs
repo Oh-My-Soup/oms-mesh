@@ -14,11 +14,11 @@ use tokio::{
 
 use super::{ChannelBus, SETTLING_TIME};
 use crate::{
-    address::{ChannelName, MemberAddress, MemberId, NodeName, NodeRef},
+    address::{ChannelName, MemberAddress, MemberId, MemberRef, NodeName, NodeRef},
     caps::MeshCap,
     channels::{
         DeliveryOutcome, Destination, MemberCredential, MemberSpec, SteerNote,
-        state::{BusState, ChannelPlan, Incoming, OwnCredential},
+        state::{BusState, ChannelPlan, Incoming, MemberAuthority, MemberKey, OwnCredential},
     },
     error::MeshError,
     identity::NodeId,
@@ -29,7 +29,7 @@ use crate::{
     },
     roster::{ChannelRecord, MemberRecord},
     runtime::lock,
-    text::Label,
+    text::{Body, Label},
     token::MeshToken,
 };
 
@@ -42,19 +42,34 @@ pub(crate) trait Uplink: Send + Sync {
     /// Waits until the credential of this node is good.
     async fn await_credential(&self) -> Result<(), MeshError>;
 
-    /// Passes rights on to a worker on another node.
-    fn delegate(
-        &self,
-        worker: &MemberAddress,
-        rights: WorkerRights,
-    ) -> Result<MeshToken, MeshError>;
+    /// Attenuates a worker's credential and sends `SpawnWorker` atomically. The worker is tracked
+    /// for credential renewals once `ReplyBody::Spawned` confirms it (or speculatively if a router
+    /// error or link drop interrupts the spawn before a signed refusal arrives).
+    fn spawn_worker(&self, spawn: RemoteSpawn) -> Result<RelayTicket, MeshError>;
+}
+
+/// Everything the uplink needs to narrow a worker's credential and send `SpawnWorker`.
+#[derive(Debug)]
+pub(crate) struct RemoteSpawn {
+    pub(crate) from: MemberId,
+    pub(crate) credential: Option<Arc<OwnCredential>>,
+    pub(crate) local_ancestors: Vec<MemberId>,
+    pub(crate) worker: MemberAddress,
+    pub(crate) role: Label,
+    pub(crate) model: Option<Label>,
+    pub(crate) task: Body,
+    pub(crate) rights: WorkerRights,
 }
 
 /// The content of an envelope that is not signed yet.
 #[derive(Debug)]
 pub(crate) struct Outgoing {
     pub(crate) from: MemberId,
+    /// The live member generation that owns `credential`, set whenever `credential` is `Some`.
+    pub(crate) from_key: Option<MemberKey>,
     pub(crate) credential: Option<Arc<OwnCredential>>,
+    /// Local spawn ancestors of `from` on this node, stamped as `delegators` when this node signs.
+    pub(crate) local_ancestors: Vec<MemberId>,
     pub(crate) to: EnvelopeTarget,
     pub(crate) body: EnvelopeBody,
 }
@@ -62,8 +77,17 @@ pub(crate) struct Outgoing {
 /// What a worker on another node may do in the name of whoever started it.
 #[derive(Debug, Clone)]
 pub(crate) struct WorkerRights {
-    /// The member whose own credential the worker gets a part of, if it is not that of this node.
-    pub(crate) giver: Option<MemberId>,
+    /// The member of this node that started the worker.
+    pub(crate) spawner: MemberId,
+    /// The member generation whose own credential the worker gets a part of, if it is not that of
+    /// this node.
+    pub(crate) giver: Option<MemberKey>,
+    /// Local spawn ancestors of `spawner` on this node, stamped on renewal envelopes when this
+    /// node signs them.
+    pub(crate) local_ancestors: Vec<MemberId>,
+    /// Members of this node (`spawner` and its local spawn ancestors) recorded on the delegated
+    /// hop whenever this node signs the worker's credential.
+    pub(crate) delegators: Vec<MemberId>,
     pub(crate) caps: MeshCap,
     pub(crate) channels: BTreeSet<ChannelName>,
 }
@@ -93,13 +117,48 @@ impl ChannelBus {
         self.0.clock.now_unix_ms()
     }
 
-    /// Fails unless a member of this node has all of these capabilities.
+    /// Fails unless a member of this node runs and has all of these capabilities.
     pub(crate) fn require(&self, member: &MemberId, caps: MeshCap) -> Result<(), MeshError> {
         self.with_state(|state, _| state.require(member, caps))
     }
 
+    /// Atomically checks capabilities of a live member and captures its authority.
+    pub(crate) fn require_authority(
+        &self,
+        member: &MemberId,
+        caps: MeshCap,
+    ) -> Result<MemberAuthority, MeshError> {
+        self.with_state(|state, _| state.require_authority(member, caps))
+    }
+
     pub(crate) fn resolve_node(&self, node: &NodeRef) -> Result<NodeId, MeshError> {
         self.with_state(|state, _| state.resolve_node(Some(node)))
+    }
+
+    pub(crate) fn resolve_node_for_now(
+        &self,
+        viewer: &MemberId,
+        node: &NodeRef,
+    ) -> Result<NodeId, MeshError> {
+        self.with_state(|state, now_ms| state.resolve_node_for(viewer, Some(node), now_ms))
+    }
+
+    pub(crate) async fn resolve_node_for(
+        &self,
+        viewer: &MemberId,
+        node: &NodeRef,
+    ) -> Result<NodeId, MeshError> {
+        self.await_credential(viewer).await?;
+        self.resolve_node_for_now(viewer, node)
+    }
+
+    pub(crate) async fn resolve_for_wait(
+        &self,
+        viewer: &MemberId,
+        member: &MemberRef,
+    ) -> Result<MemberAddress, MeshError> {
+        self.await_credential(viewer).await?;
+        self.with_state(|state, now_ms| state.resolve_for_wait(viewer, member, now_ms))
     }
 
     pub(crate) fn set_node_name(&self, name: NodeName) {
@@ -185,9 +244,11 @@ impl ChannelBus {
             let is_current = state
                 .record(member)
                 .is_ok_and(|record| record.updated_at_ms == updated_at_ms);
-            if is_current {
-                state.refuse_wait(member, refusal.into(), now_ms);
+            if !is_current {
+                return;
             }
+            let refusal = state.sanitize_wait_refusal(member, refusal, now_ms);
+            state.refuse_wait(member, refusal.into(), now_ms);
         });
     }
 
@@ -197,13 +258,15 @@ impl ChannelBus {
             .await
     }
 
-    /// Delivers a message from a member of another node.
+    /// Delivers a message from a member of another node. `wake_source` is the enrolled node that
+    /// pays for any turn started here (the enrolled signer, or the root subject if unenrolled).
     pub(crate) async fn receive_direct(
         &self,
         from: MemberAddress,
         to: MemberAddress,
         sent_at_ms: u64,
         message: DirectMessage,
+        wake_source: NodeId,
     ) -> DeliveryOutcome {
         self.receive(Incoming {
             id: message.id,
@@ -214,6 +277,7 @@ impl ChannelBus {
             flags: message.flags,
             mentions: Vec::new(),
             sent_at_ms,
+            wake_source,
         })
         .await
         .unwrap_or_else(|error| DeliveryOutcome::Failed {
@@ -237,6 +301,7 @@ impl ChannelBus {
         sent_at_ms: u64,
         event: ChannelEvent,
         caps: MeshCap,
+        wake_source: NodeId,
     ) -> Result<(), MeshError> {
         let record = match event {
             ChannelEvent::Post(post) => {
@@ -249,6 +314,7 @@ impl ChannelBus {
                     flags: post.flags,
                     mentions: post.mentions,
                     sent_at_ms,
+                    wake_source,
                 };
                 return self.receive(incoming).await.map(|_| ());
             }
@@ -294,6 +360,7 @@ impl ChannelBus {
         worker: MemberId,
         sent_at_ms: u64,
         request: SpawnWorker,
+        wake_source: NodeId,
     ) -> Result<MemberId, MeshError> {
         let spec = MemberSpec {
             model: request.model,
@@ -306,7 +373,7 @@ impl ChannelBus {
             }),
             ..MemberSpec::worker(worker.clone(), request.role)
         };
-        let started = self.start_worker(spec).await?;
+        let started = self.start_worker(spec, None).await?;
         let task = Incoming {
             id: self.with_state(|state, _| state.next_message_id())?,
             from,
@@ -316,6 +383,7 @@ impl ChannelBus {
             flags: MessageFlags::default(),
             mentions: Vec::new(),
             sent_at_ms,
+            wake_source,
         };
         match self.receive(task).await? {
             DeliveryOutcome::Failed { reason } => {
@@ -326,21 +394,24 @@ impl ChannelBus {
         }
     }
 
-    /// Replaces the credential of a worker that another node has started. Returns all members that
-    /// have it.
+    /// Replaces the credential of a worker that another node has started. When `expected_starter`
+    /// is provided, verifies atomically under the bus state lock that the worker was started by
+    /// that exact member. Returns all live member generations that received it.
     pub(crate) fn renew_credential(
         &self,
         worker: &MemberId,
+        expected_starter: Option<&MemberAddress>,
         token: MeshToken,
-    ) -> Result<Vec<MemberId>, MeshError> {
+    ) -> Result<Vec<MemberKey>, MeshError> {
         let trust_root = self.with_state(|state, _| state.trust_root())?;
         let credential = MemberCredential {
             token,
             identity: None,
         };
         let renewed = OwnCredential::verify(credential, &self.address(worker), &trust_root)?;
-        let members =
-            self.with_state(|state, _| state.renew_credential(worker, &Arc::new(renewed)))?;
+        let members = self.with_state(|state, _| {
+            state.renew_credential(worker, expected_starter, &Arc::new(renewed))
+        })?;
         self.0.credential_renewed.notify_waiters();
         Ok(members)
     }
@@ -349,6 +420,7 @@ impl ChannelBus {
         &self,
         member: &MemberId,
         note: SteerNote,
+        wake_source: NodeId,
     ) -> Result<(), MeshError> {
         self.with_state(|state, now_ms| {
             if !state.is_controlled_by(member, &note.from) {
@@ -357,7 +429,7 @@ impl ChannelBus {
                     target: member.to_string(),
                 });
             }
-            state.steer(member, note, now_ms)
+            state.steer(member, note, Some(wake_source), now_ms)
         })
     }
 
@@ -380,6 +452,7 @@ impl ChannelBus {
             let owed = state.kill(member, reason, now_ms)?;
             Ok((key, owed))
         })?;
+        self.0.credential_renewed.notify_waiters();
         self.send_replies_later(&member, owed);
         Ok(())
     }

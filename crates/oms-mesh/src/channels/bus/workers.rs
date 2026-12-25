@@ -2,17 +2,18 @@
 
 use tokio::time::timeout;
 
-use super::{ChannelBus, SpawnRequest, WorkerRights, unexpected};
+use super::{ChannelBus, RemoteSpawn, SpawnRequest, WorkerRights, unexpected};
 use crate::{
     address::{MemberAddress, MemberId, MemberRef, Recipient},
     caps::MeshCap,
-    channels::{MemberSpec, OutgoingMessage, SteerNote, message::same_name, state::MemberKey},
+    channels::{
+        MemberSpec, OutgoingMessage, SteerNote,
+        message::same_name,
+        state::{MemberAuthority, MemberKey},
+    },
     error::MeshError,
     policy::Target,
-    protocol::{
-        EnvelopeBody, EnvelopeTarget, ReplyBody, SpawnWorker, SteerMember, StopMember,
-        WORK_DEADLINE,
-    },
+    protocol::{EnvelopeBody, EnvelopeTarget, ReplyBody, SteerMember, StopMember, WORK_DEADLINE},
     text::{Body, Label},
 };
 
@@ -24,37 +25,54 @@ impl ChannelBus {
         request: SpawnRequest,
     ) -> Result<MemberAddress, MeshError> {
         let by = &self.key(by)?;
-        self.require(&by.id, request.capabilities)?;
-        let node = self.with_state(|state, _| state.resolve_node(request.member.node.as_ref()))?;
+        self.with_member(by, |state, _| state.require(&by.id, request.capabilities))?;
+        self.await_credential(&by.id).await?;
+        let node = self.with_member(by, |state, now_ms| {
+            state.resolve_node_for(&by.id, request.member.node.as_ref(), now_ms)
+        })?;
         let worker = MemberAddress::new(node, request.member.member);
         let target = Target::Member(worker.clone());
         self.check_as(by, &target, MeshCap::SPAWN_WORKER).await?;
-        let own = self.with_state(|state, _| state.credential_of(by));
+        if request.capabilities.contains(MeshCap::SEND_A2A) {
+            for channel in &request.channels {
+                self.check_as(by, &Target::Channel(channel.clone()), MeshCap::SEND_A2A)
+                    .await?;
+            }
+        }
+        let authority = self.with_state(|state, _| state.authority_of(by))?;
         if node != self.0.node {
             let uplink = self.uplink().ok_or(MeshError::NotConnected)?;
-            if own.is_none() {
+            if authority.credential.is_none() {
                 uplink.await_credential().await?;
+                self.with_state(|state, _| state.ensure_current(by))?;
             }
             let rights = WorkerRights {
-                giver: own.map(|_| by.id.clone()),
+                spawner: by.id.clone(),
+                giver: authority.credential.as_ref().map(|_| by.clone()),
+                local_ancestors: authority.local_ancestors.clone(),
+                delegators: authority.delegators(&by.id),
                 caps: request.capabilities,
-                channels: request.channels.clone(),
+                channels: request.channels,
             };
-            let body = EnvelopeBody::SpawnWorker(Box::new(SpawnWorker {
+            let spawn = RemoteSpawn {
+                from: by.id.clone(),
+                credential: authority.credential,
+                local_ancestors: authority.local_ancestors,
+                worker,
                 role: request.role,
                 model: request.model,
                 task: request.task,
-                channels: request.channels.into_iter().collect(),
-                capabilities: request.capabilities,
-                credential: uplink.delegate(&worker, rights)?,
-            }));
-            let to = EnvelopeTarget::Member(worker);
-            return match self.relay(by, to, body)?.outcome().await? {
+                rights,
+            };
+            return match uplink.spawn_worker(spawn)?.outcome().await? {
                 Some(ReplyBody::Spawned(member)) => Ok(MemberAddress::new(node, member)),
                 _ => Err(unexpected()),
             };
         }
-        let credential = own.map(|own| own.for_worker(node)).transpose()?;
+        let credential = authority
+            .credential
+            .map(|own| own.for_worker(node))
+            .transpose()?;
         let spec = MemberSpec {
             model: request.model,
             channels: request.channels,
@@ -63,7 +81,7 @@ impl ChannelBus {
             credential,
             ..MemberSpec::worker(worker.member.clone(), request.role)
         };
-        let started = self.start_worker(spec).await?;
+        let started = self.start_worker(spec, Some(by)).await?;
         let task = OutgoingMessage::new(Recipient::Member(worker.clone().into()), request.task);
         let undelivered = match self.send_as(by, task).await {
             Ok(receipt) => receipt.undelivered(),
@@ -78,7 +96,11 @@ impl ChannelBus {
         }
     }
 
-    pub(super) async fn start_worker(&self, spec: MemberSpec) -> Result<MemberKey, MeshError> {
+    pub(super) async fn start_worker(
+        &self,
+        spec: MemberSpec,
+        spawner: Option<&MemberKey>,
+    ) -> Result<MemberKey, MeshError> {
         let host = self.0.host.as_ref().ok_or_else(|| {
             MeshError::invalid("node", "this one has no program that runs workers")
         })?;
@@ -92,7 +114,7 @@ impl ChannelBus {
                 format!("a worker cannot have the name `{}`", spec.id),
             ));
         }
-        let worker = self.register(spec)?;
+        let worker = self.register_with_spawner(spec, spawner)?;
         let key = worker.key().clone();
         timeout(WORK_DEADLINE, host.start(worker))
             .await
@@ -110,6 +132,7 @@ impl ChannelBus {
         let owed = self.with_member(member, |state, now_ms| {
             state.kill(&member.id, reason, now_ms)
         })?;
+        self.0.credential_renewed.notify_waiters();
         self.send_replies(member, owed).await;
         Ok(())
     }
@@ -122,15 +145,15 @@ impl ChannelBus {
         note: Body,
     ) -> Result<MemberAddress, MeshError> {
         let by = &self.key(by)?;
-        let (target, own) = self.may_control(by, target).await?;
+        let (target, own, authority) = self.may_control(by, target).await?;
         let Some(member) = own else {
             let body = EnvelopeBody::SteerMember(SteerMember { note });
-            return self.control(by, target, body).await;
+            return self.control(by, authority, target, body).await;
         };
         let from = self.address(&by.id);
         let note = SteerNote { from, note };
         self.with_member(&member, |state, now_ms| {
-            state.steer(&member.id, note, now_ms)
+            state.steer(&member.id, note, None, now_ms)
         })?;
         Ok(target)
     }
@@ -143,10 +166,10 @@ impl ChannelBus {
         reason: Label,
     ) -> Result<MemberAddress, MeshError> {
         let by = &self.key(by)?;
-        let (target, own) = self.may_control(by, target).await?;
+        let (target, own, authority) = self.may_control(by, target).await?;
         let Some(member) = own else {
             let body = EnvelopeBody::StopMember(StopMember { reason });
-            return self.control(by, target, body).await;
+            return self.control(by, authority, target, body).await;
         };
         self.end(&member, reason).await?;
         Ok(target)
@@ -158,38 +181,44 @@ impl ChannelBus {
         &self,
         by: &MemberKey,
         target: &MemberRef,
-    ) -> Result<(MemberAddress, Option<MemberKey>), MeshError> {
-        let actor = self.address(&by.id);
-        let (address, own) = self.with_member(by, |state, _| {
+    ) -> Result<(MemberAddress, Option<MemberKey>, MemberAuthority), MeshError> {
+        self.await_credential(&by.id).await?;
+        let address = self.with_member(by, |state, now_ms| {
             state.require(&by.id, MeshCap::SPAWN_WORKER)?;
-            let address = state.resolve(target)?;
+            state.target_for_auth(&by.id, target, now_ms)
+        })?;
+        self.check_as(by, &Target::Member(address.clone()), MeshCap::SPAWN_WORKER)
+            .await?;
+        let actor = self.address(&by.id);
+        let (address, own, authority) = self.with_member(by, |state, now_ms| {
+            let authority = state.authority_of(by)?;
             if address.node != self.0.node {
-                return Ok((address, None));
+                return Ok((address, None, authority));
             }
+            let address = state.resolve_authorized(&by.id, target, now_ms)?;
             let leads = [MemberId::main(), MemberId::operator()].contains(&by.id);
             let is_other = address != actor && address.member != MemberId::operator();
-            if !(is_other && (leads || state.is_controlled_by(&address.member, &actor))) {
+            if !(is_other && (leads || state.is_controlled_by_local(&address.member, by))) {
                 return Err(MeshError::NotItsWorker {
                     member: by.id.to_string(),
                     target: address.member.to_string(),
                 });
             }
             let key = state.key(&address.member)?;
-            Ok((address, Some(key)))
+            Ok((address, Some(key), authority))
         })?;
-        let target = Target::Member(address.clone());
-        self.check_as(by, &target, MeshCap::SPAWN_WORKER).await?;
-        Ok((address, own))
+        Ok((address, own, authority))
     }
 
     async fn control(
         &self,
         by: &MemberKey,
+        authority: MemberAuthority,
         target: MemberAddress,
         body: EnvelopeBody,
     ) -> Result<MemberAddress, MeshError> {
         let to = EnvelopeTarget::Member(target.clone());
-        match self.relay(by, to, body)?.outcome().await? {
+        match self.relay(by, authority, to, body)?.outcome().await? {
             Some(ReplyBody::Done) => Ok(target),
             _ => Err(unexpected()),
         }

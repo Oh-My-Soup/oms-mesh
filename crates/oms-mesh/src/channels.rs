@@ -20,7 +20,6 @@ mod message;
 mod state;
 mod transcript;
 
-pub(crate) use self::bus::{Outgoing, RelayTicket, Uplink, WorkerRights};
 pub use self::{
     bus::{BusConfig, ChannelBus, ChannelChange, SpawnRequest, WorkerHost},
     handle::{MemberEvent, MemberHandle, SteerNote, TurnOutcome, Unread, WakeTurn},
@@ -29,6 +28,11 @@ pub use self::{
         MessageId, OutgoingMessage, PostReceipt, RemoteDelivery, WaitRequest,
     },
     state::{MemberCredential, MemberSpec},
+};
+pub(crate) use self::{
+    bus::{Outgoing, RelayTicket, RemoteSpawn, Uplink, WorkerRights},
+    message::same_name,
+    state::{MemberKey, OwnCredential},
 };
 
 /// Most unread messages of one member.

@@ -12,7 +12,7 @@ mod services;
 mod test_mesh;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     sync::{
         Arc, Mutex,
@@ -29,19 +29,19 @@ use tokio::{
 
 pub use self::services::{ServiceCall, ServiceHandler};
 use self::{
-    incoming::Gates,
-    outgoing::{Letter, Pending},
+    incoming::SubjectGates,
+    outgoing::{Letter, Pending, TrackedWorker},
     services::Offer,
 };
 use crate::{
     address::{MemberAddress, MemberId, NodeName, ServiceName},
     caps::MeshCap,
-    channels::{ChannelBus, WorkerRights},
+    channels::ChannelBus,
     control_plane::{AdminActor, AdminCommand, AdminReply, ControlPlaneLink},
-    error::MeshError,
+    error::{ErrorCode, MeshError},
     identity::{MeshIdentity, NodeId, PublicKey},
     invite::Invite,
-    policy::{PolicyView, SharedPolicy, Target},
+    policy::{MAX_NODES, PolicyView, SharedPolicy, Target, TargetPattern},
     protocol::{Enrollment, Outbox, RouterAddress},
     report::Report,
     runtime::{Background, lock},
@@ -107,17 +107,25 @@ struct State {
     link: Option<Link>,
     /// The last number of an envelope or another request.
     last_seq: u64,
+    /// The last ID assigned to a tracked remote worker in `workers`.
+    last_worker_id: u64,
     pending: BTreeMap<u64, Pending>,
     /// Envelopes that were refused because their credential is out of date.
     stalled: Vec<Letter>,
     /// The present runs of other nodes, as far as they have told this one.
     sessions: BTreeMap<NodeId, u64>,
-    /// The last envelopes of each node, and of each agent there that signs with a key of its own, so
-    /// that none is accepted twice.
-    gates: BTreeMap<NodeId, BTreeMap<NodeId, Gates>>,
+    /// Enrolled nodes verified via control-plane-signed certificates or root grants.
+    enrolled_nodes: BTreeSet<NodeId>,
+    /// The last envelopes of each enrolled root subject and its delegated signers, so that none is
+    /// accepted twice and unenrolled delegate keys cannot grow this map without bound.
+    gates: BTreeMap<NodeId, SubjectGates>,
     offers: BTreeMap<ServiceName, Offer>,
     /// Workers on other nodes that act with a part of the rights of this one.
-    workers: BTreeMap<MemberAddress, WorkerRights>,
+    workers: BTreeMap<MemberAddress, TrackedWorker>,
+    /// Sequence numbers of confirmed spawns whose workers are no longer tracked in `workers`
+    /// (for example because a guest giver ended before confirmation), kept only while an older
+    /// spawn for the same remote worker is still in flight.
+    ended_confirmed_spawns: BTreeMap<MemberAddress, u64>,
 }
 
 struct Inner {
@@ -192,16 +200,19 @@ impl MeshNode {
             policy,
             state: Mutex::new(State {
                 token: enrollment.token,
+                enrolled_nodes: BTreeSet::from([enrollment.certificate.node]),
                 certificate: enrollment.certificate,
                 router,
                 link: None,
                 last_seq: 0,
+                last_worker_id: 0,
                 pending: BTreeMap::new(),
                 stalled: Vec::new(),
                 sessions: BTreeMap::new(),
                 gates: BTreeMap::new(),
                 offers: BTreeMap::new(),
                 workers: BTreeMap::new(),
+                ended_confirmed_spawns: BTreeMap::new(),
             }),
             refresh_wanted: Notify::new(),
             renewed: Notify::new(),
@@ -267,15 +278,27 @@ impl MeshNode {
     }
 
     /// Passes a part of the rights of `by` on, for example to an agent with a key of its own. `by`
-    /// needs all capabilities that it passes on.
+    /// needs all capabilities that it passes on, and any per-member deny rules for `by` or its
+    /// local spawn ancestors remain enforced on the delegated chain.
     pub fn delegate(&self, by: &MemberId, rights: Attenuation) -> Result<MeshToken, MeshError> {
-        self.inner.bus.require(by, rights.caps)?;
-        match self.inner.bus.credential(by) {
-            Some(own) => {
-                let holder = own.identity.as_ref().unwrap_or(&self.inner.identity);
-                own.token.attenuate(holder, rights)
-            }
-            None => self.credential().attenuate(&self.inner.identity, rights),
+        let authority = self.inner.bus.require_authority(by, rights.caps)?;
+        let delegators = authority.delegators(by);
+        lock(&self.inner.policy).check_delegation_denied(
+            self.node(),
+            &delegators,
+            &rights.scope,
+            rights.caps,
+        )?;
+        match authority.credential {
+            Some(own) => match &own.identity {
+                Some(identity) => own.token.attenuate(identity, rights),
+                None => own
+                    .token
+                    .attenuate_as(&self.inner.identity, delegators, rights),
+            },
+            None => self
+                .credential()
+                .attenuate_as(&self.inner.identity, delegators, rights),
         }
     }
 
@@ -291,25 +314,75 @@ impl MeshNode {
         by: &MemberId,
         command: AdminCommand,
     ) -> Result<AdminReply, MeshError> {
-        let bus = &self.inner.bus;
-        // A member can end during the check. It must not get the rights of its node by that.
-        let before = bus.credential(by);
-        bus.check(by, &Target::Policy, MeshCap::ADMIN_POLICY)
+        let (_, authority) = self
+            .inner
+            .bus
+            .check_authority(by, &Target::Policy, MeshCap::ADMIN_POLICY)
             .await?;
-        let own = bus.credential(by).or(before);
-        let actor = AdminActor {
-            member: Some(MemberAddress::new(self.node(), by.clone())),
-            credential: own.as_ref().map(|own| own.token.clone()),
+        let own = authority.credential;
+        let ancestors = authority.local_ancestors;
+        let needs_node_attenuation = own.is_none() && !ancestors.is_empty();
+        if needs_node_attenuation {
+            self.inner.await_credential().await?;
+        }
+        let build_actor = || -> Result<AdminActor, MeshError> {
+            let credential = match (&own, ancestors.is_empty()) {
+                (Some(own), true) => Some(own.token.clone()),
+                (Some(own), false) if own.identity.is_some() => Some(own.token.clone()),
+                (Some(own), false) => Some(own.token.attenuate_as(
+                    &self.inner.identity,
+                    ancestors.clone(),
+                    Attenuation {
+                        delegate: self.node(),
+                        agent: None,
+                        caps: MeshCap::ADMIN_POLICY,
+                        scope: vec![TargetPattern::Exact(Target::Policy)],
+                        not_after_ms: own.token.not_after_ms(),
+                    },
+                )?),
+                (None, true) => None,
+                (None, false) => {
+                    let token = self.credential();
+                    Some(token.attenuate_as(
+                        &self.inner.identity,
+                        ancestors.clone(),
+                        Attenuation {
+                            delegate: self.node(),
+                            agent: None,
+                            caps: MeshCap::ADMIN_POLICY,
+                            scope: vec![TargetPattern::Exact(Target::Policy)],
+                            not_after_ms: token.not_after_ms(),
+                        },
+                    )?)
+                }
+            };
+            Ok(AdminActor {
+                member: Some(MemberAddress::new(self.node(), by.clone())),
+                credential,
+            })
         };
         // The connection has to prove the key that holds the credential.
         let identity = own
             .as_ref()
             .and_then(|own| own.identity.as_ref())
             .unwrap_or(&self.inner.identity);
-        self.inner
+        let actor = build_actor()?;
+        let result = self
+            .inner
             .control_plane
-            .admin(identity, actor, command)
-            .await
+            .admin(identity, actor, command.clone())
+            .await;
+        match result {
+            Err(error) if needs_node_attenuation && error.code() == ErrorCode::StaleCredential => {
+                self.inner.refresh().await?;
+                let actor = build_actor()?;
+                self.inner
+                    .control_plane
+                    .admin(identity, actor, command)
+                    .await
+            }
+            other => other,
+        }
     }
 }
 
@@ -350,6 +423,16 @@ impl State {
     fn next_seq(&mut self) -> Result<u64, MeshError> {
         self.last_seq = next_sequence(self.last_seq).map_err(MeshError::Credential)?;
         Ok(self.last_seq)
+    }
+
+    pub(super) fn note_enrolled(&mut self, node: NodeId) {
+        if self.enrolled_nodes.len() < MAX_NODES {
+            self.enrolled_nodes.insert(node);
+        }
+    }
+
+    pub(super) fn is_enrolled(&self, node: &NodeId) -> bool {
+        self.enrolled_nodes.contains(node)
     }
 }
 
