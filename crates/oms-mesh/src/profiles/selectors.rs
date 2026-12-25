@@ -3,13 +3,9 @@
 use std::{fmt, str::FromStr};
 
 use oms_platform_fs_safe::glob_match;
-use serde::{
-    Deserialize, Deserializer, Serialize,
-    de::{self, Visitor},
-};
 
 use crate::{
-    address::{MemberId, printable},
+    address::{MemberId, printable, serde_as_text},
     profiles::{
         MAX_MODEL_OVERRIDE_BYTES, MAX_PROFILE_NAME_BYTES, MAX_SELECTOR_BYTES, ProfileError,
     },
@@ -30,8 +26,7 @@ const WINDOWS_RESERVED_BASENAMES: &[&str] = &[
 /// Accepts 1..=64 ASCII lowercase letters, digits, `-`, and `_`, starting with an ASCII
 /// lowercase letter or digit. Rejects reserved session sentinels (`main`, `sub`, `operator`,
 /// `all`) and Windows reserved device names so `<name>.md` is portable and collision-free.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AgentProfileName(String);
 
 impl AgentProfileName {
@@ -138,48 +133,13 @@ impl FromStr for AgentProfileName {
     }
 }
 
-impl<'de> Deserialize<'de> for AgentProfileName {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct NameVisitor;
-
-        impl Visitor<'_> for NameVisitor {
-            type Value = AgentProfileName;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(
-                    formatter,
-                    "a validated profile name of at most {MAX_PROFILE_NAME_BYTES} bytes"
-                )
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                AgentProfileName::parse(v).map_err(E::custom)
-            }
-
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                AgentProfileName::parse(&v).map_err(E::custom)
-            }
-        }
-
-        deserializer.deserialize_str(NameVisitor)
-    }
-}
+serde_as_text!(AgentProfileName);
 
 /// Validated tool identifier referenced in an [`crate::profiles::AgentProfile`] allowlist.
 ///
 /// Accepts 1..=128 ASCII characters matching `[A-Za-z0-9][A-Za-z0-9_.:-]*`, rejecting path
 /// traversal (`..`), whitespace, slashes, and control characters.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ToolName(String);
 
 impl ToolName {
@@ -260,96 +220,122 @@ impl FromStr for ToolName {
     }
 }
 
-impl<'de> Deserialize<'de> for ToolName {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
+serde_as_text!(ToolName);
+
+fn validate_skill_text(
+    raw: &str,
+    field: &'static str,
+    allow_globs: bool,
+) -> Result<(), ProfileError> {
+    if raw.is_empty() {
+        return Err(ProfileError::InvalidField {
+            field,
+            reason: "must not be empty".to_owned(),
+        });
+    }
+    if raw.len() > MAX_SELECTOR_BYTES {
+        return Err(ProfileError::TooLarge {
+            what: field,
+            size: raw.len(),
+            limit: MAX_SELECTOR_BYTES,
+        });
+    }
+    if raw.starts_with('!') {
+        return Err(ProfileError::InvalidField {
+            field,
+            reason: "negated `!` patterns are forbidden in allowlists".to_owned(),
+        });
+    }
+    if raw.starts_with('/') || raw.ends_with('/') || raw.contains("//") {
+        return Err(ProfileError::InvalidField {
+            field,
+            reason: format!("`{}` has an empty path segment", printable(raw)),
+        });
+    }
+    if raw
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
     {
-        struct ToolNameVisitor;
+        return Err(ProfileError::InvalidField {
+            field,
+            reason: format!("`{}` contains a dot traversal segment", printable(raw)),
+        });
+    }
+    let valid_chars = raw.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'_' | b'-' | b'.' | b'/' | b':')
+            || (allow_globs && matches!(byte, b'*' | b'?'))
+    });
+    if !valid_chars {
+        let reason = if !allow_globs && (raw.contains('*') || raw.contains('?')) {
+            format!(
+                "`{}` must be a concrete skill name without wildcards",
+                printable(raw)
+            )
+        } else {
+            format!("`{}` contains disallowed characters", printable(raw))
+        };
+        return Err(ProfileError::InvalidField { field, reason });
+    }
+    Ok(())
+}
 
-        impl Visitor<'_> for ToolNameVisitor {
-            type Value = ToolName;
+/// Validated concrete skill name granted to a parent or subagent (e.g. `rust-audit`,
+/// `security/audit`).
+///
+/// Rejects wildcards (`*`, `?`), leading `!` negation, backslashes, path traversal (`.` / `..`),
+/// leading/trailing/empty `/` segments, whitespace, and control characters so granted skill sets
+/// never smuggle glob patterns through allowlist attenuation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SkillName(String);
 
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(
-                    formatter,
-                    "a validated tool name of at most {MAX_SELECTOR_BYTES} bytes"
-                )
-            }
+impl SkillName {
+    /// Validate and construct a concrete [`SkillName`].
+    pub fn parse(raw: &str) -> Result<Self, ProfileError> {
+        validate_skill_text(raw, "skill name", false)?;
+        Ok(Self(raw.to_owned()))
+    }
 
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                ToolName::parse(v).map_err(E::custom)
-            }
-
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                ToolName::parse(&v).map_err(E::custom)
-            }
-        }
-
-        deserializer.deserialize_str(ToolNameVisitor)
+    /// Borrow the validated concrete skill name text.
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
-/// Validated positive skill name or glob pattern (e.g. `rust-audit`, `security/*`).
+impl AsRef<str> for SkillName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SkillName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for SkillName {
+    type Err = ProfileError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+serde_as_text!(SkillName);
+
+/// Validated positive skill name or glob pattern (e.g. `rust-audit`, `security/*`) used in
+/// [`crate::profiles::SkillAllowlist`].
 ///
 /// Explicitly rejects leading `!` negation (which would invert allowlist matching), backslashes,
 /// path traversal (`..`), leading/trailing/empty `/` segments, whitespace, and control characters.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SkillSelector(String);
 
 impl SkillSelector {
     /// Validate and construct a positive [`SkillSelector`].
     pub fn parse(raw: &str) -> Result<Self, ProfileError> {
-        if raw.is_empty() {
-            return Err(ProfileError::InvalidField {
-                field: "skill selector",
-                reason: "must not be empty".to_owned(),
-            });
-        }
-        if raw.len() > MAX_SELECTOR_BYTES {
-            return Err(ProfileError::TooLarge {
-                what: "skill selector",
-                size: raw.len(),
-                limit: MAX_SELECTOR_BYTES,
-            });
-        }
-        if raw.starts_with('!') {
-            return Err(ProfileError::InvalidField {
-                field: "skill selector",
-                reason: "negated `!` patterns are forbidden in allowlists".to_owned(),
-            });
-        }
-        if raw.starts_with('/') || raw.ends_with('/') || raw.contains("//") {
-            return Err(ProfileError::InvalidField {
-                field: "skill selector",
-                reason: format!("`{}` has an empty path segment", printable(raw)),
-            });
-        }
-        if raw
-            .split('/')
-            .any(|segment| segment == "." || segment == "..")
-        {
-            return Err(ProfileError::InvalidField {
-                field: "skill selector",
-                reason: format!("`{}` contains a dot traversal segment", printable(raw)),
-            });
-        }
-        if !raw.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(byte, b'_' | b'-' | b'.' | b'/' | b'*' | b'?' | b':')
-        }) {
-            return Err(ProfileError::InvalidField {
-                field: "skill selector",
-                reason: format!("`{}` contains disallowed characters", printable(raw)),
-            });
-        }
+        validate_skill_text(raw, "skill selector", true)?;
         Ok(Self(raw.to_owned()))
     }
 
@@ -363,8 +349,12 @@ impl SkillSelector {
         self.0.contains('*') || self.0.contains('?')
     }
 
-    /// Matches a concrete skill name against this selector using linear-time `glob_match`.
-    pub fn matches(&self, skill_name: &str) -> bool {
+    /// Matches a concrete [`SkillName`] against this selector using linear-time `glob_match`.
+    pub fn matches(&self, skill: &SkillName) -> bool {
+        self.matches_str(skill.as_str())
+    }
+
+    pub(super) fn matches_str(&self, skill_name: &str) -> bool {
         if self.is_glob() {
             glob_match(&self.0, skill_name)
         } else {
@@ -393,45 +383,10 @@ impl FromStr for SkillSelector {
     }
 }
 
-impl<'de> Deserialize<'de> for SkillSelector {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct SkillSelectorVisitor;
-
-        impl Visitor<'_> for SkillSelectorVisitor {
-            type Value = SkillSelector;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(
-                    formatter,
-                    "a validated skill selector of at most {MAX_SELECTOR_BYTES} bytes"
-                )
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                SkillSelector::parse(v).map_err(E::custom)
-            }
-
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                SkillSelector::parse(&v).map_err(E::custom)
-            }
-        }
-
-        deserializer.deserialize_str(SkillSelectorVisitor)
-    }
-}
+serde_as_text!(SkillSelector);
 
 /// Validated explicit model selector override (e.g. `anthropic/claude-sonnet-4-6`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ModelOverride(String);
 
 impl ModelOverride {
@@ -494,38 +449,4 @@ impl FromStr for ModelOverride {
     }
 }
 
-impl<'de> Deserialize<'de> for ModelOverride {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct ModelOverrideVisitor;
-
-        impl Visitor<'_> for ModelOverrideVisitor {
-            type Value = ModelOverride;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(
-                    formatter,
-                    "a validated model override of at most {MAX_MODEL_OVERRIDE_BYTES} bytes"
-                )
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                ModelOverride::parse(v).map_err(E::custom)
-            }
-
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                ModelOverride::parse(&v).map_err(E::custom)
-            }
-        }
-
-        deserializer.deserialize_str(ModelOverrideVisitor)
-    }
-}
+serde_as_text!(ModelOverride);

@@ -8,24 +8,26 @@
 //!
 //! **Integration status**: [`crate::channels::ChannelBus::spawn`] does **not** invoke this policy
 //! yet; no live spawn path in `oms-mesh` calls [`attenuate_rights_for_profile`] today. Wiring
-//! profile lookup and attenuated rights enforcement into worker spawning and host tool/capability
-//! execution is deferred to the follow-up `oms-next` host integration pull request.
+//! profile lookup and attenuated rights enforcement into `SpawnRequest`, `ChannelBus::spawn`, and
+//! host execution is tracked in `Oh-My-Soup/oms-mesh#5`.
 
 mod bundled;
 mod discovery;
 mod frontmatter;
 mod registry;
 mod selectors;
-mod serde_de;
 mod spawn_policy;
 mod yaml;
 
-use std::{collections::BTreeSet, fmt, path::PathBuf};
+use std::{
+    collections::{BTreeSet, btree_set},
+    fmt,
+    path::PathBuf,
+};
 
 use oms_contracts::ModelRole;
 use oms_platform_fs_safe::FsSafeError;
 use oms_sdk::is_bidi_control;
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use self::{
@@ -36,15 +38,15 @@ pub use self::{
     discovery::{
         DiscoveryConfig, DiscoveryReport, DiscoveryWarning, EscalationReason,
         MAX_DISCOVERY_WARNINGS, PROJECT_AGENTS_REL_DIR, PROJECT_PROTECTED_PROFILES,
-        USER_AGENTS_REL_DIR, check_non_escalation, discover_profiles, discover_profiles_in_dir,
+        USER_AGENTS_REL_DIR, check_non_escalation, default_agent_dir, discover_profiles,
         is_project_protected_profile,
     },
     frontmatter::parse_profile_markdown,
-    registry::{AgentProfileRegistry, EffectiveModel, ModelSelectionOverride},
-    selectors::{AgentProfileName, ModelOverride, SkillSelector, ToolName},
+    registry::AgentProfileRegistry,
+    selectors::{AgentProfileName, ModelOverride, SkillName, SkillSelector, ToolName},
     spawn_policy::{
-        AttenuatedSpawnRights, ParentSpawnContext, READ_ONLY_TOOL_NAMES, SpawnDenial,
-        attenuate_rights_for_profile, is_read_only_capability, is_read_only_tool,
+        AttenuatedSpawnRights, ParentSpawnContext, SpawnDenial, attenuate_rights_for_profile,
+        is_read_only_capability,
     },
 };
 
@@ -60,7 +62,7 @@ pub const MAX_SYSTEM_PROMPT_BYTES: usize = 48 * 1024;
 pub const MAX_PROFILE_NAME_BYTES: usize = 64;
 /// Maximum UTF-8 byte length of an [`AgentProfile::description`].
 pub const MAX_DESCRIPTION_BYTES: usize = 512;
-/// Maximum UTF-8 byte length of a [`ToolName`] or [`SkillSelector`].
+/// Maximum UTF-8 byte length of a [`ToolName`], [`SkillName`], or [`SkillSelector`].
 pub const MAX_SELECTOR_BYTES: usize = 128;
 /// Maximum UTF-8 byte length of a [`ModelOverride`].
 pub const MAX_MODEL_OVERRIDE_BYTES: usize = 256;
@@ -76,8 +78,9 @@ pub const MAX_DISCOVERED_PROFILES_PER_DIR: usize = 256;
 pub const MAX_REGISTRY_PROFILES: usize = 512;
 /// Hard upper ceiling on spawn recursion depth (`CS-37`).
 pub const MAX_SPAWN_DEPTH_CAP: u8 = 16;
-/// Default recursion depth when a profile permits spawning without setting `max_spawn_depth`.
-pub const DEFAULT_MAX_SPAWN_DEPTH: u8 = 1;
+/// Default number of child generations allowed when a profile permits spawning without setting
+/// `max_generations_below`.
+pub const DEFAULT_MAX_GENERATIONS_BELOW: u8 = 1;
 
 /// Errors returned while validating, parsing, discovering, or unpacking agent profiles.
 #[derive(Debug, Error)]
@@ -137,6 +140,15 @@ pub enum ProfileError {
     #[error("unsafe profile path `{}`: {reason}", path.display())]
     UnsafePath { path: PathBuf, reason: String },
 
+    /// Safe discovery failed for a specific tier (`User` or `Project`) and full filesystem path.
+    #[error("failed to discover {origin} profiles at `{}`: {cause}", path.display())]
+    DiscoveryFailed {
+        origin: AgentProfileSource,
+        path: PathBuf,
+        #[source]
+        cause: Box<ProfileError>,
+    },
+
     /// Confined filesystem access failed.
     #[error(transparent)]
     FsSafe(#[from] FsSafeError),
@@ -147,12 +159,11 @@ pub enum ProfileError {
 }
 
 /// Origin tier of an [`AgentProfile`], ordered by discovery precedence (`Project > User > Bundled`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AgentProfileSource {
     /// Embedded in the `oms-mesh` crate.
     Bundled,
-    /// Loaded from `~/.oms/agent/agents/*.md`.
+    /// Loaded from `<agent_dir>/agents/*.md` (`$OMS_AGENT_DIR/agents` or `~/.oms/agent/agents`).
     User,
     /// Loaded from `<project>/.oms/agents/*.md`.
     Project,
@@ -175,188 +186,241 @@ impl fmt::Display for AgentProfileSource {
     }
 }
 
-/// Tool allowlist policy declared by an [`AgentProfile`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum ToolAllowlist {
-    /// Inherit the parent's granted tool set (still narrowed by `read_only` and spawn policy).
-    #[default]
-    InheritParent,
-    /// Permit only the explicitly named tools (intersected with the parent's granted tools).
-    AllowOnly { tools: BTreeSet<ToolName> },
+/// Model selection preference declared by an [`AgentProfile`] or operator override.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelSelection {
+    /// Route the profile to a logical OMS [`ModelRole`].
+    Role(ModelRole),
+    /// Pin the profile to an explicit [`ModelOverride`] selector.
+    Model(ModelOverride),
 }
 
-impl ToolAllowlist {
-    /// Construct an explicit allowlist from an iterator of [`ToolName`]s, checking `CS-37` bounds.
-    pub fn allow_only(tools: impl IntoIterator<Item = ToolName>) -> Result<Self, ProfileError> {
-        let mut set = BTreeSet::new();
-        for tool in tools {
-            if !set.contains(&tool) && set.len() >= MAX_TOOL_ALLOWLIST_LEN {
-                return Err(ProfileError::LimitReached {
-                    what: "tool_allowlist",
-                    limit: MAX_TOOL_ALLOWLIST_LEN,
-                });
-            }
-            set.insert(tool);
-        }
-        Ok(Self::AllowOnly { tools: set })
-    }
-
-    /// Returns `true` when every tool admitted by `self` is also admitted by `baseline`.
-    pub fn is_subset_of(&self, baseline: &Self) -> bool {
-        match (self, baseline) {
-            (_, Self::InheritParent) => true,
-            (Self::InheritParent, Self::AllowOnly { .. }) => false,
-            (Self::AllowOnly { tools: child }, Self::AllowOnly { tools: parent }) => {
-                child.is_subset(parent)
-            }
-        }
-    }
-}
-
-/// Child profile targets that an [`AgentProfile`] is permitted to spawn.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum SpawnTargets {
-    /// Spawning child agents is disabled.
-    #[default]
-    None,
-    /// Only the listed profiles may be spawned.
-    AllowOnly { targets: BTreeSet<AgentProfileName> },
-    /// Any enabled profile may be spawned (subject to depth, cycle, and parent constraints).
-    Any,
-}
-
-impl SpawnTargets {
-    /// Construct an explicit target allowlist, normalizing an empty set to [`Self::None`].
-    pub fn allow_only(
-        targets: impl IntoIterator<Item = AgentProfileName>,
-    ) -> Result<Self, ProfileError> {
-        let mut set = BTreeSet::new();
-        for target in targets {
-            if !set.contains(&target) && set.len() >= MAX_SPAWN_TARGETS_LEN {
-                return Err(ProfileError::LimitReached {
-                    what: "allowed_spawn_targets",
-                    limit: MAX_SPAWN_TARGETS_LEN,
-                });
-            }
-            set.insert(target);
-        }
-        if set.is_empty() {
-            Ok(Self::None)
+impl ModelSelection {
+    /// Parse `"@<role>"` as [`Self::Role`] or a concrete selector as [`Self::Model`].
+    pub fn parse(raw: &str) -> Result<Self, ProfileError> {
+        if let Some(role_text) = raw.strip_prefix('@') {
+            ModelRole::parse(role_text)
+                .map(Self::Role)
+                .map_err(|error| ProfileError::InvalidField {
+                    field: "model",
+                    reason: error.to_string(),
+                })
         } else {
-            Ok(Self::AllowOnly { targets: set })
+            ModelOverride::parse(raw).map(Self::Model)
         }
     }
+}
 
-    /// Returns `true` if spawning `target` is allowed by this target policy.
-    pub fn allows(&self, target: &AgentProfileName) -> bool {
+/// Sorted set enforcing a compile-time `CS-37` upper bound on construction so oversized allowlists
+/// are unrepresentable (`CS-83`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedSet<T, const MAX: usize>(BTreeSet<T>);
+
+impl<T, const MAX: usize> Default for BoundedSet<T, MAX> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T, const MAX: usize> BoundedSet<T, MAX> {
+    /// Construct an empty [`BoundedSet`].
+    pub const fn new() -> Self {
+        Self(BTreeSet::new())
+    }
+
+    /// Construct from a statically verified bundled set.
+    pub(super) fn from_trusted_set(set: BTreeSet<T>) -> Self {
+        debug_assert!(set.len() <= MAX);
+        Self(set)
+    }
+
+    /// Number of entries currently stored.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns `true` when the set has no entries.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Borrow the underlying sorted set.
+    pub fn as_set(&self) -> &BTreeSet<T> {
+        &self.0
+    }
+
+    /// Iterate over entries in deterministic sorted order.
+    pub fn iter(&self) -> btree_set::Iter<'_, T> {
+        self.0.iter()
+    }
+}
+
+impl<T: Ord, const MAX: usize> BoundedSet<T, MAX> {
+    /// Collect entries from `items`, failing closed with [`ProfileError::LimitReached`] if more
+    /// than `MAX` unique items are provided.
+    pub fn try_from_iter(
+        what: &'static str,
+        items: impl IntoIterator<Item = T>,
+    ) -> Result<Self, ProfileError> {
+        let mut set = Self::new();
+        for item in items {
+            let _ = set.insert(what, item)?;
+        }
+        Ok(set)
+    }
+
+    /// Insert `item` if space remains within `MAX`.
+    pub fn insert(&mut self, what: &'static str, item: T) -> Result<bool, ProfileError> {
+        if !self.0.contains(&item) && self.0.len() >= MAX {
+            return Err(ProfileError::LimitReached { what, limit: MAX });
+        }
+        Ok(self.0.insert(item))
+    }
+
+    /// Returns `true` if `item` is a member of this set.
+    pub fn contains(&self, item: &T) -> bool {
+        self.0.contains(item)
+    }
+}
+
+impl<'a, T, const MAX: usize> IntoIterator for &'a BoundedSet<T, MAX> {
+    type IntoIter = btree_set::Iter<'a, T>;
+    type Item = &'a T;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Subset-containment semantics for elements stored in an [`Allowlist`].
+pub trait AllowlistItem: sealed::Sealed + Ord + Sized {
+    /// Returns `true` iff `self` is covered by `baseline` without widening privileges.
+    fn is_covered_by(&self, baseline: &BTreeSet<Self>) -> bool;
+}
+
+impl sealed::Sealed for ToolName {}
+impl AllowlistItem for ToolName {
+    fn is_covered_by(&self, baseline: &BTreeSet<Self>) -> bool {
+        baseline.contains(self)
+    }
+}
+
+impl sealed::Sealed for AgentProfileName {}
+impl AllowlistItem for AgentProfileName {
+    fn is_covered_by(&self, baseline: &BTreeSet<Self>) -> bool {
+        baseline.contains(self)
+    }
+}
+
+impl sealed::Sealed for SkillSelector {}
+impl AllowlistItem for SkillSelector {
+    fn is_covered_by(&self, baseline: &BTreeSet<Self>) -> bool {
+        baseline.contains(self)
+            || (!self.is_glob()
+                && baseline
+                    .iter()
+                    .any(|base_pattern| base_pattern.matches_str(self.as_str())))
+    }
+}
+
+/// Unified bounded allowlist policy shared by tools, spawn targets, and skills (`CS-83`).
+///
+/// An empty [`Self::Only`] set represents "none" for all three domains, eliminating duplicate
+/// representations of an empty allowlist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Allowlist<T, const MAX: usize> {
+    /// Permit everything granted by the parent (subject to downstream policy attenuation).
+    All,
+    /// Permit only the bounded set of entries (an empty set permits nothing).
+    Only(BoundedSet<T, MAX>),
+}
+
+impl<T, const MAX: usize> Allowlist<T, MAX> {
+    /// Construct an allowlist that permits nothing (`Only(empty)`).
+    pub const fn none() -> Self {
+        Self::Only(BoundedSet::new())
+    }
+
+    /// Returns `true` iff this allowlist permits nothing (`Only(empty)`).
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Only(set) if set.is_empty())
+    }
+}
+
+impl<T: Ord, const MAX: usize> Allowlist<T, MAX> {
+    /// Construct an explicit allowlist from `items`, enforcing the compile-time `MAX` bound.
+    pub fn only(items: impl IntoIterator<Item = T>) -> Result<Self, ProfileError> {
+        Self::only_for("allowlist", items)
+    }
+
+    pub(super) fn only_for(
+        what: &'static str,
+        items: impl IntoIterator<Item = T>,
+    ) -> Result<Self, ProfileError> {
+        BoundedSet::try_from_iter(what, items).map(Self::Only)
+    }
+
+    /// Returns `true` if `item` is explicitly allowed by this exact-match policy.
+    pub fn allows(&self, item: &T) -> bool {
         match self {
-            Self::None => false,
-            Self::AllowOnly { targets } => targets.contains(target),
-            Self::Any => true,
+            Self::All => true,
+            Self::Only(set) => set.contains(item),
         }
     }
 
-    /// Returns `true` if no target can be spawned under this policy.
-    pub fn is_none(&self) -> bool {
-        match self {
-            Self::None => true,
-            Self::AllowOnly { targets } => targets.is_empty(),
-            Self::Any => false,
-        }
-    }
-
-    /// Intersect two spawn target policies so the result permits only targets allowed by both.
-    pub fn intersect(&self, other: &Self) -> Self {
+    /// Intersect two allowlists so the result permits only entries admitted by both.
+    pub fn intersect(&self, other: &Self) -> Self
+    where
+        T: Clone,
+    {
         match (self, other) {
-            (Self::None, _) | (_, Self::None) => Self::None,
-            (Self::Any, rhs) => rhs.clone(),
-            (lhs, Self::Any) => lhs.clone(),
-            (Self::AllowOnly { targets: left }, Self::AllowOnly { targets: right }) => {
-                let common: BTreeSet<AgentProfileName> =
-                    left.intersection(right).cloned().collect();
-                if common.is_empty() {
-                    Self::None
-                } else {
-                    Self::AllowOnly { targets: common }
-                }
+            (Self::All, rhs) => rhs.clone(),
+            (lhs, Self::All) => lhs.clone(),
+            (Self::Only(left), Self::Only(right)) => {
+                let common: BTreeSet<T> = left
+                    .as_set()
+                    .intersection(right.as_set())
+                    .cloned()
+                    .collect();
+                Self::Only(BoundedSet::from_trusted_set(common))
             }
         }
     }
+}
 
-    /// Returns `true` iff every target allowed by `self` is also allowed by `baseline`.
+impl<T: AllowlistItem, const MAX: usize> Allowlist<T, MAX> {
+    /// Returns `true` iff every entry admitted by `self` is provably no wider than `baseline`
+    /// (fail-closed on arbitrary wildcard comparison for [`SkillSelector`]).
     pub fn is_subset_of(&self, baseline: &Self) -> bool {
         match (self, baseline) {
-            (Self::None, _) | (_, Self::Any) => true,
-            (Self::AllowOnly { targets: child }, Self::None) => child.is_empty(),
-            (Self::AllowOnly { targets: child }, Self::AllowOnly { targets: parent }) => {
-                child.is_subset(parent)
+            (_, Self::All) => true,
+            (Self::All, Self::Only(_)) => false,
+            (Self::Only(child), Self::Only(parent)) => {
+                child.iter().all(|item| item.is_covered_by(parent.as_set()))
             }
-            (Self::Any, Self::None | Self::AllowOnly { .. }) => false,
         }
     }
 }
 
+/// Tool allowlist policy declared by an [`AgentProfile`].
+pub type ToolAllowlist = Allowlist<ToolName, MAX_TOOL_ALLOWLIST_LEN>;
+/// Child profile targets that an [`AgentProfile`] is permitted to spawn.
+pub type SpawnTargets = Allowlist<AgentProfileName, MAX_SPAWN_TARGETS_LEN>;
 /// Skill allowlist policy declared by an [`AgentProfile`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum SkillAllowlist {
-    /// Inherit all skills granted to the parent.
-    #[default]
-    InheritParent,
-    /// Permit only parent skills matching at least one selector in `patterns`.
-    /// An empty `patterns` set grants zero skills.
-    AllowOnly { patterns: BTreeSet<SkillSelector> },
-}
+pub type SkillAllowlist = Allowlist<SkillSelector, MAX_SKILL_ALLOWLIST_LEN>;
 
 impl SkillAllowlist {
-    /// Construct an explicit skill allowlist, enforcing `CS-37` bounds.
-    pub fn allow_only(
-        patterns: impl IntoIterator<Item = SkillSelector>,
-    ) -> Result<Self, ProfileError> {
-        let mut set = BTreeSet::new();
-        for pattern in patterns {
-            if !set.contains(&pattern) && set.len() >= MAX_SKILL_ALLOWLIST_LEN {
-                return Err(ProfileError::LimitReached {
-                    what: "skill_allowlist",
-                    limit: MAX_SKILL_ALLOWLIST_LEN,
-                });
-            }
-            set.insert(pattern);
-        }
-        Ok(Self::AllowOnly { patterns: set })
-    }
-
-    /// Returns `true` when `self` is provably no wider than `baseline` (fail-closed on arbitrary
-    /// wildcard comparison).
-    pub fn is_subset_of(&self, baseline: &Self) -> bool {
-        match (self, baseline) {
-            (_, Self::InheritParent) => true,
-            (Self::InheritParent, Self::AllowOnly { .. }) => false,
-            (Self::AllowOnly { patterns: child }, Self::AllowOnly { patterns: parent }) => {
-                child.iter().all(|selector| {
-                    parent.contains(selector)
-                        || (!selector.is_glob()
-                            && parent
-                                .iter()
-                                .any(|base_pattern| base_pattern.matches(selector.as_str())))
-                })
-            }
-        }
-    }
-
-    /// Narrow `parent_skills` according to this allowlist (`result ⊆ parent_skills`).
-    pub fn attenuate(&self, parent_skills: &BTreeSet<SkillSelector>) -> BTreeSet<SkillSelector> {
+    /// Narrow concrete `parent_skills` according to this allowlist (`result ⊆ parent_skills`).
+    pub fn attenuate_skills(&self, parent_skills: &BTreeSet<SkillName>) -> BTreeSet<SkillName> {
         match self {
-            Self::InheritParent => parent_skills.clone(),
-            Self::AllowOnly { patterns } => parent_skills
+            Self::All => parent_skills.clone(),
+            Self::Only(patterns) => parent_skills
                 .iter()
-                .filter(|skill| {
-                    patterns
-                        .iter()
-                        .any(|pattern| pattern.matches(skill.as_str()))
-                })
+                .filter(|skill| patterns.iter().any(|pattern| pattern.matches(skill)))
                 .cloned()
                 .collect(),
         }
@@ -364,7 +428,7 @@ impl SkillAllowlist {
 }
 
 /// Typed definition of a named OMS subagent profile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentProfile {
     /// Canonical lowercase profile identifier.
     pub name: AgentProfileName,
@@ -372,74 +436,39 @@ pub struct AgentProfile {
     pub description: String,
     /// High-signal system prompt injected for turns of this subagent.
     pub system_prompt: String,
-    /// Optional logical OMS [`ModelRole`] preferred by this profile.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_role: Option<ModelRole>,
-    /// Optional explicit model selector overriding `model_role` (still outranked by operator
-    /// `agent_model_overrides`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_override: Option<ModelOverride>,
+    /// Optional model preference (role or concrete model selector; outranked by operator
+    /// `model_overrides` in [`AgentProfileRegistry`]).
+    pub model: Option<ModelSelection>,
     /// Tool allowlist intersected with the parent's granted tools at spawn time.
-    #[serde(default)]
     pub tool_allowlist: ToolAllowlist,
-    /// When `true`, all write/shell/mutate capabilities and non-read-only tools are stripped.
-    #[serde(default)]
+    /// When `true`, only `SchedulingClass::Read` tools are retained and all write, exec, network,
+    /// secret, and session-append capabilities are stripped.
     pub read_only: bool,
-    /// Maximum additional spawn depth permitted beneath an agent running this profile.
-    #[serde(default)]
-    pub max_spawn_depth: u8,
+    /// Maximum number of child generations permitted beneath an agent running this profile.
+    pub max_generations_below: u8,
     /// Child profile targets this profile may spawn (intersected with parent targets).
-    #[serde(default)]
     pub allowed_spawn_targets: SpawnTargets,
     /// Parent skills visible to this profile.
-    #[serde(default)]
     pub skill_allowlist: SkillAllowlist,
     /// Discovery origin tier (`Bundled`, `User`, or `Project`).
-    ///
-    /// Excluded from serialization/deserialization so untrusted JSON cannot forge a trusted
-    /// origin tier; deserialized profiles always start as [`AgentProfileSource::Project`], and
-    /// [`AgentProfileRegistry::register`] takes the authoritative source as an explicit argument.
-    #[serde(skip)]
     pub source: AgentProfileSource,
 }
 
 impl AgentProfile {
-    /// Re-validate every field bound and invariant on this profile (`CS-34`, `CS-37`).
+    /// Re-validate field bounds and invariants on this profile (`CS-34`, `CS-37`).
+    ///
+    /// Allowlist lengths are enforced on construction by [`BoundedSet`].
     pub fn validate(&self) -> Result<(), ProfileError> {
         validate_description(&self.description)?;
         validate_system_prompt(&self.system_prompt)?;
-        if self.max_spawn_depth > MAX_SPAWN_DEPTH_CAP {
+        if self.max_generations_below > MAX_SPAWN_DEPTH_CAP {
             return Err(ProfileError::InvalidField {
-                field: "max_spawn_depth",
+                field: "max_generations_below",
                 reason: format!(
                     "{} exceeds maximum allowed depth {MAX_SPAWN_DEPTH_CAP}",
-                    self.max_spawn_depth
+                    self.max_generations_below
                 ),
             });
-        }
-        if let ToolAllowlist::AllowOnly { tools } = &self.tool_allowlist {
-            if tools.len() > MAX_TOOL_ALLOWLIST_LEN {
-                return Err(ProfileError::LimitReached {
-                    what: "tool_allowlist",
-                    limit: MAX_TOOL_ALLOWLIST_LEN,
-                });
-            }
-        }
-        if let SpawnTargets::AllowOnly { targets } = &self.allowed_spawn_targets {
-            if targets.len() > MAX_SPAWN_TARGETS_LEN {
-                return Err(ProfileError::LimitReached {
-                    what: "allowed_spawn_targets",
-                    limit: MAX_SPAWN_TARGETS_LEN,
-                });
-            }
-        }
-        if let SkillAllowlist::AllowOnly { patterns } = &self.skill_allowlist {
-            if patterns.len() > MAX_SKILL_ALLOWLIST_LEN {
-                return Err(ProfileError::LimitReached {
-                    what: "skill_allowlist",
-                    limit: MAX_SKILL_ALLOWLIST_LEN,
-                });
-            }
         }
         Ok(())
     }

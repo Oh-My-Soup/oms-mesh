@@ -10,8 +10,9 @@ use oms_contracts::ModelRole;
 use oms_platform_fs_safe::{FsSafeError, SafeDir};
 
 use crate::profiles::{
-    AgentProfile, AgentProfileName, AgentProfileSource, DEFAULT_MAX_SPAWN_DEPTH, ProfileError,
-    SkillAllowlist, SkillSelector, SpawnTargets, ToolAllowlist, ToolName,
+    AgentProfile, AgentProfileName, AgentProfileSource, Allowlist, BoundedSet,
+    DEFAULT_MAX_GENERATIONS_BELOW, MAX_SPAWN_TARGETS_LEN, MAX_TOOL_ALLOWLIST_LEN, ModelSelection,
+    ProfileError, SkillAllowlist, SpawnTargets, ToolAllowlist, ToolName,
 };
 
 /// Canonical sorted names of the 5 core OMS bundled profiles.
@@ -139,54 +140,31 @@ pub fn render_profile_markdown(profile: &AgentProfile) -> String {
     out.push_str("---\n");
     write_yaml_string_field(&mut out, "name", profile.name.as_str());
     write_yaml_string_field(&mut out, "description", profile.description.trim());
-    if let Some(role) = &profile.model_role {
-        write_yaml_string_field(&mut out, "model_role", role.as_str());
-    }
-    if let Some(model_override) = &profile.model_override {
-        write_yaml_string_field(&mut out, "model_override", model_override.as_str());
+    if let Some(model) = &profile.model {
+        match model {
+            ModelSelection::Role(role) => {
+                write_yaml_string_field(&mut out, "model_role", role.as_str());
+            }
+            ModelSelection::Model(model_override) => {
+                write_yaml_string_field(&mut out, "model_override", model_override.as_str());
+            }
+        }
     }
     out.push_str(if profile.read_only {
         "read_only: true\n"
     } else {
         "read_only: false\n"
     });
-    match &profile.tool_allowlist {
-        ToolAllowlist::InheritParent => out.push_str("tool_allowlist: \"*\"\n"),
-        ToolAllowlist::AllowOnly { tools } => {
-            write_yaml_flow_list_field(
-                &mut out,
-                "tool_allowlist",
-                tools.iter().map(ToolName::as_str),
-            );
-        }
-    }
-    out.push_str("max_spawn_depth: ");
-    out.push_str(&profile.max_spawn_depth.to_string());
+    write_yaml_allowlist_field(&mut out, "tool_allowlist", &profile.tool_allowlist);
+    out.push_str("max_generations_below: ");
+    out.push_str(&profile.max_generations_below.to_string());
     out.push('\n');
-    match &profile.allowed_spawn_targets {
-        SpawnTargets::None => out.push_str("allowed_spawn_targets: none\n"),
-        SpawnTargets::Any => out.push_str("allowed_spawn_targets: \"*\"\n"),
-        SpawnTargets::AllowOnly { targets } if targets.is_empty() => {
-            out.push_str("allowed_spawn_targets: none\n");
-        }
-        SpawnTargets::AllowOnly { targets } => {
-            write_yaml_flow_list_field(
-                &mut out,
-                "allowed_spawn_targets",
-                targets.iter().map(AgentProfileName::as_str),
-            );
-        }
-    }
-    match &profile.skill_allowlist {
-        SkillAllowlist::InheritParent => out.push_str("skill_allowlist: \"*\"\n"),
-        SkillAllowlist::AllowOnly { patterns } => {
-            write_yaml_flow_list_field(
-                &mut out,
-                "skill_allowlist",
-                patterns.iter().map(SkillSelector::as_str),
-            );
-        }
-    }
+    write_yaml_allowlist_field(
+        &mut out,
+        "allowed_spawn_targets",
+        &profile.allowed_spawn_targets,
+    );
+    write_yaml_allowlist_field(&mut out, "skill_allowlist", &profile.skill_allowlist);
     out.push_str("---\n\n");
     out.push_str(profile.system_prompt.trim());
     out.push('\n');
@@ -202,7 +180,8 @@ pub fn unpack_bundled_profiles(
     options: UnpackOptions,
 ) -> Result<UnpackReport, ProfileError> {
     ensure_safe_target_dir(target_dir)?;
-    let safe_dir = SafeDir::open(target_dir).map_err(|error| map_fs_error(target_dir, error))?;
+    let safe_dir =
+        SafeDir::open(target_dir).map_err(|error| map_fs_error(target_dir, target_dir, error))?;
     let profiles = bundled_profiles();
     let mut written = Vec::with_capacity(profiles.len());
     let mut skipped = Vec::new();
@@ -217,7 +196,8 @@ pub fn unpack_bundled_profiles(
                 skipped.push(profile.name.clone());
             }
             Err(error) => {
-                return Err(map_fs_error(&target_dir.join(&file_name), error));
+                let target_file = target_dir.join(&file_name);
+                return Err(map_fs_error(target_dir, &target_file, error));
             }
         }
     }
@@ -255,22 +235,66 @@ fn ensure_safe_target_dir(target_dir: &Path) -> Result<(), ProfileError> {
     }
 }
 
-pub(super) fn map_fs_error(path: &Path, error: FsSafeError) -> ProfileError {
+pub(super) fn resolve_fs_error_path(
+    root_dir: &Path,
+    fallback_path: &Path,
+    error: &FsSafeError,
+) -> PathBuf {
+    let raw = match error {
+        FsSafeError::SymlinkBlocked { path }
+        | FsSafeError::PathEscape { path }
+        | FsSafeError::NotARegularFile { path, .. }
+        | FsSafeError::NotADirectory { path }
+        | FsSafeError::PermissionDenied { path } => Some(path.as_str()),
+        FsSafeError::InvalidPath { .. }
+        | FsSafeError::AbsolutePathNotAllowed { .. }
+        | FsSafeError::PathTraversal { .. }
+        | FsSafeError::ReservedMetadataPath { .. }
+        | FsSafeError::NotFound { .. }
+        | FsSafeError::AlreadyExists { .. }
+        | FsSafeError::UnsupportedEntryType { .. }
+        | FsSafeError::DuplicateArchivePath { .. }
+        | FsSafeError::CaseCollision { .. }
+        | FsSafeError::PathConflict { .. }
+        | FsSafeError::ArchiveLimitExceeded { .. }
+        | FsSafeError::InvalidArchive { .. }
+        | FsSafeError::Io { .. } => None,
+    };
+    let Some(raw_path) = raw else {
+        return fallback_path.to_path_buf();
+    };
+    if raw_path.is_empty() {
+        return fallback_path.to_path_buf();
+    }
+    let candidate = Path::new(raw_path);
+    if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root_dir.join(candidate)
+    }
+}
+
+pub(super) fn map_fs_error(
+    root_dir: &Path,
+    fallback_path: &Path,
+    error: FsSafeError,
+) -> ProfileError {
+    let full_path = resolve_fs_error_path(root_dir, fallback_path, &error);
     match error {
-        FsSafeError::SymlinkBlocked { path: reason_path } => ProfileError::UnsafePath {
-            path: PathBuf::from(reason_path),
+        FsSafeError::SymlinkBlocked { .. } => ProfileError::UnsafePath {
+            path: full_path,
             reason: "symlink blocked".to_owned(),
         },
-        FsSafeError::PathEscape { path: escaped } => ProfileError::UnsafePath {
-            path: PathBuf::from(escaped),
+        FsSafeError::PathEscape { .. } => ProfileError::UnsafePath {
+            path: full_path,
             reason: "path escape blocked".to_owned(),
         },
         FsSafeError::NotARegularFile { kind, .. } => ProfileError::UnsafePath {
-            path: path.to_path_buf(),
+            path: full_path,
             reason: format!("expected regular file, found {kind}"),
         },
         FsSafeError::NotADirectory { .. } => ProfileError::UnsafePath {
-            path: path.to_path_buf(),
+            path: full_path,
             reason: "expected directory".to_owned(),
         },
         error @ (FsSafeError::InvalidPath { .. }
@@ -295,6 +319,28 @@ fn write_yaml_string_field(out: &mut String, key: &str, value: &str) {
     out.push_str(": ");
     write_yaml_quoted(out, value);
     out.push('\n');
+}
+
+fn write_yaml_allowlist_field<T, const MAX: usize>(
+    out: &mut String,
+    key: &str,
+    allowlist: &Allowlist<T, MAX>,
+) where
+    T: AsRef<str>,
+{
+    match allowlist {
+        Allowlist::All => {
+            out.push_str(key);
+            out.push_str(": \"*\"\n");
+        }
+        Allowlist::Only(items) if items.is_empty() => {
+            out.push_str(key);
+            out.push_str(": none\n");
+        }
+        Allowlist::Only(items) => {
+            write_yaml_flow_list_field(out, key, items.iter().map(AsRef::as_ref));
+        }
+    }
 }
 
 fn write_yaml_flow_list_field<'a>(
@@ -333,7 +379,17 @@ fn tool_set(names: &[&'static str]) -> ToolAllowlist {
         .iter()
         .map(|name| ToolName::from_bundled_literal(name))
         .collect();
-    ToolAllowlist::AllowOnly { tools }
+    Allowlist::Only(BoundedSet::<ToolName, MAX_TOOL_ALLOWLIST_LEN>::from_trusted_set(tools))
+}
+
+fn target_set(names: &[&'static str]) -> SpawnTargets {
+    let targets: BTreeSet<AgentProfileName> = names
+        .iter()
+        .map(|name| AgentProfileName::from_bundled_literal(name))
+        .collect();
+    Allowlist::Only(
+        BoundedSet::<AgentProfileName, MAX_SPAWN_TARGETS_LEN>::from_trusted_set(targets),
+    )
 }
 
 fn scout_profile() -> AgentProfile {
@@ -341,8 +397,7 @@ fn scout_profile() -> AgentProfile {
         name: AgentProfileName::from_bundled_literal("scout"),
         description: "Fast read-only specialist for exploratory codebase research, pattern searches, and compressed context handoff".to_owned(),
         system_prompt: SCOUT_PROMPT.to_owned(),
-        model_role: Some(ModelRole::Smol),
-        model_override: None,
+        model: Some(ModelSelection::Role(ModelRole::Smol)),
         tool_allowlist: tool_set(&[
             "ast_grep",
             "find",
@@ -355,9 +410,9 @@ fn scout_profile() -> AgentProfile {
             "stat",
         ]),
         read_only: true,
-        max_spawn_depth: 0,
-        allowed_spawn_targets: SpawnTargets::None,
-        skill_allowlist: SkillAllowlist::InheritParent,
+        max_generations_below: 0,
+        allowed_spawn_targets: SpawnTargets::none(),
+        skill_allowlist: SkillAllowlist::All,
         source: AgentProfileSource::Bundled,
     }
 }
@@ -367,8 +422,7 @@ fn reviewer_profile() -> AgentProfile {
         name: AgentProfileName::from_bundled_literal("reviewer"),
         description: "Read-only code review specialist for evidence-backed correctness, architecture, and regression analysis".to_owned(),
         system_prompt: REVIEWER_PROMPT.to_owned(),
-        model_role: Some(ModelRole::Slow),
-        model_override: None,
+        model: Some(ModelSelection::Role(ModelRole::Slow)),
         tool_allowlist: tool_set(&[
             "ast_grep",
             "changes",
@@ -384,11 +438,9 @@ fn reviewer_profile() -> AgentProfile {
             "swarm",
         ]),
         read_only: true,
-        max_spawn_depth: DEFAULT_MAX_SPAWN_DEPTH,
-        allowed_spawn_targets: SpawnTargets::AllowOnly {
-            targets: BTreeSet::from([AgentProfileName::from_bundled_literal("scout")]),
-        },
-        skill_allowlist: SkillAllowlist::InheritParent,
+        max_generations_below: DEFAULT_MAX_GENERATIONS_BELOW,
+        allowed_spawn_targets: target_set(&["scout"]),
+        skill_allowlist: SkillAllowlist::All,
         source: AgentProfileSource::Bundled,
     }
 }
@@ -398,8 +450,7 @@ fn security_reviewer_profile() -> AgentProfile {
         name: AgentProfileName::from_bundled_literal("security-reviewer"),
         description: "Read-only security specialist for evidence-backed vulnerability discovery and trust-boundary auditing".to_owned(),
         system_prompt: SECURITY_REVIEWER_PROMPT.to_owned(),
-        model_role: Some(ModelRole::Slow),
-        model_override: None,
+        model: Some(ModelSelection::Role(ModelRole::Slow)),
         tool_allowlist: tool_set(&[
             "ast_grep",
             "changes",
@@ -414,9 +465,9 @@ fn security_reviewer_profile() -> AgentProfile {
             "stat",
         ]),
         read_only: true,
-        max_spawn_depth: 0,
-        allowed_spawn_targets: SpawnTargets::None,
-        skill_allowlist: SkillAllowlist::InheritParent,
+        max_generations_below: 0,
+        allowed_spawn_targets: SpawnTargets::none(),
+        skill_allowlist: SkillAllowlist::All,
         source: AgentProfileSource::Bundled,
     }
 }
@@ -426,13 +477,12 @@ fn task_profile() -> AgentProfile {
         name: AgentProfileName::from_bundled_literal("task"),
         description: "General-purpose subagent for delegated multi-step implementation and verification tasks".to_owned(),
         system_prompt: TASK_PROMPT.to_owned(),
-        model_role: Some(ModelRole::Task),
-        model_override: None,
-        tool_allowlist: ToolAllowlist::InheritParent,
+        model: Some(ModelSelection::Role(ModelRole::Task)),
+        tool_allowlist: ToolAllowlist::All,
         read_only: false,
-        max_spawn_depth: DEFAULT_MAX_SPAWN_DEPTH,
-        allowed_spawn_targets: SpawnTargets::Any,
-        skill_allowlist: SkillAllowlist::InheritParent,
+        max_generations_below: DEFAULT_MAX_GENERATIONS_BELOW,
+        allowed_spawn_targets: SpawnTargets::All,
+        skill_allowlist: SkillAllowlist::All,
         source: AgentProfileSource::Bundled,
     }
 }
@@ -442,8 +492,7 @@ fn sonic_profile() -> AgentProfile {
         name: AgentProfileName::from_bundled_literal("sonic"),
         description: "Fast, low-reasoning subagent for strictly mechanical edits, repetitive refactors, and structured data collection".to_owned(),
         system_prompt: SONIC_PROMPT.to_owned(),
-        model_role: Some(ModelRole::Smol),
-        model_override: None,
+        model: Some(ModelSelection::Role(ModelRole::Smol)),
         tool_allowlist: tool_set(&[
             "ast_grep",
             "edit",
@@ -459,9 +508,9 @@ fn sonic_profile() -> AgentProfile {
             "write_file",
         ]),
         read_only: false,
-        max_spawn_depth: 0,
-        allowed_spawn_targets: SpawnTargets::None,
-        skill_allowlist: SkillAllowlist::InheritParent,
+        max_generations_below: 0,
+        allowed_spawn_targets: SpawnTargets::none(),
+        skill_allowlist: SkillAllowlist::All,
         source: AgentProfileSource::Bundled,
     }
 }
