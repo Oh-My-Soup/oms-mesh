@@ -1,7 +1,7 @@
 //! What the node sends: signed envelopes, requests to the router, and their answers.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak},
 };
 
@@ -178,7 +178,7 @@ impl Uplink for NodeUplink {
         let mut state = lock(&node.state);
         let in_flight = state.pending_spawn_count();
         if state.workers.len().saturating_add(in_flight) >= MAX_WORKERS {
-            state.workers.retain(|worker, _| running.contains(worker));
+            state.prune_ended_workers(&running);
             state.prune_over();
         }
         let in_flight = state.pending_spawn_count();
@@ -267,11 +267,15 @@ impl State {
             })
     }
 
-    fn has_older_pending_spawn(&self, worker: &MemberAddress, spawn_seq: u64) -> bool {
-        self.pending.iter().any(|(seq, pending)| {
+    fn has_older_pending_spawn(
+        pending: &BTreeMap<u64, Pending>,
+        worker: &MemberAddress,
+        spawn_seq: u64,
+    ) -> bool {
+        pending.iter().any(|(seq, entry)| {
             *seq < spawn_seq
                 && matches!(
-                    pending,
+                    entry,
                     Pending::Letter(letter)
                         if letter
                             .spawn
@@ -282,9 +286,15 @@ impl State {
     }
 
     fn note_ended_confirmed_spawn(&mut self, worker: MemberAddress, spawn_seq: u64) {
+        let floor = self
+            .ended_confirmed_spawns
+            .iter()
+            .filter(|(existing, _)| Self::same_remote_worker(existing, &worker))
+            .map(|(_, seq)| *seq)
+            .fold(spawn_seq, u64::max);
         self.clear_ended_confirmed_spawn(&worker);
-        if self.has_older_pending_spawn(&worker, spawn_seq) {
-            self.ended_confirmed_spawns.insert(worker, spawn_seq);
+        if Self::has_older_pending_spawn(&self.pending, &worker, floor) {
+            self.ended_confirmed_spawns.insert(worker, floor);
         }
     }
 
@@ -294,17 +304,21 @@ impl State {
     }
 
     fn prune_ended_confirmed_spawns(&mut self) {
-        if self.ended_confirmed_spawns.is_empty() {
-            return;
-        }
-        let stale: Vec<_> = self
-            .ended_confirmed_spawns
+        let pending = &self.pending;
+        self.ended_confirmed_spawns
+            .retain(|worker, seq| Self::has_older_pending_spawn(pending, worker, *seq));
+    }
+
+    fn prune_ended_workers(&mut self, running: &BTreeSet<MemberAddress>) {
+        let ended: Vec<_> = self
+            .workers
             .iter()
-            .filter(|(worker, seq)| !self.has_older_pending_spawn(worker, **seq))
-            .map(|(worker, _)| worker.clone())
+            .filter(|(worker, _)| !running.contains(*worker))
+            .map(|(worker, tracked)| (worker.clone(), tracked.spawn_seq))
             .collect();
-        for worker in stale {
-            self.ended_confirmed_spawns.remove(&worker);
+        for (worker, spawn_seq) in ended {
+            self.workers.remove(&worker);
+            self.note_ended_confirmed_spawn(worker, spawn_seq);
         }
     }
 
@@ -552,41 +566,40 @@ impl Inner {
         let Some(Pending::Letter(mut letter)) = state.pending.remove(&request.seq) else {
             return Ok(());
         };
-        if letter.is_over() {
-            if letter.spawn.is_some() {
-                state.prune_ended_confirmed_spawns();
+        let had_spawn = letter.spawn.is_some();
+        if !letter.is_over() {
+            match checked {
+                Err(error) => self.settle(&mut state, *letter, Err(error)),
+                Ok(()) => match body {
+                    ReplyBody::WrongSession { session } if letter.can_go_to_next_run() => {
+                        letter.named_session = Some(session);
+                        self.repeat(&mut state, letter);
+                    }
+                    ReplyBody::WrongSession { .. } => {
+                        let error = MeshError::Remote {
+                            code: ErrorCode::Unavailable,
+                            message:
+                                "the node has started again, and nobody knows what became of this"
+                                    .into(),
+                        };
+                        self.settle(&mut state, *letter, Err(error));
+                    }
+                    ReplyBody::Refused {
+                        code: ErrorCode::StaleCredential,
+                        message,
+                    } => {
+                        let error = MeshError::Remote {
+                            code: ErrorCode::StaleCredential,
+                            message,
+                        };
+                        self.fail(&mut state, *letter, error);
+                    }
+                    body => self.settle(&mut state, *letter, Ok(Some(body))),
+                },
             }
-            return Ok(());
         }
-        if let Err(error) = checked {
-            self.settle(&mut state, *letter, Err(error));
-            return Ok(());
-        }
-        match body {
-            ReplyBody::WrongSession { session } => {
-                if letter.can_go_to_next_run() {
-                    letter.named_session = Some(session);
-                    self.repeat(&mut state, letter);
-                } else {
-                    let error = MeshError::Remote {
-                        code: ErrorCode::Unavailable,
-                        message: "the node has started again, and nobody knows what became of this"
-                            .into(),
-                    };
-                    self.settle(&mut state, *letter, Err(error));
-                }
-            }
-            ReplyBody::Refused {
-                code: ErrorCode::StaleCredential,
-                message,
-            } => {
-                let error = MeshError::Remote {
-                    code: ErrorCode::StaleCredential,
-                    message,
-                };
-                self.fail(&mut state, *letter, error);
-            }
-            body => self.settle(&mut state, *letter, Ok(Some(body))),
+        if had_spawn {
+            state.prune_ended_confirmed_spawns();
         }
         Ok(())
     }
@@ -731,6 +744,7 @@ impl Inner {
                 let fits =
                     state.workers.contains_key(&confirmed) || state.workers.len() < MAX_WORKERS;
                 if !fits {
+                    state.note_ended_confirmed_spawn(confirmed, spawn_seq);
                     return Err(MeshError::LimitReached {
                         what: "workers on other nodes",
                         limit: MAX_WORKERS,
@@ -3487,5 +3501,610 @@ mod tests {
             .send(&harness.reply_from(&harness.server, &renew_env, &ReplyBody::Done))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ended_confirmed_spawn_floors_are_pruned_when_older_spawns_fail_or_retry() {
+        let mut harness = SpawnRouter::start().await;
+        let (lab, mut conn) = harness.connect_lab().await;
+        let server_id = harness.server.node_id();
+        let lead = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let guest_token = harness.delegate_guest(&harness.desktop, &harness.lab, &["Boss"]);
+
+        let spawn_req = |name: &str| SpawnRequest {
+            member: MemberAddress::new(server_id, name.parse().unwrap()).into(),
+            role: "worker".parse().unwrap(),
+            model: None,
+            task: "work".parse().unwrap(),
+            channels: BTreeSet::new(),
+            capabilities: MeshCap::worker(),
+        };
+
+        // Helper closure: starts an older Lead spawn and a newer Guest spawn for `name`, drops the
+        // Guest giver, and confirms the newer spawn so `ended_confirmed_spawns` holds the floor.
+        let start_with_ended_floor = |guest_name: &str, worker_name: &str| {
+            let guest = lab
+                .bus()
+                .register(MemberSpec {
+                    capabilities: MeshCap::ALL,
+                    spawned_by: Some(MemberAddress::new(
+                        harness.desktop.node_id(),
+                        "Boss".parse().unwrap(),
+                    )),
+                    credential: Some(MemberCredential {
+                        token: guest_token.clone(),
+                        identity: None,
+                    }),
+                    ..MemberSpec::worker(guest_name.parse().unwrap(), Label::default())
+                })
+                .unwrap();
+            let old_spawn = {
+                let bus = lab.bus().clone();
+                let from = lead.id().clone();
+                let req = spawn_req(worker_name);
+                tokio::spawn(async move { bus.spawn(&from, req).await })
+            };
+            (guest, old_spawn)
+        };
+
+        // 1. Older spawn finishes via ReplyBody::Refused(Conflict).
+        let conflict_addr = MemberAddress::new(server_id, "BoundedConflict".parse().unwrap());
+        let (guest, mut old_spawn) = start_with_ended_floor("GuestConflict", "BoundedConflict");
+        let old_env = next_envelope(&mut conn).await;
+        let mut new_spawn = {
+            let bus = lab.bus().clone();
+            let from = guest.id().clone();
+            let req = spawn_req("BoundedConflict");
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let new_env = next_envelope(&mut conn).await;
+        drop(guest);
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &new_env,
+                &ReplyBody::Spawned("BoundedConflict".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, &mut new_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lock(&lab.inner.state)
+                .ended_confirmed_spawns
+                .get(&conflict_addr),
+            Some(&new_env.header.seq)
+        );
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &old_env,
+                &ReplyBody::Refused {
+                    code: ErrorCode::Conflict,
+                    message: "member exists already".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let err = timeout(SOON, &mut old_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Conflict);
+        assert!(
+            lock(&lab.inner.state).ended_confirmed_spawns.is_empty(),
+            "ended_confirmed_spawns leaked after Refused(Conflict)"
+        );
+
+        // 2. Older spawn finishes via ReplyBody::Refused(StaleCredential) (moves to stalled and
+        //    later retries with a higher sequence number).
+        let stale_addr = MemberAddress::new(server_id, "BoundedStale".parse().unwrap());
+        let (guest, mut old_spawn) = start_with_ended_floor("GuestStale", "BoundedStale");
+        let old_env = next_envelope(&mut conn).await;
+        let mut new_spawn = {
+            let bus = lab.bus().clone();
+            let from = guest.id().clone();
+            let req = spawn_req("BoundedStale");
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let new_env = next_envelope(&mut conn).await;
+        drop(guest);
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &new_env,
+                &ReplyBody::Spawned("BoundedStale".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, &mut new_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lock(&lab.inner.state)
+                .ended_confirmed_spawns
+                .get(&stale_addr),
+            Some(&new_env.header.seq)
+        );
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &old_env,
+                &ReplyBody::Refused {
+                    code: ErrorCode::StaleCredential,
+                    message: "stale".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let retried_stale = next_envelope(&mut conn).await;
+        assert!(retried_stale.header.seq > new_env.header.seq);
+        assert!(
+            lock(&lab.inner.state).ended_confirmed_spawns.is_empty(),
+            "ended_confirmed_spawns leaked after Refused(StaleCredential)"
+        );
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &retried_stale,
+                &ReplyBody::Refused {
+                    code: ErrorCode::Conflict,
+                    message: "member exists already".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let err = timeout(SOON, &mut old_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Conflict);
+
+        // 3. Older spawn finishes via ReplyBody::WrongSession (both retry and terminal paths).
+        let session_addr = MemberAddress::new(server_id, "BoundedSession".parse().unwrap());
+        let (guest, mut old_spawn) = start_with_ended_floor("GuestSession", "BoundedSession");
+        let old_env = next_envelope(&mut conn).await;
+        let mut new_spawn = {
+            let bus = lab.bus().clone();
+            let from = guest.id().clone();
+            let req = spawn_req("BoundedSession");
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let new_env = next_envelope(&mut conn).await;
+        drop(guest);
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &new_env,
+                &ReplyBody::Spawned("BoundedSession".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, &mut new_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lock(&lab.inner.state)
+                .ended_confirmed_spawns
+                .get(&session_addr),
+            Some(&new_env.header.seq)
+        );
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &old_env,
+                &ReplyBody::WrongSession { session: 99 },
+            ))
+            .await
+            .unwrap();
+        // `to_session` was `None`, so the first WrongSession retries with a strictly newer seq.
+        let retry_env = next_envelope(&mut conn).await;
+        assert!(retry_env.header.seq > new_env.header.seq);
+        assert!(
+            lock(&lab.inner.state).ended_confirmed_spawns.is_empty(),
+            "ended_confirmed_spawns leaked after retried WrongSession"
+        );
+        // Now confirm a newer ended-guest spawn while `retry_env` (with `to_session == Some(99)`)
+        // is pending, then deliver a second WrongSession (terminal Unavailable).
+        let guest_two = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                spawned_by: Some(MemberAddress::new(
+                    harness.desktop.node_id(),
+                    "Boss".parse().unwrap(),
+                )),
+                credential: Some(MemberCredential {
+                    token: guest_token.clone(),
+                    identity: None,
+                }),
+                ..MemberSpec::worker("GuestSessionTwo".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let mut newer_spawn = {
+            let bus = lab.bus().clone();
+            let from = guest_two.id().clone();
+            let req = spawn_req("BoundedSession");
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let newer_env = next_envelope(&mut conn).await;
+        drop(guest_two);
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &newer_env,
+                &ReplyBody::Spawned("BoundedSession".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, &mut newer_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lock(&lab.inner.state)
+                .ended_confirmed_spawns
+                .get(&session_addr),
+            Some(&newer_env.header.seq)
+        );
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &retry_env,
+                &ReplyBody::WrongSession { session: 100 },
+            ))
+            .await
+            .unwrap();
+        let err = timeout(SOON, &mut old_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Unavailable);
+        assert!(
+            lock(&lab.inner.state).ended_confirmed_spawns.is_empty(),
+            "ended_confirmed_spawns leaked after terminal WrongSession"
+        );
+
+        // 4. Older spawn finishes via mismatched ReplyBody::Spawned.
+        let mismatch_addr = MemberAddress::new(server_id, "BoundedMismatch".parse().unwrap());
+        let (guest, mut old_spawn) = start_with_ended_floor("GuestMismatch", "BoundedMismatch");
+        let old_env = next_envelope(&mut conn).await;
+        let mut new_spawn = {
+            let bus = lab.bus().clone();
+            let from = guest.id().clone();
+            let req = spawn_req("BoundedMismatch");
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let new_env = next_envelope(&mut conn).await;
+        drop(guest);
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &new_env,
+                &ReplyBody::Spawned("BoundedMismatch".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, &mut new_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lock(&lab.inner.state)
+                .ended_confirmed_spawns
+                .get(&mismatch_addr),
+            Some(&new_env.header.seq)
+        );
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &old_env,
+                &ReplyBody::Spawned("WrongWorker".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        let err = timeout(SOON, &mut old_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, MeshError::Malformed { .. }), "{err}");
+        assert!(
+            lock(&lab.inner.state).ended_confirmed_spawns.is_empty(),
+            "ended_confirmed_spawns leaked after mismatched Spawned reply"
+        );
+
+        // 5. Older spawn finishes via `check_answer` policy refusal (revoked peer token).
+        let revoked_addr = MemberAddress::new(server_id, "BoundedRevoked".parse().unwrap());
+        let pre_revocation_token = harness.mesh.token_of(&harness.server);
+        let (guest, mut old_spawn) = start_with_ended_floor("GuestRevoked", "BoundedRevoked");
+        let old_env = next_envelope(&mut conn).await;
+        let mut new_spawn = {
+            let bus = lab.bus().clone();
+            let from = guest.id().clone();
+            let req = spawn_req("BoundedRevoked");
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let new_env = next_envelope(&mut conn).await;
+        drop(guest);
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &new_env,
+                &ReplyBody::Spawned("BoundedRevoked".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, &mut new_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lock(&lab.inner.state)
+                .ended_confirmed_spawns
+                .get(&revoked_addr),
+            Some(&new_env.header.seq)
+        );
+        harness
+            .mesh
+            .control_plane
+            .revoke_credentials(NodeRef::Id(server_id))
+            .await
+            .unwrap();
+        let signed_policy = harness.mesh.control_plane.watch_policy().borrow().clone();
+        let expected_rev = signed_policy.snapshot.revocation_epoch;
+        conn.writer
+            .send(&Frame::RevokeEpoch(Box::new((*signed_policy).clone())))
+            .await
+            .unwrap();
+        timeout(SOON, async {
+            while lock(&lab.inner.policy).revocation_epoch() < expected_rev {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let revoked_reply = Frame::RelayReply(Box::new(
+            RelayReply::seal(
+                old_env.header.id(),
+                pre_revocation_token,
+                &ReplyBody::Spawned("BoundedRevoked".parse().unwrap()),
+                &harness.server,
+            )
+            .unwrap(),
+        ));
+        conn.writer.send(&revoked_reply).await.unwrap();
+        let err = timeout(SOON, &mut old_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Denied, "{err}");
+        assert!(
+            lock(&lab.inner.state).ended_confirmed_spawns.is_empty(),
+            "ended_confirmed_spawns leaked after check_answer refusal"
+        );
+    }
+
+    #[tokio::test]
+    async fn pruning_ended_workers_at_capacity_preserves_confirmed_spawn_floor_against_reordered_replies()
+     {
+        let mut harness = SpawnRouter::start().await;
+        let (lab, mut conn) = harness.connect_lab().await;
+        let server_id = harness.server.node_id();
+
+        let lead = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let muted = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Muted".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+
+        let spawn_req = |name: &str, caps: MeshCap| SpawnRequest {
+            member: MemberAddress::new(server_id, name.parse().unwrap()).into(),
+            role: "worker".parse().unwrap(),
+            model: None,
+            task: "work".parse().unwrap(),
+            channels: BTreeSet::new(),
+            capabilities: caps,
+        };
+
+        let pruned_addr = MemberAddress::new(server_id, "Pruned".parse().unwrap());
+        // 1. Two parallel spawns for `Pruned`: withhold the older Lead spawn and confirm the newer
+        //    Muted spawn.
+        let mut old_spawn = {
+            let bus = lab.bus().clone();
+            let from = lead.id().clone();
+            let req = spawn_req("Pruned", MeshCap::ALL);
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let old_env = next_envelope(&mut conn).await;
+
+        let mut new_spawn = {
+            let bus = lab.bus().clone();
+            let from = muted.id().clone();
+            let req = spawn_req("Pruned", MeshCap::worker());
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let new_env = next_envelope(&mut conn).await;
+        assert!(new_env.header.seq > old_env.header.seq);
+
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &new_env,
+                &ReplyBody::Spawned("Pruned".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, &mut new_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // 2. Bump policy epoch so a resurrected `old_spawn` would immediately attempt a renewal
+        //    under Lead's rights; drain the legitimate renewal for Muted's `Pruned`.
+        let epoch_two = harness
+            .mesh
+            .control_plane
+            .bump_policy_epoch()
+            .await
+            .unwrap();
+        let signed_policy = harness.mesh.control_plane.watch_policy().borrow().clone();
+        conn.writer
+            .send(&Frame::RevokeEpoch(Box::new((*signed_policy).clone())))
+            .await
+            .unwrap();
+        let legit_renew = next_envelope(&mut conn).await;
+        assert_eq!(legit_renew.token.grant().policy_epoch, epoch_two);
+        assert_eq!(legit_renew.header.from.member.as_str(), "Muted");
+        conn.writer
+            .send(&harness.reply_from(&harness.server, &legit_renew, &ReplyBody::Done))
+            .await
+            .unwrap();
+
+        // 3. Fill `state.workers` to MAX_WORKERS - 1 (with 1 in-flight `old_env`, total reaches
+        //    MAX_WORKERS) and publish a roster where every filler is running EXCEPT `Pruned`.
+        let mut live_records = Vec::with_capacity(MAX_WORKERS - 2);
+        {
+            let mut state = lock(&lab.inner.state);
+            let template = state.workers.get(&pruned_addr).unwrap().rights.clone();
+            for index in 0..MAX_WORKERS {
+                if state.workers.len() >= MAX_WORKERS - 1 {
+                    break;
+                }
+                let addr =
+                    MemberAddress::new(server_id, format!("ActiveFiller{index}").parse().unwrap());
+                state
+                    .record_worker(addr.clone(), 0, template.clone())
+                    .unwrap();
+                live_records.push(crate::roster::MemberRecord {
+                    member_id: addr.member,
+                    node_id: addr.node,
+                    role: Label::default(),
+                    model: None,
+                    state: crate::roster::MemberState::Idle,
+                    channels: BTreeSet::new(),
+                    capabilities: MeshCap::worker(),
+                    waiting_for: None,
+                    spawned_by: None,
+                    updated_at_ms: 1,
+                });
+            }
+            assert_eq!(state.workers.len(), MAX_WORKERS - 1);
+            assert_eq!(state.pending_spawn_count(), 1);
+        }
+        let server_cert = harness
+            .mesh
+            .control_plane
+            .issue(server_id)
+            .unwrap()
+            .certificate;
+        lab.bus()
+            .apply_roster(crate::protocol::RosterSync {
+                node: server_cert,
+                session: 1,
+                complete: true,
+                members: live_records,
+                removed: Vec::new(),
+                left: false,
+            })
+            .unwrap();
+
+        // 4. Starting another worker hits MAX_WORKERS, evicting ended `Pruned` from `state.workers`
+        //    while preserving its confirmed `spawn_seq` floor because `old_env` is still pending.
+        let mut next_spawn = {
+            let bus = lab.bus().clone();
+            let from = muted.id().clone();
+            let req = spawn_req("NextWorker", MeshCap::worker());
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let next_env = next_envelope(&mut conn).await;
+        {
+            let state = lock(&lab.inner.state);
+            assert!(!state.workers.contains_key(&pruned_addr));
+            assert_eq!(
+                state.ended_confirmed_spawns.get(&pruned_addr),
+                Some(&new_env.header.seq),
+                "evicting ended worker at MAX_WORKERS lost its confirmed spawn floor"
+            );
+        }
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &next_env,
+                &ReplyBody::Spawned("NextWorker".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, &mut next_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // 5. Delivering the withheld older `Spawned("Pruned")` reply must NOT resurrect `Pruned`
+        //    in `state.workers` or emit a renewal from Lead, and must prune the floor afterward.
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &old_env,
+                &ReplyBody::Spawned("Pruned".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, &mut old_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        {
+            let state = lock(&lab.inner.state);
+            assert!(
+                !state.workers.contains_key(&pruned_addr),
+                "reordered older Spawned reply resurrected worker pruned at MAX_WORKERS"
+            );
+            assert!(
+                state.ended_confirmed_spawns.is_empty(),
+                "ended_confirmed_spawns retained stale floor after older spawn settled"
+            );
+        }
+        let quiet = Duration::from_millis(120);
+        while let Ok(Ok(Some(frame))) = timeout(quiet, conn.reader.receive(IDLE_DEADLINE)).await {
+            if let Frame::RelayEnvelope(env) = frame {
+                panic!(
+                    "reordered older Spawned reply triggered unexpected envelope: {:?}",
+                    env.header
+                );
+            }
+        }
     }
 }
