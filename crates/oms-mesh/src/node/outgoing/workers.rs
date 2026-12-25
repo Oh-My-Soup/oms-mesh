@@ -3,9 +3,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use super::{
-    Inner, Interest, Letter, MAX_WORKERS, Pending, PendingSpawn, SpawnConfirmation, State,
-};
+use super::{Inner, Interest, Letter, Pending, PendingSpawn, SpawnConfirmation, State};
 use crate::{
     address::{ChannelName, MemberAddress, MemberId},
     caps::MeshCap,
@@ -40,39 +38,33 @@ impl Inner {
             return Ok(());
         }
         state.clear_ended_confirmed_spawn(&confirmed);
-        let prior = (!state.workers.contains_key(&confirmed))
-            .then(|| {
-                state
-                    .workers
-                    .keys()
-                    .find(|existing| State::same_remote_worker(existing, &confirmed))
-                    .cloned()
-            })
-            .flatten();
-        if let Some(prior) = prior {
-            state.workers.remove(&prior);
-        }
         match self.parent_token_changed(state, &pending_spawn) {
             None => {
+                let prior = (!state.workers.contains_key(&confirmed))
+                    .then(|| {
+                        state
+                            .workers
+                            .keys()
+                            .find(|existing| State::same_remote_worker(existing, &confirmed))
+                            .cloned()
+                    })
+                    .flatten();
+                if let Some(prior) = prior {
+                    state.workers.remove(&prior);
+                }
                 state.workers.remove(&confirmed);
                 state.note_ended_confirmed_spawn(confirmed, spawn_seq);
                 Ok(())
             }
             Some(rotated) => {
-                let fits =
-                    state.workers.contains_key(&confirmed) || state.workers.len() < MAX_WORKERS;
-                if !fits {
-                    state.note_ended_confirmed_spawn(confirmed, spawn_seq);
-                    return Err(MeshError::LimitReached {
-                        what: "workers on other nodes",
-                        limit: MAX_WORKERS,
-                    });
-                }
-                state.record_worker(
+                if let Err(error) = state.replace_or_record_worker(
                     confirmed.clone(),
                     SpawnConfirmation::Confirmed(spawn_seq),
                     pending_spawn.rights,
-                )?;
+                ) {
+                    state.note_ended_confirmed_spawn(confirmed, spawn_seq);
+                    return Err(error);
+                }
                 if rotated {
                     self.renew_workers(state, |worker, _| *worker == confirmed);
                 }
@@ -83,12 +75,25 @@ impl Inner {
 
     /// Retains a worker's rights when its `SpawnWorker` envelope ended without a signed reply from
     /// the remote node (router error or dropped connection), so future renewals reach it if it did
-    /// start and evict it once its node refuses a renewal.
+    /// start and evict it once its node refuses a renewal. Keeps an already-confirmed running
+    /// worker intact unless the roster reports that it has ended.
     pub(super) fn record_uncertain_spawn(&self, state: &mut State, pending_spawn: PendingSpawn) {
         let worker = pending_spawn.worker.clone();
         let spawn_seq = pending_spawn.seq;
         if state.has_newer_confirmed_spawn(&worker, spawn_seq) {
             return;
+        }
+        let has_confirmed_entry = state.workers.iter().any(|(existing, tracked)| {
+            State::same_remote_worker(existing, &worker)
+                && tracked.confirmation.confirmed_seq().is_some()
+        });
+        if has_confirmed_entry {
+            let ended_in_roster = self.bus.members().iter().any(|record| {
+                State::same_remote_worker(&record.address(), &worker) && record.state.has_ended()
+            });
+            if !ended_in_roster {
+                return;
+            }
         }
         let Some(rotated) = self.parent_token_changed(state, &pending_spawn) else {
             return;
@@ -99,24 +104,8 @@ impl Inner {
         if has_newer_entry {
             return;
         }
-        let prior = (!state.workers.contains_key(&worker))
-            .then(|| {
-                state
-                    .workers
-                    .keys()
-                    .find(|existing| State::same_remote_worker(existing, &worker))
-                    .cloned()
-            })
-            .flatten();
-        if let Some(prior) = prior {
-            state.workers.remove(&prior);
-        }
-        let fits = state.workers.contains_key(&worker) || state.workers.len() < MAX_WORKERS;
-        if !fits {
-            return;
-        }
         if state
-            .record_worker(
+            .replace_or_record_worker(
                 worker.clone(),
                 SpawnConfirmation::Uncertain(spawn_seq),
                 pending_spawn.rights,

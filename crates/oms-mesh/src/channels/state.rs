@@ -332,7 +332,7 @@ impl BusState {
                 limit: MAX_MEMBERS_PER_NODE,
             });
         }
-        let ancestry = self.ancestry_for(spec.spawned_by.as_ref());
+        let ancestry = self.ancestry_for(spec.spawned_by.as_ref())?;
         if ancestry.local_ancestors.len() >= MAX_DELEGATORS_PER_HOP {
             return Err(MeshError::LimitReached {
                 what: "nested local workers",
@@ -411,23 +411,26 @@ impl BusState {
 
     /// Captures the immutable ownership and policy ancestry of a newly registered member while its
     /// local spawner is live, so later name reuse, eviction, or deep alternating respawns cannot
-    /// hijack control or silently truncate ancestors.
-    fn ancestry_for(&self, spawned_by: Option<&MemberAddress>) -> Ancestry {
+    /// hijack control or silently truncate ancestors. Fails closed when a local `spawned_by`
+    /// member is unknown or has already ended so deny rules cannot be dropped.
+    fn ancestry_for(&self, spawned_by: Option<&MemberAddress>) -> Result<Ancestry, MeshError> {
         let Some(spawner) = spawned_by else {
-            return Ancestry::default();
+            return Ok(Ancestry::default());
         };
         if spawner.node != self.node {
-            return Ancestry {
+            return Ok(Ancestry {
                 remote_controller: Some(spawner.clone()),
                 ..Ancestry::default()
-            };
+            });
         }
-        let Some(parent) = self.members.get(&spawner.member) else {
-            return Ancestry::default();
-        };
-        let Some(live) = &parent.live else {
-            return Ancestry::default();
-        };
+        let parent = self
+            .members
+            .get(&spawner.member)
+            .ok_or_else(|| MeshError::not_found("member", &spawner.member))?;
+        let live = parent
+            .live
+            .as_ref()
+            .ok_or_else(|| MeshError::NotRunning(spawner.member.to_string()))?;
         let parent_key = MemberKey {
             id: spawner.member.clone(),
             generation: live.generation,
@@ -460,11 +463,11 @@ impl BusState {
                 local_ancestors.push(ancestor.clone());
             }
         }
-        Ancestry {
+        Ok(Ancestry {
             local_controllers,
             local_ancestors,
             remote_controller: parent.ancestry.remote_controller.clone(),
-        }
+        })
     }
 
     fn forget_oldest_ended(&mut self) -> bool {

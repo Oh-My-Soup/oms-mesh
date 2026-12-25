@@ -42,8 +42,9 @@ pub(crate) trait Uplink: Send + Sync {
     /// Waits until the credential of this node is good.
     async fn await_credential(&self) -> Result<(), MeshError>;
 
-    /// Attenuates a worker's credential and sends `SpawnWorker` atomically. The worker is only
-    /// registered for credential renewals once `ReplyBody::Spawned` confirms it is running.
+    /// Attenuates a worker's credential and sends `SpawnWorker` atomically. The worker is tracked
+    /// for credential renewals once `ReplyBody::Spawned` confirms it (or speculatively if a router
+    /// error or link drop interrupts the spawn before a signed refusal arrives).
     fn spawn_worker(&self, spawn: RemoteSpawn) -> Result<RelayTicket, MeshError>;
 }
 

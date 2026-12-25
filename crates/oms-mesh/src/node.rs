@@ -107,7 +107,7 @@ struct State {
     link: Option<Link>,
     /// The last number of an envelope or another request.
     last_seq: u64,
-    /// The last ID assigned to a confirmed remote worker in `workers`.
+    /// The last ID assigned to a tracked remote worker in `workers`.
     last_worker_id: u64,
     pending: BTreeMap<u64, Pending>,
     /// Envelopes that were refused because their credential is out of date.

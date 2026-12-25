@@ -2199,3 +2199,44 @@ async fn renew_credential_rejects_compressed_equivalent_chain_with_fewer_counted
         compressed_agent_same_budget
     );
 }
+
+#[tokio::test]
+async fn register_rejects_ended_or_unknown_local_spawner() {
+    let bus = open(None).await;
+
+    let unknown_local = MemberAddress::new(bus.node(), "Ghost".parse().unwrap());
+    let missing = bus.register(MemberSpec {
+        spawned_by: Some(unknown_local),
+        ..spec("OrphanOfGhost")
+    });
+    assert!(
+        matches!(missing, Err(MeshError::NotFound { .. })),
+        "expected NotFound for unknown local spawner, got {missing:?}"
+    );
+
+    let spawner = bus.register(spec("ShortLived")).unwrap();
+    let spawner_addr = spawner.address().clone();
+    drop(spawner);
+
+    let ended = bus.register(MemberSpec {
+        spawned_by: Some(spawner_addr),
+        ..spec("OrphanOfEnded")
+    });
+    assert!(
+        matches!(ended, Err(MeshError::NotRunning(_))),
+        "expected NotRunning for ended local spawner, got {ended:?}"
+    );
+
+    // Remote spawners are not local members and must still register with remote controller ancestry.
+    let remote_spawner = MemberAddress::new(
+        MeshIdentity::from_secret_bytes(&[91; 32]).node_id(),
+        "RemoteLead".parse().unwrap(),
+    );
+    let guest = bus
+        .register(MemberSpec {
+            spawned_by: Some(remote_spawner),
+            ..spec("RemoteSpawnedWorker")
+        })
+        .expect("remote spawner should still be accepted");
+    drop(guest);
+}

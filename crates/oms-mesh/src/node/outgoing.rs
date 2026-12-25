@@ -37,7 +37,7 @@ const MAX_ATTEMPTS: u8 = 3;
 
 type Answer = Result<Option<ReplyBody>, MeshError>;
 
-/// Identifies one confirmed remote-worker registration in [`State::workers`], distinguishing it
+/// Identifies one tracked remote-worker registration in [`State::workers`], distinguishing it
 /// from any earlier or later worker registered under the same [`MemberAddress`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WorkerEntryId(u64);
@@ -78,7 +78,7 @@ pub(super) struct TrackedWorker {
 #[derive(Debug)]
 enum Interest {
     Caller(oneshot::Sender<Answer>),
-    /// The envelope renews the credential of this confirmed worker entry.
+    /// The envelope renews the credential of this tracked worker entry.
     Worker {
         worker: MemberAddress,
         entry: WorkerEntryId,
@@ -87,8 +87,9 @@ enum Interest {
     Node,
 }
 
-/// Metadata for an unconfirmed `SpawnWorker` envelope so it is promoted into `State::workers`
-/// only once `ReplyBody::Spawned` arrives, and its inner credential can be re-narrowed on retry.
+/// Metadata for an in-flight `SpawnWorker` envelope so it can be recorded in `State::workers` on
+/// `ReplyBody::Spawned` (or retained as [`SpawnConfirmation::Uncertain`] if interrupted by a
+/// router error or link drop), and its inner credential can be re-narrowed on retry.
 #[derive(Debug, Clone)]
 struct PendingSpawn {
     worker: MemberAddress,
@@ -275,6 +276,33 @@ impl State {
             },
         );
         Ok(id)
+    }
+
+    /// Replaces any case-variant entry for `worker`, checks `MAX_WORKERS`, and records the worker.
+    fn replace_or_record_worker(
+        &mut self,
+        worker: MemberAddress,
+        confirmation: SpawnConfirmation,
+        rights: WorkerRights,
+    ) -> Result<WorkerEntryId, MeshError> {
+        let prior = (!self.workers.contains_key(&worker))
+            .then(|| {
+                self.workers
+                    .keys()
+                    .find(|existing| Self::same_remote_worker(existing, &worker))
+                    .cloned()
+            })
+            .flatten();
+        if let Some(prior) = prior {
+            self.workers.remove(&prior);
+        }
+        if !self.workers.contains_key(&worker) && self.workers.len() >= MAX_WORKERS {
+            return Err(MeshError::LimitReached {
+                what: "workers on other nodes",
+                limit: MAX_WORKERS,
+            });
+        }
+        self.record_worker(worker, confirmation, rights)
     }
 
     fn has_newer_confirmed_spawn(&self, worker: &MemberAddress, spawn_seq: u64) -> bool {
@@ -3204,6 +3232,125 @@ mod tests {
             Some(SpawnConfirmation::Uncertain(drop_env.header.seq)),
             "disconnect dropped uncertain worker before remote node refused renewal"
         );
+    }
+
+    #[tokio::test]
+    async fn interrupted_duplicate_spawn_does_not_overwrite_confirmed_running_worker() {
+        let mut harness = SpawnRouter::start().await;
+        let (lab, mut conn) = harness.connect_lab().await;
+        let server_id = harness.server.node_id();
+        let lead = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let muted = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Muted".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+
+        let worker_addr = MemberAddress::new(server_id, "Worker".parse().unwrap());
+        let spawn_req = |caps: MeshCap| SpawnRequest {
+            member: worker_addr.clone().into(),
+            role: "worker".parse().unwrap(),
+            model: None,
+            task: "work".parse().unwrap(),
+            channels: BTreeSet::new(),
+            capabilities: caps,
+        };
+
+        // 1. Lead starts `server/Worker` with full worker caps and receives Spawned confirmation.
+        let mut lead_spawn = {
+            let bus = lab.bus().clone();
+            let from = lead.id().clone();
+            let req = spawn_req(MeshCap::worker());
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let lead_env = next_envelope(&mut conn).await;
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &lead_env,
+                &ReplyBody::Spawned("Worker".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, &mut lead_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let confirmed_entry = lock(&lab.inner.state).workers.get(&worker_addr).unwrap().id;
+
+        // 2. While `server/Worker` is running, Muted attempts a duplicate spawn and gets a router
+        //    error: Lead's confirmed worker entry and rights must remain intact.
+        let mut muted_spawn = {
+            let bus = lab.bus().clone();
+            let from = muted.id().clone();
+            let req = spawn_req(MeshCap::DISCOVER);
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let muted_env = next_envelope(&mut conn).await;
+        conn.writer
+            .send(&Frame::Error {
+                request: Some(muted_env.header.seq),
+                code: ErrorCode::Unavailable,
+                message: "router dropped duplicate".into(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            timeout(SOON, &mut muted_spawn)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        {
+            let state = lock(&lab.inner.state);
+            let tracked = state.workers.get(&worker_addr).unwrap();
+            assert_eq!(tracked.id, confirmed_entry);
+            assert_eq!(
+                tracked.confirmation,
+                SpawnConfirmation::Confirmed(lead_env.header.seq)
+            );
+            assert_eq!(tracked.rights.spawner.as_str(), "Lead");
+            assert_eq!(tracked.rights.caps, MeshCap::worker());
+        }
+
+        // 3. Lead itself attempts a duplicate spawn with narrowed DISCOVER-only caps and the link
+        //    disconnects before any reply: Lead's confirmed worker still retains its worker caps.
+        let mut narrowed_spawn = {
+            let bus = lab.bus().clone();
+            let from = lead.id().clone();
+            let req = spawn_req(MeshCap::DISCOVER);
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let _narrowed_env = next_envelope(&mut conn).await;
+        lab.inner.disconnect();
+        assert!(
+            timeout(SOON, &mut narrowed_spawn)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        {
+            let state = lock(&lab.inner.state);
+            let tracked = state.workers.get(&worker_addr).unwrap();
+            assert_eq!(tracked.id, confirmed_entry);
+            assert_eq!(
+                tracked.confirmation,
+                SpawnConfirmation::Confirmed(lead_env.header.seq)
+            );
+            assert_eq!(tracked.rights.spawner.as_str(), "Lead");
+            assert_eq!(tracked.rights.caps, MeshCap::worker());
+        }
     }
 
     #[tokio::test]
