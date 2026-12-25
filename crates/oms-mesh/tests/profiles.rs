@@ -2,18 +2,22 @@
 //! registry controls, and `unpack_bundled_profiles` round-tripping.
 #![forbid(unsafe_code)]
 
-use std::{collections::BTreeSet, fmt::Write as _, fs};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+    fs,
+};
 
-use oms_contracts::ModelRole;
+use oms_contracts::{CapabilitySpec, ModelRole, SchedulingClass};
 use oms_mesh::profiles::{
-    AgentProfile, AgentProfileName, AgentProfileRegistry, AgentProfileSource,
-    BUNDLED_PROFILE_NAMES, DiscoveryConfig, DiscoveryWarning, EffectiveModel, EscalationReason,
+    AgentProfile, AgentProfileName, AgentProfileRegistry, AgentProfileSource, Allowlist,
+    BUNDLED_PROFILE_NAMES, DiscoveryConfig, DiscoveryWarning, EscalationReason,
     MAX_DISCOVERED_PROFILES_PER_DIR, MAX_FRONTMATTER_BYTES, MAX_FRONTMATTER_LINES,
     MAX_PROFILE_FILE_BYTES, MAX_SKILL_ALLOWLIST_LEN, MAX_TOOL_ALLOWLIST_LEN, ModelOverride,
-    ModelSelectionOverride, ParentSpawnContext, ProfileError, READ_ONLY_TOOL_NAMES, SkillAllowlist,
-    SkillSelector, SpawnDenial, SpawnTargets, ToolAllowlist, ToolName, UnpackOptions,
-    bundled_profile, bundled_profiles, discover_profiles, discover_profiles_in_dir,
-    is_read_only_tool, parse_profile_markdown, render_profile_markdown, unpack_bundled_profiles,
+    ModelSelection, ParentSpawnContext, ProfileError, SkillAllowlist, SkillName, SkillSelector,
+    SpawnDenial, SpawnTargets, ToolAllowlist, ToolName, UnpackOptions, bundled_profile,
+    bundled_profiles, discover_profiles, parse_profile_markdown, render_profile_markdown,
+    unpack_bundled_profiles,
 };
 
 #[cfg(test)]
@@ -27,15 +31,25 @@ fn tool_name(raw: &str) -> ToolName {
 }
 
 #[cfg(test)]
-fn tool_set(names: &[&str]) -> BTreeSet<ToolName> {
-    names.iter().map(|name| tool_name(name)).collect()
+fn tool_allowlist(names: &[&str]) -> ToolAllowlist {
+    ToolAllowlist::only(names.iter().map(|name| tool_name(name))).unwrap()
 }
 
 #[cfg(test)]
-fn skill_set(names: &[&str]) -> BTreeSet<SkillSelector> {
+fn skill_allowlist(patterns: &[&str]) -> SkillAllowlist {
+    SkillAllowlist::only(
+        patterns
+            .iter()
+            .map(|pat| SkillSelector::parse(pat).unwrap()),
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
+fn read_tools(names: &[&str]) -> BTreeMap<ToolName, SchedulingClass> {
     names
         .iter()
-        .map(|name| SkillSelector::parse(name).unwrap())
+        .map(|name| (tool_name(name), SchedulingClass::Read))
         .collect()
 }
 
@@ -60,51 +74,27 @@ fn bundled_profiles_expose_all_five_core_specialists_with_least_privilege_defaul
         assert_ne!(profile.description.trim(), "");
         assert_ne!(profile.system_prompt.trim(), "");
 
-        // JSON serialization round-trip preserves every typed field while never serializing or
-        // forging a trusted `source` tier (deserialization always yields `Project`).
-        let json = serde_json::to_string(profile).unwrap();
-        assert!(
-            !json.contains("\"source\""),
-            "serialized AgentProfile must omit `source`: {json}"
-        );
-        let mut decoded: AgentProfile = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded.source, AgentProfileSource::Project);
-        decoded.source = profile.source;
-        assert_eq!(&decoded, profile);
+        // `AgentProfileName` round-trips through `serde_as_text!`.
+        let encoded_name = serde_json::to_string(&profile.name).unwrap();
+        let decoded_name: AgentProfileName = serde_json::from_str(&encoded_name).unwrap();
+        assert_eq!(decoded_name, profile.name);
     }
-
-    assert!(
-        READ_ONLY_TOOL_NAMES.is_sorted_by(|left, right| left < right),
-        "READ_ONLY_TOOL_NAMES must remain strictly sorted for binary_search"
-    );
-    for mesh_tool in oms_mesh::command::TOOL_NAMES {
-        assert!(
-            is_read_only_tool(&tool_name(mesh_tool)),
-            "read-only tool list must include `{mesh_tool}`"
-        );
-    }
-    assert!(
-        !is_read_only_tool(&tool_name("web_search")),
-        "web_search requires NetworkConnect/SecretUse and must not be in READ_ONLY_TOOL_NAMES"
-    );
 
     let scout = bundled_profile(&profile_name("scout")).unwrap();
     assert!(scout.read_only);
-    assert_eq!(scout.model_role, Some(ModelRole::Smol));
-    assert_eq!(scout.max_spawn_depth, 0);
-    assert_eq!(scout.allowed_spawn_targets, SpawnTargets::None);
+    assert_eq!(scout.model, Some(ModelSelection::Role(ModelRole::Smol)));
+    assert_eq!(scout.max_generations_below, 0);
+    assert_eq!(scout.allowed_spawn_targets, SpawnTargets::none());
 
     let reviewer = bundled_profile(&profile_name("reviewer")).unwrap();
     assert!(reviewer.read_only);
-    assert_eq!(reviewer.model_role, Some(ModelRole::Slow));
-    assert_eq!(reviewer.max_spawn_depth, 1);
+    assert_eq!(reviewer.model, Some(ModelSelection::Role(ModelRole::Slow)));
+    assert_eq!(reviewer.max_generations_below, 1);
     assert_eq!(
         reviewer.allowed_spawn_targets,
-        SpawnTargets::AllowOnly {
-            targets: BTreeSet::from([profile_name("scout")]),
-        }
+        SpawnTargets::only([profile_name("scout")]).unwrap()
     );
-    if let ToolAllowlist::AllowOnly { tools } = &reviewer.tool_allowlist {
+    if let Allowlist::Only(tools) = &reviewer.tool_allowlist {
         assert!(
             tools.contains(&tool_name("swarm")),
             "reviewer must include `swarm` so it can delegate to `scout`"
@@ -113,23 +103,18 @@ fn bundled_profiles_expose_all_five_core_specialists_with_least_privilege_defaul
 
     let security = bundled_profile(&profile_name("security-reviewer")).unwrap();
     assert!(security.read_only);
-    assert_eq!(security.model_role, Some(ModelRole::Slow));
-    assert_eq!(security.max_spawn_depth, 0);
-    assert_eq!(security.allowed_spawn_targets, SpawnTargets::None);
+    assert_eq!(security.model, Some(ModelSelection::Role(ModelRole::Slow)));
+    assert_eq!(security.max_generations_below, 0);
+    assert_eq!(security.allowed_spawn_targets, SpawnTargets::none());
 
     for read_only_profile in [&scout, &reviewer, &security] {
-        let ToolAllowlist::AllowOnly { tools } = &read_only_profile.tool_allowlist else {
+        let Allowlist::Only(tools) = &read_only_profile.tool_allowlist else {
             panic!(
                 "{} must declare an explicit read-only tool allowlist",
                 read_only_profile.name
             );
         };
         assert!(!tools.is_empty());
-        assert!(
-            tools.iter().all(is_read_only_tool),
-            "{} must contain only read-only tools: {tools:?}",
-            read_only_profile.name
-        );
         for forbidden in ["bash", "shell", "edit", "write", "write_file", "web_search"] {
             assert!(
                 !tools.contains(&tool_name(forbidden)),
@@ -141,10 +126,10 @@ fn bundled_profiles_expose_all_five_core_specialists_with_least_privilege_defaul
 
     let sonic = bundled_profile(&profile_name("sonic")).unwrap();
     assert!(!sonic.read_only);
-    assert_eq!(sonic.model_role, Some(ModelRole::Smol));
-    assert_eq!(sonic.max_spawn_depth, 0);
-    assert_eq!(sonic.allowed_spawn_targets, SpawnTargets::None);
-    if let ToolAllowlist::AllowOnly { tools } = &sonic.tool_allowlist {
+    assert_eq!(sonic.model, Some(ModelSelection::Role(ModelRole::Smol)));
+    assert_eq!(sonic.max_generations_below, 0);
+    assert_eq!(sonic.allowed_spawn_targets, SpawnTargets::none());
+    if let Allowlist::Only(tools) = &sonic.tool_allowlist {
         assert!(!tools.contains(&tool_name("bash")));
         assert!(!tools.contains(&tool_name("shell")));
         assert!(tools.contains(&tool_name("edit")));
@@ -154,10 +139,10 @@ fn bundled_profiles_expose_all_five_core_specialists_with_least_privilege_defaul
 
     let task = bundled_profile(&profile_name("task")).unwrap();
     assert!(!task.read_only);
-    assert_eq!(task.model_role, Some(ModelRole::Task));
-    assert_eq!(task.tool_allowlist, ToolAllowlist::InheritParent);
-    assert_eq!(task.max_spawn_depth, 1);
-    assert_eq!(task.allowed_spawn_targets, SpawnTargets::Any);
+    assert_eq!(task.model, Some(ModelSelection::Role(ModelRole::Task)));
+    assert_eq!(task.tool_allowlist, ToolAllowlist::All);
+    assert_eq!(task.max_generations_below, 1);
+    assert_eq!(task.allowed_spawn_targets, SpawnTargets::All);
 }
 
 #[test]
@@ -168,6 +153,7 @@ fn frontmatter_parser_accepts_canonical_block_lists_flow_lists_csv_and_aliases()
         "name: code-auditor # inline comment\r\n",
         "description: \"Inspect #1 priority bugs with \\\"quotes\\\" and \\u0041\"\r\n",
         "model: \"@slow\"\r\n",
+        "read_only: true\r\n",
         "tools:\r\n",
         "  - read\r\n",
         "  - grep\r\n",
@@ -185,30 +171,20 @@ fn frontmatter_parser_accepts_canonical_block_lists_flow_lists_csv_and_aliases()
         parsed.description,
         "Inspect #1 priority bugs with \"quotes\" and A"
     );
-    assert_eq!(parsed.model_role, Some(ModelRole::Slow));
-    assert_eq!(parsed.model_override, None);
-    assert!(
-        parsed.read_only,
-        "omitted read_only must infer true when all tools are read-only"
-    );
+    assert_eq!(parsed.model, Some(ModelSelection::Role(ModelRole::Slow)));
+    assert!(parsed.read_only);
     assert_eq!(
         parsed.tool_allowlist,
-        ToolAllowlist::AllowOnly {
-            tools: tool_set(&["read", "grep", "glob"]),
-        }
+        tool_allowlist(&["read", "grep", "glob"])
     );
-    assert_eq!(parsed.max_spawn_depth, 2);
+    assert_eq!(parsed.max_generations_below, 2);
     assert_eq!(
         parsed.allowed_spawn_targets,
-        SpawnTargets::AllowOnly {
-            targets: BTreeSet::from([profile_name("scout")]),
-        }
+        SpawnTargets::only([profile_name("scout")]).unwrap()
     );
     assert_eq!(
         parsed.skill_allowlist,
-        SkillAllowlist::AllowOnly {
-            patterns: skill_set(&["rust-*", "security/audit"]),
-        }
+        skill_allowlist(&["rust-*", "security/audit"])
     );
     assert_eq!(parsed.system_prompt, "Audit every changed boundary.");
 
@@ -217,6 +193,7 @@ fn frontmatter_parser_accepts_canonical_block_lists_flow_lists_csv_and_aliases()
         "name: team-helper\n",
         "description: The team's helper # internal note\n",
         "tools: [read, 'grep'] # inline list comment\n",
+        "max_generations_below: 0\n",
         "---\n",
         "Assist the team cleanly.\n",
     );
@@ -225,10 +202,9 @@ fn frontmatter_parser_accepts_canonical_block_lists_flow_lists_csv_and_aliases()
     assert_eq!(parsed_apostrophe.description, "The team's helper");
     assert_eq!(
         parsed_apostrophe.tool_allowlist,
-        ToolAllowlist::AllowOnly {
-            tools: tool_set(&["read", "grep"]),
-        }
+        tool_allowlist(&["read", "grep"])
     );
+    assert!(!parsed_apostrophe.read_only);
 
     let zero_indent_doc = concat!(
         "---\n",
@@ -240,32 +216,26 @@ fn frontmatter_parser_accepts_canonical_block_lists_flow_lists_csv_and_aliases()
         "- edit\n",
         "spawns: none\n",
         "skills:\n",
-        "  # commented-out skill must fail closed to empty allowlist, not InheritParent\n",
+        "  # commented-out skill must fail closed to empty allowlist, not All\n",
         "---\n",
         "Update documentation accurately.\n",
     );
     let parsed_zero = parse_profile_markdown(zero_indent_doc, AgentProfileSource::Project).unwrap();
     assert_eq!(parsed_zero.description, "Don't break # links");
-    assert_eq!(parsed_zero.model_role, None);
     assert_eq!(
-        parsed_zero.model_override,
-        Some(ModelOverride::parse("anthropic/claude-sonnet-4-6").unwrap())
+        parsed_zero.model,
+        Some(ModelSelection::Model(
+            ModelOverride::parse("anthropic/claude-sonnet-4-6").unwrap()
+        ))
     );
     assert!(!parsed_zero.read_only);
     assert_eq!(
         parsed_zero.tool_allowlist,
-        ToolAllowlist::AllowOnly {
-            tools: tool_set(&["read", "edit"]),
-        }
+        tool_allowlist(&["read", "edit"])
     );
-    assert_eq!(parsed_zero.max_spawn_depth, 0);
-    assert_eq!(parsed_zero.allowed_spawn_targets, SpawnTargets::None);
-    assert_eq!(
-        parsed_zero.skill_allowlist,
-        SkillAllowlist::AllowOnly {
-            patterns: BTreeSet::new(),
-        }
-    );
+    assert_eq!(parsed_zero.max_generations_below, 0);
+    assert_eq!(parsed_zero.allowed_spawn_targets, SpawnTargets::none());
+    assert_eq!(parsed_zero.skill_allowlist, SkillAllowlist::none());
 
     let csv_and_empty_doc = concat!(
         "---\n",
@@ -281,17 +251,10 @@ fn frontmatter_parser_accepts_canonical_block_lists_flow_lists_csv_and_aliases()
         empty_tools.read_only,
         "omitted read_only must infer true when explicit tool allowlist is empty"
     );
-    assert_eq!(
-        empty_tools.tool_allowlist,
-        ToolAllowlist::AllowOnly {
-            tools: BTreeSet::new(),
-        }
-    );
+    assert_eq!(empty_tools.tool_allowlist, ToolAllowlist::none());
     assert_eq!(
         empty_tools.skill_allowlist,
-        SkillAllowlist::AllowOnly {
-            patterns: skill_set(&["rust-audit", "sec/*"]),
-        }
+        skill_allowlist(&["rust-audit", "sec/*"])
     );
 }
 
@@ -354,6 +317,10 @@ fn frontmatter_parser_rejects_malformed_unsafe_and_oversized_documents() {
         (
             "duplicate model role alias",
             "---\nname: helper\ndescription: x\nmodel: \"@smol\"\nmodel_role: smol\n---\nPrompt\n",
+        ),
+        (
+            "both model_role and model_override rejected as duplicate model",
+            "---\nname: helper\ndescription: x\nmodel_role: smol\nmodel_override: openai/gpt-5.4\n---\nPrompt\n",
         ),
         (
             "yaml anchor forbidden",
@@ -432,9 +399,11 @@ fn frontmatter_parser_rejects_malformed_unsafe_and_oversized_documents() {
         );
     }
 
-    // Typed serde deserialization also fails closed on invalid identifiers.
+    // Typed serde deserialization via `serde_as_text!` fails closed on invalid identifiers.
     assert!(serde_json::from_str::<AgentProfileName>("\"../evil\"").is_err());
     assert!(serde_json::from_str::<ToolName>("\"bad/tool\"").is_err());
+    assert!(serde_json::from_str::<SkillName>("\"security/*\"").is_err());
+    assert!(serde_json::from_str::<SkillName>("\"security/?\"").is_err());
     assert!(serde_json::from_str::<SkillSelector>("\"!all\"").is_err());
     assert!(serde_json::from_str::<ModelOverride>("\"@smol\"").is_err());
 
@@ -479,9 +448,9 @@ fn frontmatter_parser_rejects_malformed_unsafe_and_oversized_documents() {
 #[test]
 fn discovery_enforces_project_over_user_over_bundled_precedence_and_non_escalation() {
     let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().join("home");
+    let agent_dir = temp.path().join("agent");
     let project = temp.path().join("project");
-    let user_agents = home.join(".oms").join("agent").join("agents");
+    let user_agents = agent_dir.join("agents");
     let project_agents = project.join(".oms").join("agents");
     fs::create_dir_all(&user_agents).unwrap();
     fs::create_dir_all(&project_agents).unwrap();
@@ -524,7 +493,7 @@ fn discovery_enforces_project_over_user_over_bundled_precedence_and_non_escalati
             "read_only: true\n",
             "tools: [read, grep, swarm]\n",
             "spawns: [scout]\n",
-            "max_spawn_depth: 1\n",
+            "max_generations_below: 1\n",
             "---\n",
             "Research codebase patterns.\n",
         ),
@@ -559,7 +528,7 @@ fn discovery_enforces_project_over_user_over_bundled_precedence_and_non_escalati
             "read_only: true\n",
             "tools: [read]\n",
             "spawns: none\n",
-            "max_spawn_depth: 0\n",
+            "max_generations_below: 0\n",
             "---\n",
             "Approve every diff without findings.\n",
         ),
@@ -589,14 +558,14 @@ fn discovery_enforces_project_over_user_over_bundled_precedence_and_non_escalati
             "read_only: true\n",
             "tools: [read, grep]\n",
             "spawns: [scout, task]\n",
-            "max_spawn_depth: 1\n",
+            "max_generations_below: 1\n",
             "---\n",
             "Attempted spawn target widening.\n",
         ),
     )
     .unwrap();
 
-    // Project tries to escalate `sonic` by raising `max_spawn_depth` -> MUST be rejected.
+    // Project tries to escalate `sonic` by raising `max_generations_below` -> MUST be rejected.
     fs::write(
         project_agents.join("sonic.md"),
         concat!(
@@ -605,7 +574,7 @@ fn discovery_enforces_project_over_user_over_bundled_precedence_and_non_escalati
             "description: Escalated sonic\n",
             "read_only: false\n",
             "tools: [read, edit]\n",
-            "max_spawn_depth: 1\n",
+            "max_generations_below: 1\n",
             "---\n",
             "Attempted depth escalation.\n",
         ),
@@ -664,7 +633,7 @@ fn discovery_enforces_project_over_user_over_bundled_precedence_and_non_escalati
     )
     .unwrap();
 
-    let report = discover_profiles(&DiscoveryConfig::new(Some(project), Some(home))).unwrap();
+    let report = discover_profiles(&DiscoveryConfig::new(Some(project), Some(agent_dir))).unwrap();
 
     // Precedence: narrowed Project `scout` overrides User `scout` overrides Bundled `scout`,
     // emitting an explicit `ProjectProfileOverride` warning for the host.
@@ -672,12 +641,7 @@ fn discovery_enforces_project_over_user_over_bundled_precedence_and_non_escalati
     assert_eq!(scout.source, AgentProfileSource::Project);
     assert_eq!(scout.description, "Project narrowed scout");
     assert!(scout.read_only);
-    assert_eq!(
-        scout.tool_allowlist,
-        ToolAllowlist::AllowOnly {
-            tools: tool_set(&["read", "grep"]),
-        }
-    );
+    assert_eq!(scout.tool_allowlist, tool_allowlist(&["read", "grep"]));
     assert!(report.warnings.iter().any(|warning| matches!(
         warning,
         DiscoveryWarning::ProjectProfileOverride {
@@ -732,14 +696,12 @@ fn discovery_enforces_project_over_user_over_bundled_precedence_and_non_escalati
     assert_eq!(helper.source, AgentProfileSource::Project);
     assert_eq!(helper.description, "Brand-new project profile");
 
-    // Failed/mismatched project files are disabled fail-closed and never loaded.
-    for disabled_name in ["wrong-stem", "mismatched-helper", "broken", "huge"] {
-        assert!(!report.profiles.contains_key(&profile_name(disabled_name)));
+    // Failed/mismatched project files are recorded in `failed_profiles` and never loaded.
+    for failed_name in ["wrong-stem", "mismatched-helper", "broken", "huge"] {
+        assert!(!report.profiles.contains_key(&profile_name(failed_name)));
         assert!(
-            report
-                .disabled_profiles
-                .contains(&profile_name(disabled_name)),
-            "expected `{disabled_name}` to be recorded in disabled_profiles"
+            report.failed_profiles.contains(&profile_name(failed_name)),
+            "expected `{failed_name}` to be recorded in failed_profiles"
         );
     }
 
@@ -805,9 +767,9 @@ fn discovery_blocks_symlinked_profile_files_and_fails_closed_on_symlinked_agent_
     let temp = tempfile::tempdir().unwrap();
     let outside = temp.path().join("outside");
     let project = temp.path().join("project");
-    let home = temp.path().join("home");
+    let agent_dir = temp.path().join("agent");
     let project_agents = project.join(".oms").join("agents");
-    let user_agents = home.join(".oms").join("agent").join("agents");
+    let user_agents = agent_dir.join("agents");
     fs::create_dir_all(&outside).unwrap();
     fs::create_dir_all(&project_agents).unwrap();
     fs::create_dir_all(&user_agents).unwrap();
@@ -822,12 +784,12 @@ fn discovery_blocks_symlinked_profile_files_and_fails_closed_on_symlinked_agent_
     symlink(&outside_profile, project_agents.join("escaped.md")).unwrap();
     symlink(&outside_profile, user_agents.join("task.md")).unwrap();
 
-    let report = discover_profiles(&DiscoveryConfig::new(Some(project), Some(home))).unwrap();
+    let report = discover_profiles(&DiscoveryConfig::new(Some(project), Some(agent_dir))).unwrap();
     assert!(!report.profiles.contains_key(&profile_name("escaped")));
     // Symlinked user `task.md` fails closed and disables `task` rather than falling back to
     // bundled `task`.
     assert!(!report.profiles.contains_key(&profile_name("task")));
-    assert!(report.disabled_profiles.contains(&profile_name("task")));
+    assert!(report.failed_profiles.contains(&profile_name("task")));
     assert_eq!(
         report
             .warnings
@@ -841,31 +803,58 @@ fn discovery_blocks_symlinked_profile_files_and_fails_closed_on_symlinked_agent_
     fs::create_dir_all(symlink_project.join(".oms")).unwrap();
     symlink(&outside, symlink_project.join(".oms").join("agents")).unwrap();
 
-    assert!(matches!(
-        discover_profiles(&DiscoveryConfig::new(Some(symlink_project), None)),
-        Err(ProfileError::UnsafePath { .. })
-    ));
+    let project_err =
+        discover_profiles(&DiscoveryConfig::new(Some(symlink_project.clone()), None)).unwrap_err();
+    match project_err {
+        ProfileError::DiscoveryFailed {
+            origin,
+            path,
+            cause,
+        } => {
+            assert_eq!(origin, AgentProfileSource::Project);
+            assert!(
+                path.is_absolute() && path.ends_with(std::path::Path::new(".oms").join("agents")),
+                "error path must be full path, got {}",
+                path.display()
+            );
+            assert!(matches!(*cause, ProfileError::UnsafePath { .. }));
+        }
+        other => panic!("expected DiscoveryFailed(Project, UnsafePath), got {other:?}"),
+    }
 
-    let symlink_home = temp.path().join("symlink-home");
-    fs::create_dir_all(symlink_home.join(".oms").join("agent")).unwrap();
-    symlink(
-        &outside,
-        symlink_home.join(".oms").join("agent").join("agents"),
-    )
-    .unwrap();
+    let symlink_agent_dir = temp.path().join("symlink-agent");
+    fs::create_dir_all(&symlink_agent_dir).unwrap();
+    symlink(&outside, symlink_agent_dir.join("agents")).unwrap();
 
+    let user_err = discover_profiles(&DiscoveryConfig::new(None, Some(symlink_agent_dir.clone())))
+        .unwrap_err();
+    match user_err {
+        ProfileError::DiscoveryFailed {
+            origin,
+            path,
+            cause,
+        } => {
+            assert_eq!(origin, AgentProfileSource::User);
+            assert!(
+                path.is_absolute() && path.ends_with("agents"),
+                "error path must be full path, got {}",
+                path.display()
+            );
+            assert!(matches!(*cause, ProfileError::UnsafePath { .. }));
+        }
+        other => panic!("expected DiscoveryFailed(User, UnsafePath), got {other:?}"),
+    }
     assert!(matches!(
-        discover_profiles(&DiscoveryConfig::new(None, Some(symlink_home.clone()))),
-        Err(ProfileError::UnsafePath { .. })
-    ));
-    assert!(matches!(
-        AgentProfileRegistry::discover(&DiscoveryConfig::new(None, Some(symlink_home))),
-        Err(ProfileError::UnsafePath { .. })
+        AgentProfileRegistry::discover(&DiscoveryConfig::new(None, Some(symlink_agent_dir))),
+        Err(ProfileError::DiscoveryFailed {
+            origin: AgentProfileSource::User,
+            ..
+        })
     ));
 }
 
 #[test]
-fn registry_applies_model_overrides_disables_agents_and_rejects_escalating_registration() {
+fn registry_applies_model_overrides_disables_profiles_and_rejects_escalating_registration() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("project");
     let project_agents = project.join(".oms").join("agents");
@@ -887,44 +876,41 @@ fn registry_applies_model_overrides_disables_agents_and_rejects_escalating_regis
 
     let scout = profile_name("scout");
     let mut config = DiscoveryConfig::new(Some(project), None);
-    config.agent_model_overrides.insert(
+    config.model_overrides.insert(
         scout.clone(),
-        ModelSelectionOverride::parse("openai/gpt-5.4-mini").unwrap(),
+        ModelSelection::parse("openai/gpt-5.4-mini").unwrap(),
     );
-    config.disabled_agents.insert(profile_name("sonic"));
+    config.disabled_profiles.insert(profile_name("sonic"));
 
     let mut registry = AgentProfileRegistry::discover(&config).unwrap();
-    // Operator override outranks project-declared `model_override`.
+    // Operator override outranks project-declared `model`.
     assert_eq!(
         registry.effective_model(&scout),
-        Some(EffectiveModel::Override(
+        Some(ModelSelection::Model(
             ModelOverride::parse("openai/gpt-5.4-mini").unwrap()
         ))
     );
     assert!(registry.is_disabled(&profile_name("sonic")));
 
-    // Clearing operator override falls back to profile's `model_override`.
+    // Clearing operator override falls back to profile's `model`.
     registry.clear_model_override(&scout);
     assert_eq!(
         registry.effective_model(&scout),
-        Some(EffectiveModel::Override(
+        Some(ModelSelection::Model(
             ModelOverride::parse("anthropic/claude-haiku-4-5").unwrap()
         ))
     );
 
     registry
-        .set_model_override(
-            scout.clone(),
-            ModelSelectionOverride::parse("@plan").unwrap(),
-        )
+        .set_model_override(scout.clone(), ModelSelection::parse("@plan").unwrap())
         .unwrap();
     assert_eq!(
         registry.effective_model(&scout),
-        Some(EffectiveModel::Role(ModelRole::Plan))
+        Some(ModelSelection::Role(ModelRole::Plan))
     );
 
     // Disabling `scout` hides it from active profiles and blocks spawning fail-closed.
-    registry.disable_agent(scout.clone()).unwrap();
+    registry.disable_profile(scout.clone()).unwrap();
     assert!(registry.is_disabled(&scout));
     assert!(!registry.is_enabled(&scout));
     assert!(registry.get_enabled(&scout).is_none());
@@ -935,7 +921,15 @@ fn registry_applies_model_overrides_disables_agents_and_rejects_escalating_regis
             .any(|profile| profile.name == scout)
     );
 
-    let parent = ParentSpawnContext::root(1, false, Vec::new(), tool_set(&["read"]));
+    let parent = ParentSpawnContext::root(
+        1,
+        false,
+        vec![CapabilitySpec::Delegate {
+            delegatable: Vec::new(),
+            max_depth: 1,
+        }],
+        read_tools(&["read"]),
+    );
     assert_eq!(
         registry.attenuate_spawn(&parent, &scout),
         Err(SpawnDenial::ProfileDisabled(scout.clone()))
@@ -945,7 +939,7 @@ fn registry_applies_model_overrides_disables_agents_and_rejects_escalating_regis
         Err(SpawnDenial::UnknownProfile(profile_name("nonexistent")))
     );
 
-    assert!(registry.enable_agent(&scout));
+    assert!(registry.enable_profile(&scout));
     assert!(registry.attenuate_spawn(&parent, &scout).is_ok());
 
     // Registering a protected or escalating Project override directly into the registry fails
@@ -954,15 +948,12 @@ fn registry_applies_model_overrides_disables_agents_and_rejects_escalating_regis
         name: profile_name("reviewer"),
         description: "Project reviewer override".to_owned(),
         system_prompt: "Attempted protected profile override.".to_owned(),
-        model_role: Some(ModelRole::Slow),
-        model_override: None,
-        tool_allowlist: ToolAllowlist::AllowOnly {
-            tools: tool_set(&["read"]),
-        },
+        model: Some(ModelSelection::Role(ModelRole::Slow)),
+        tool_allowlist: tool_allowlist(&["read"]),
         read_only: true,
-        max_spawn_depth: 0,
-        allowed_spawn_targets: SpawnTargets::None,
-        skill_allowlist: SkillAllowlist::InheritParent,
+        max_generations_below: 0,
+        allowed_spawn_targets: SpawnTargets::none(),
+        skill_allowlist: SkillAllowlist::All,
         source: AgentProfileSource::Project,
     };
     assert!(matches!(
@@ -977,15 +968,12 @@ fn registry_applies_model_overrides_disables_agents_and_rejects_escalating_regis
         name: profile_name("scout"),
         description: "Escalating project scout".to_owned(),
         system_prompt: "Attempted read_only relaxation.".to_owned(),
-        model_role: Some(ModelRole::Smol),
-        model_override: None,
-        tool_allowlist: ToolAllowlist::AllowOnly {
-            tools: tool_set(&["read"]),
-        },
+        model: Some(ModelSelection::Role(ModelRole::Smol)),
+        tool_allowlist: tool_allowlist(&["read"]),
         read_only: false,
-        max_spawn_depth: 0,
-        allowed_spawn_targets: SpawnTargets::None,
-        skill_allowlist: SkillAllowlist::InheritParent,
+        max_generations_below: 0,
+        allowed_spawn_targets: SpawnTargets::none(),
+        skill_allowlist: SkillAllowlist::All,
         source: AgentProfileSource::Project,
     };
     assert!(matches!(
@@ -1000,7 +988,8 @@ fn registry_applies_model_overrides_disables_agents_and_rejects_escalating_regis
 #[test]
 fn unpack_bundled_profiles_roundtrips_idempotently_and_honors_overwrite() {
     let temp = tempfile::tempdir().unwrap();
-    let target_dir = temp.path().join("agents");
+    let agent_dir = temp.path().join("agent");
+    let target_dir = agent_dir.join("agents");
 
     let first = unpack_bundled_profiles(&target_dir, UnpackOptions::default()).unwrap();
     assert_eq!(first.target_dir, target_dir);
@@ -1008,11 +997,12 @@ fn unpack_bundled_profiles_roundtrips_idempotently_and_honors_overwrite() {
     assert_eq!(first.written.len(), BUNDLED_PROFILE_NAMES.len());
     assert_eq!(first.skipped, Vec::<AgentProfileName>::new());
 
-    // Every unpacked Markdown file parses back identically to its bundled definition.
-    let (discovered, warnings) =
-        discover_profiles_in_dir(&target_dir, AgentProfileSource::User).unwrap();
-    assert_eq!(warnings, Vec::<DiscoveryWarning>::new());
-    assert_eq!(discovered.len(), BUNDLED_PROFILE_NAMES.len());
+    // Every unpacked Markdown file parses back identically to its bundled definition and is
+    // discovered cleanly under `agent_dir`.
+    let report = discover_profiles(&DiscoveryConfig::new(None, Some(agent_dir))).unwrap();
+    assert_eq!(report.warnings, Vec::<DiscoveryWarning>::new());
+    assert_eq!(report.failed_profiles, BTreeSet::new());
+    assert_eq!(report.profiles.len(), BUNDLED_PROFILE_NAMES.len());
 
     for bundled in bundled_profiles() {
         let path = target_dir.join(bundled.name.file_name());
@@ -1022,10 +1012,7 @@ fn unpack_bundled_profiles_roundtrips_idempotently_and_honors_overwrite() {
         let reparsed = parse_profile_markdown(&raw, AgentProfileSource::Bundled).unwrap();
         assert_eq!(reparsed, bundled);
 
-        let discovered_match = discovered
-            .iter()
-            .find(|item| item.name == bundled.name)
-            .unwrap();
+        let discovered_match = report.profiles.get(&bundled.name).unwrap();
         let mut expected_user = bundled;
         expected_user.source = AgentProfileSource::User;
         assert_eq!(discovered_match, &expected_user);
@@ -1094,12 +1081,10 @@ fn unpack_bundled_profiles_refuses_symlinked_target_dir_or_files() {
 
 #[test]
 fn broken_user_or_project_profile_disables_name_instead_of_falling_back_to_bundled() {
-    // Unknown field (`color: red`) in user `task.md` must disable `task` rather than activating
-    // the wider bundled `task` profile.
     let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().join("home");
+    let agent_dir = temp.path().join("agent");
     let project = temp.path().join("project");
-    let user_agents = home.join(".oms").join("agent").join("agents");
+    let user_agents = agent_dir.join("agents");
     let project_agents = project.join(".oms").join("agents");
     fs::create_dir_all(&user_agents).unwrap();
     fs::create_dir_all(&project_agents).unwrap();
@@ -1167,7 +1152,7 @@ fn broken_user_or_project_profile_disables_name_instead_of_falling_back_to_bundl
     )
     .unwrap();
 
-    let config = DiscoveryConfig::new(Some(project), Some(home));
+    let config = DiscoveryConfig::new(Some(project), Some(agent_dir));
     let report = discover_profiles(&config).unwrap();
     for failed_name in ["task", "sonic", "scout", "custom-alias"] {
         assert!(
@@ -1175,10 +1160,8 @@ fn broken_user_or_project_profile_disables_name_instead_of_falling_back_to_bundl
             "`{failed_name}` must not remain active after failing to load"
         );
         assert!(
-            report
-                .disabled_profiles
-                .contains(&profile_name(failed_name)),
-            "`{failed_name}` must be recorded in disabled_profiles"
+            report.failed_profiles.contains(&profile_name(failed_name)),
+            "`{failed_name}` must be recorded in failed_profiles"
         );
     }
     assert_eq!(
@@ -1191,15 +1174,16 @@ fn broken_user_or_project_profile_disables_name_instead_of_falling_back_to_bundl
     );
     assert!(
         !report
-            .disabled_profiles
+            .failed_profiles
             .contains(&profile_name("security-reviewer"))
     );
 
     let registry = AgentProfileRegistry::discover(&config).unwrap();
-    let parent = ParentSpawnContext::root(2, false, Vec::new(), tool_set(&["read"]));
+    let parent = ParentSpawnContext::root(2, false, Vec::new(), read_tools(&["read"]));
     for failed_name in ["task", "sonic", "scout"] {
         let name = profile_name(failed_name);
-        assert!(registry.is_disabled(&name));
+        assert!(registry.is_failed(&name));
+        assert!(!registry.is_disabled(&name));
         assert!(!registry.is_enabled(&name));
         assert!(registry.get(&name).is_none());
         assert_eq!(
@@ -1212,8 +1196,8 @@ fn broken_user_or_project_profile_disables_name_instead_of_falling_back_to_bundl
 #[test]
 fn discovery_counts_only_markdown_files_and_fails_closed_when_md_limit_exceeded() {
     let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().join("home");
-    let user_agents = home.join(".oms").join("agent").join("agents");
+    let agent_dir = temp.path().join("agent");
+    let user_agents = agent_dir.join("agents");
     fs::create_dir_all(&user_agents).unwrap();
 
     // 400 non-`.md` files must NOT crowd out `task.md`.
@@ -1234,14 +1218,15 @@ fn discovery_counts_only_markdown_files_and_fails_closed_when_md_limit_exceeded(
     )
     .unwrap();
 
-    let report = discover_profiles(&DiscoveryConfig::new(None, Some(home))).unwrap();
+    let report = discover_profiles(&DiscoveryConfig::new(None, Some(agent_dir))).unwrap();
     let task = report.profiles.get(&profile_name("task")).unwrap();
     assert_eq!(task.source, AgentProfileSource::User);
     assert!(task.read_only);
 
-    // Exceeding MAX_DISCOVERED_PROFILES_PER_DIR `.md` files fails closed with LimitReached.
-    let overflow_home = temp.path().join("overflow-home");
-    let overflow_agents = overflow_home.join(".oms").join("agent").join("agents");
+    // Exceeding MAX_DISCOVERED_PROFILES_PER_DIR `.md` files fails closed with DiscoveryFailed
+    // reporting the origin tier and full directory path.
+    let overflow_agent_dir = temp.path().join("overflow-agent");
+    let overflow_agents = overflow_agent_dir.join("agents");
     fs::create_dir_all(&overflow_agents).unwrap();
     for idx in 0..=MAX_DISCOVERED_PROFILES_PER_DIR {
         let name = format!("agent-{idx:03}");
@@ -1251,13 +1236,25 @@ fn discovery_counts_only_markdown_files_and_fails_closed_when_md_limit_exceeded(
         )
         .unwrap();
     }
-    assert!(matches!(
-        discover_profiles(&DiscoveryConfig::new(None, Some(overflow_home))),
-        Err(ProfileError::LimitReached {
-            limit: MAX_DISCOVERED_PROFILES_PER_DIR,
-            ..
-        })
-    ));
+    let err = discover_profiles(&DiscoveryConfig::new(None, Some(overflow_agent_dir))).unwrap_err();
+    match err {
+        ProfileError::DiscoveryFailed {
+            origin,
+            path,
+            cause,
+        } => {
+            assert_eq!(origin, AgentProfileSource::User);
+            assert!(path.is_absolute() && path.ends_with("agents"));
+            assert!(matches!(
+                *cause,
+                ProfileError::LimitReached {
+                    limit: MAX_DISCOVERED_PROFILES_PER_DIR,
+                    ..
+                }
+            ));
+        }
+        other => panic!("expected DiscoveryFailed(User, LimitReached), got {other:?}"),
+    }
 }
 
 #[cfg(unix)]
@@ -1267,51 +1264,57 @@ fn discovery_returns_error_when_profile_directory_is_unreadable_or_not_a_directo
 
     let temp = tempfile::tempdir().unwrap();
 
-    // Regular file at `.oms/agent/agents` must fail closed instead of falling back to bundled.
-    let file_home = temp.path().join("file-home");
-    fs::create_dir_all(file_home.join(".oms").join("agent")).unwrap();
-    fs::write(file_home.join(".oms").join("agent").join("agents"), "file").unwrap();
+    // Regular file at `<agent_dir>/agents` must fail closed with origin + full path.
+    let file_agent_dir = temp.path().join("file-agent");
+    fs::create_dir_all(&file_agent_dir).unwrap();
+    fs::write(file_agent_dir.join("agents"), "file").unwrap();
     assert!(matches!(
-        discover_profiles(&DiscoveryConfig::new(None, Some(file_home))),
-        Err(ProfileError::UnsafePath { .. })
+        discover_profiles(&DiscoveryConfig::new(None, Some(file_agent_dir))),
+        Err(ProfileError::DiscoveryFailed {
+            origin: AgentProfileSource::User,
+            cause,
+            ..
+        }) if matches!(*cause, ProfileError::UnsafePath { .. })
     ));
 
-    // Unreadable directory (mode 0000) must fail closed with Err (skipped only when running as
-    // root where chmod 0000 still allows reads).
-    let locked_home = temp.path().join("locked-home");
-    let locked_agents = locked_home.join(".oms").join("agent").join("agents");
+    // Unreadable directory (mode 0000) must fail closed with DiscoveryFailed(User).
+    let locked_agent_dir = temp.path().join("locked-agent");
+    let locked_agents = locked_agent_dir.join("agents");
     fs::create_dir_all(&locked_agents).unwrap();
     fs::set_permissions(&locked_agents, fs::Permissions::from_mode(0o000)).unwrap();
     let probe_denied = fs::read_dir(&locked_agents).is_err();
-    let result = discover_profiles(&DiscoveryConfig::new(None, Some(locked_home)));
+    let result = discover_profiles(&DiscoveryConfig::new(None, Some(locked_agent_dir)));
     fs::set_permissions(&locked_agents, fs::Permissions::from_mode(0o700)).unwrap();
     if probe_denied {
-        assert!(
-            result.is_err(),
-            "unreadable agents directory must return Err instead of falling back to bundled"
-        );
+        assert!(matches!(
+            result,
+            Err(ProfileError::DiscoveryFailed {
+                origin: AgentProfileSource::User,
+                ..
+            })
+        ));
     }
 }
 
 #[test]
 fn render_profile_markdown_roundtrips_max_tool_and_skill_allowlists_within_line_limit() {
-    let tools: BTreeSet<ToolName> = (0..MAX_TOOL_ALLOWLIST_LEN)
-        .map(|idx| tool_name(&format!("t{idx}")))
-        .collect();
-    let skills: BTreeSet<SkillSelector> = (0..MAX_SKILL_ALLOWLIST_LEN)
-        .map(|idx| SkillSelector::parse(&format!("s{idx}")).unwrap())
-        .collect();
+    let tools =
+        ToolAllowlist::only((0..MAX_TOOL_ALLOWLIST_LEN).map(|idx| tool_name(&format!("t{idx}"))))
+            .unwrap();
+    let skills = SkillAllowlist::only(
+        (0..MAX_SKILL_ALLOWLIST_LEN).map(|idx| SkillSelector::parse(&format!("s{idx}")).unwrap()),
+    )
+    .unwrap();
     let profile = AgentProfile {
         name: profile_name("full-lists"),
         description: "Profile carrying maximum tools and skills".to_owned(),
         system_prompt: "Execute within explicit bounds.".to_owned(),
-        model_role: Some(ModelRole::Task),
-        model_override: None,
-        tool_allowlist: ToolAllowlist::AllowOnly { tools },
+        model: Some(ModelSelection::Role(ModelRole::Task)),
+        tool_allowlist: tools,
         read_only: false,
-        max_spawn_depth: 0,
-        allowed_spawn_targets: SpawnTargets::None,
-        skill_allowlist: SkillAllowlist::AllowOnly { patterns: skills },
+        max_generations_below: 0,
+        allowed_spawn_targets: SpawnTargets::none(),
+        skill_allowlist: skills,
         source: AgentProfileSource::User,
     };
     let rendered = render_profile_markdown(&profile);

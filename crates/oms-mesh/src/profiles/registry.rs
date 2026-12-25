@@ -1,65 +1,29 @@
-//! Registry of active OMS agent profiles with operator model overrides and disable lists.
+//! Registry of active OMS agent profiles with operator model overrides and profile disable lists.
 
 use std::collections::{BTreeMap, BTreeSet};
-
-use oms_contracts::ModelRole;
-use serde::Serialize;
 
 use super::discovery::{DiscoveredState, discover_profiles_with_baselines};
 use crate::profiles::{
     AgentProfile, AgentProfileName, AgentProfileSource, AttenuatedSpawnRights, DiscoveryConfig,
-    DiscoveryWarning, EscalationReason, MAX_REGISTRY_PROFILES, ModelOverride, ParentSpawnContext,
+    DiscoveryWarning, EscalationReason, MAX_REGISTRY_PROFILES, ModelSelection, ParentSpawnContext,
     ProfileError, SpawnDenial, attenuate_rights_for_profile, bundled_profiles,
     check_non_escalation, is_project_protected_profile,
 };
 
-/// Operator-supplied model selection override for a named agent profile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-pub enum ModelSelectionOverride {
-    /// Route the profile to a logical OMS [`ModelRole`].
-    Role(ModelRole),
-    /// Pin the profile to an explicit [`ModelOverride`] selector.
-    Model(ModelOverride),
-}
-
-impl ModelSelectionOverride {
-    /// Parse `"@<role>"` as [`Self::Role`] or a concrete selector as [`Self::Model`].
-    pub fn parse(raw: &str) -> Result<Self, ProfileError> {
-        if let Some(role_text) = raw.strip_prefix('@') {
-            ModelRole::parse(role_text)
-                .map(Self::Role)
-                .map_err(|error| ProfileError::InvalidField {
-                    field: "model_selection_override",
-                    reason: error.to_string(),
-                })
-        } else {
-            ModelOverride::parse(raw).map(Self::Model)
-        }
-    }
-}
-
-/// Effective model resolution result for a profile after applying registry overrides.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-pub enum EffectiveModel {
-    /// Concrete model selector (from operator `agent_model_overrides` or profile `model_override`).
-    Override(ModelOverride),
-    /// Logical OMS [`ModelRole`] (from operator `agent_model_overrides` or profile `model_role`).
-    Role(ModelRole),
-    /// No profile-specific model preference; inherit session default.
-    InheritDefault,
-}
-
 /// In-memory registry of bundled and discovered [`AgentProfile`]s, operator model overrides, and
-/// disabled-agent controls.
+/// disabled-profile controls.
+///
+/// Profiles disabled because their on-disk definition failed to load are tracked separately from
+/// operator-configured [`Self::disabled_profiles`] so registering a valid replacement restores
+/// availability without erasing explicit operator disable choices.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentProfileRegistry {
     profiles: BTreeMap<AgentProfileName, AgentProfile>,
     trusted_baselines: BTreeMap<AgentProfileName, AgentProfile>,
     failed_user_profiles: BTreeSet<AgentProfileName>,
-    agent_model_overrides: BTreeMap<AgentProfileName, ModelSelectionOverride>,
-    disabled_agents: BTreeSet<AgentProfileName>,
+    failed_project_profiles: BTreeSet<AgentProfileName>,
+    model_overrides: BTreeMap<AgentProfileName, ModelSelection>,
+    disabled_profiles: BTreeSet<AgentProfileName>,
     discovery_warnings: Vec<DiscoveryWarning>,
 }
 
@@ -81,27 +45,30 @@ impl AgentProfileRegistry {
             profiles,
             trusted_baselines,
             failed_user_profiles: BTreeSet::new(),
-            agent_model_overrides: BTreeMap::new(),
-            disabled_agents: BTreeSet::new(),
+            failed_project_profiles: BTreeSet::new(),
+            model_overrides: BTreeMap::new(),
+            disabled_profiles: BTreeSet::new(),
             discovery_warnings: Vec::new(),
         }
     }
 
     /// Discover profiles from Bundled, User, and Project tiers and apply `config`'s operator
-    /// overrides and disabled-agent list.
+    /// overrides and disabled-profile list.
     ///
-    /// Fails closed (`Err`) when a profile directory is unreadable, a symlink, or exceeds scan
-    /// bounds; any individual `<name>.md` profile that fails to load is disabled automatically.
+    /// Fails closed (`Err(ProfileError::DiscoveryFailed { .. })`) when a profile directory is
+    /// unreadable, a symlink, exceeds scan bounds, or contains an unparseable non-canonical user
+    /// profile file; any individual profile that fails to load is recorded as failed without
+    /// modifying operator [`Self::disabled_profiles`].
     pub fn discover(config: &DiscoveryConfig) -> Result<Self, ProfileError> {
-        if config.agent_model_overrides.len() > MAX_REGISTRY_PROFILES {
+        if config.model_overrides.len() > MAX_REGISTRY_PROFILES {
             return Err(ProfileError::LimitReached {
-                what: "agent_model_overrides",
+                what: "model_overrides",
                 limit: MAX_REGISTRY_PROFILES,
             });
         }
-        if config.disabled_agents.len() > MAX_REGISTRY_PROFILES {
+        if config.disabled_profiles.len() > MAX_REGISTRY_PROFILES {
             return Err(ProfileError::LimitReached {
-                what: "disabled_agents",
+                what: "disabled_profiles",
                 limit: MAX_REGISTRY_PROFILES,
             });
         }
@@ -109,25 +76,26 @@ impl AgentProfileRegistry {
             report,
             trusted_baselines,
             failed_user_profiles,
+            failed_project_profiles,
         } = discover_profiles_with_baselines(config)?;
-        let mut disabled_agents = config.disabled_agents.clone();
-        disabled_agents.extend(report.disabled_profiles);
         Ok(Self {
             profiles: report.profiles,
             trusted_baselines,
             failed_user_profiles,
-            agent_model_overrides: config.agent_model_overrides.clone(),
-            disabled_agents,
+            failed_project_profiles,
+            model_overrides: config.model_overrides.clone(),
+            disabled_profiles: config.disabled_profiles.clone(),
             discovery_warnings: report.warnings,
         })
     }
 
     /// Register or replace a profile in the registry with an explicit authoritative `source`.
     ///
-    /// Ignores any pre-existing `profile.source` value (preventing deserialized payloads from
-    /// forging a trusted tier), rejects [`AgentProfileSource::Bundled`], validates bounds, and
-    /// enforces protected-profile and strict non-escalation checks whenever a `Project` profile
-    /// shadows a retained `User` or `Bundled` trusted baseline.
+    /// Ignores any pre-existing `profile.source` value, rejects [`AgentProfileSource::Bundled`],
+    /// validates bounds, enforces protected-profile and strict non-escalation checks whenever a
+    /// `Project` profile shadows a retained `User` or `Bundled` trusted baseline, and clears any
+    /// prior load failure for that profile at the same or lower tier without modifying operator
+    /// [`Self::disabled_profiles`].
     pub fn register(
         &mut self,
         mut profile: AgentProfile,
@@ -178,79 +146,98 @@ impl AgentProfileRegistry {
             });
         }
         profile.source = source;
-        if source == AgentProfileSource::User {
-            self.failed_user_profiles.remove(&profile.name);
-            self.trusted_baselines
-                .insert(profile.name.clone(), profile.clone());
+        match source {
+            AgentProfileSource::User => {
+                self.failed_user_profiles.remove(&profile.name);
+                self.failed_project_profiles.remove(&profile.name);
+                self.trusted_baselines
+                    .insert(profile.name.clone(), profile.clone());
+            }
+            AgentProfileSource::Project => {
+                self.failed_project_profiles.remove(&profile.name);
+            }
+            AgentProfileSource::Bundled => {}
         }
         self.profiles.insert(profile.name.clone(), profile);
         Ok(())
     }
 
     /// Configure an operator model override for `name`. Operator overrides always take precedence
-    /// over profile-declared `model_override` and `model_role` (including project profiles).
+    /// over profile-declared `model` preferences (including project profiles).
     pub fn set_model_override(
         &mut self,
         name: AgentProfileName,
-        selection: ModelSelectionOverride,
+        selection: ModelSelection,
     ) -> Result<(), ProfileError> {
-        if !self.agent_model_overrides.contains_key(&name)
-            && self.agent_model_overrides.len() >= MAX_REGISTRY_PROFILES
+        if !self.model_overrides.contains_key(&name)
+            && self.model_overrides.len() >= MAX_REGISTRY_PROFILES
         {
             return Err(ProfileError::LimitReached {
-                what: "agent_model_overrides",
+                what: "model_overrides",
                 limit: MAX_REGISTRY_PROFILES,
             });
         }
-        self.agent_model_overrides.insert(name, selection);
+        self.model_overrides.insert(name, selection);
         Ok(())
     }
 
     /// Remove any operator model override for `name`.
-    pub fn clear_model_override(
-        &mut self,
-        name: &AgentProfileName,
-    ) -> Option<ModelSelectionOverride> {
-        self.agent_model_overrides.remove(name)
+    pub fn clear_model_override(&mut self, name: &AgentProfileName) -> Option<ModelSelection> {
+        self.model_overrides.remove(name)
     }
 
     /// Configured operator model overrides keyed by profile name.
-    pub fn agent_model_overrides(&self) -> &BTreeMap<AgentProfileName, ModelSelectionOverride> {
-        &self.agent_model_overrides
+    pub fn model_overrides(&self) -> &BTreeMap<AgentProfileName, ModelSelection> {
+        &self.model_overrides
     }
 
-    /// Disable an agent profile so it cannot be spawned or listed as active.
-    pub fn disable_agent(&mut self, name: AgentProfileName) -> Result<(), ProfileError> {
-        if !self.disabled_agents.contains(&name)
-            && self.disabled_agents.len() >= MAX_REGISTRY_PROFILES
+    /// Disable a profile in operator configuration so it cannot be spawned or listed as active.
+    pub fn disable_profile(&mut self, name: AgentProfileName) -> Result<(), ProfileError> {
+        if !self.disabled_profiles.contains(&name)
+            && self.disabled_profiles.len() >= MAX_REGISTRY_PROFILES
         {
             return Err(ProfileError::LimitReached {
-                what: "disabled_agents",
+                what: "disabled_profiles",
                 limit: MAX_REGISTRY_PROFILES,
             });
         }
-        self.disabled_agents.insert(name);
+        self.disabled_profiles.insert(name);
         Ok(())
     }
 
-    /// Re-enable a previously disabled agent profile.
-    pub fn enable_agent(&mut self, name: &AgentProfileName) -> bool {
-        self.disabled_agents.remove(name)
+    /// Re-enable a profile that was disabled in operator configuration.
+    ///
+    /// Does not clear on-disk load failures; register a valid profile via [`Self::register`] to
+    /// recover a failed profile.
+    pub fn enable_profile(&mut self, name: &AgentProfileName) -> bool {
+        self.disabled_profiles.remove(name)
     }
 
-    /// Configured set of disabled agent profile names.
-    pub fn disabled_agents(&self) -> &BTreeSet<AgentProfileName> {
-        &self.disabled_agents
+    /// Profiles explicitly disabled by operator configuration.
+    pub fn disabled_profiles(&self) -> &BTreeSet<AgentProfileName> {
+        &self.disabled_profiles
     }
 
-    /// Returns `true` if `name` is explicitly disabled.
+    /// Iterate over profile names disabled fail-closed due to on-disk load failures.
+    pub fn failed_profiles(&self) -> impl Iterator<Item = &AgentProfileName> {
+        self.failed_user_profiles
+            .union(&self.failed_project_profiles)
+    }
+
+    /// Returns `true` if `name` is explicitly disabled in operator configuration.
     pub fn is_disabled(&self, name: &AgentProfileName) -> bool {
-        self.disabled_agents.contains(name)
+        self.disabled_profiles.contains(name)
     }
 
-    /// Returns `true` if `name` exists in the registry and is not disabled.
+    /// Returns `true` if `name` failed to load during discovery and has not been replaced by a
+    /// valid registration.
+    pub fn is_failed(&self, name: &AgentProfileName) -> bool {
+        self.failed_user_profiles.contains(name) || self.failed_project_profiles.contains(name)
+    }
+
+    /// Returns `true` if `name` exists in the registry and is neither operator-disabled nor failed.
     pub fn is_enabled(&self, name: &AgentProfileName) -> bool {
-        self.profiles.contains_key(name) && !self.is_disabled(name)
+        self.profiles.contains_key(name) && !self.is_disabled(name) && !self.is_failed(name)
     }
 
     /// Look up a profile by name regardless of whether it is disabled.
@@ -260,7 +247,7 @@ impl AgentProfileRegistry {
 
     /// Look up a profile by name only when it is enabled.
     pub fn get_enabled(&self, name: &AgentProfileName) -> Option<&AgentProfile> {
-        if self.is_disabled(name) {
+        if self.is_disabled(name) || self.is_failed(name) {
             None
         } else {
             self.profiles.get(name)
@@ -268,22 +255,15 @@ impl AgentProfileRegistry {
     }
 
     /// Resolve the effective model selection for `name`:
-    /// `agent_model_overrides > profile.model_override > profile.model_role > InheritDefault`.
-    pub fn effective_model(&self, name: &AgentProfileName) -> Option<EffectiveModel> {
+    /// `model_overrides > profile.model > None` (inherit session default).
+    ///
+    /// Returns `None` if the profile is unknown or inherits the session default model.
+    pub fn effective_model(&self, name: &AgentProfileName) -> Option<ModelSelection> {
         let profile = self.profiles.get(name)?;
-        if let Some(override_entry) = self.agent_model_overrides.get(name) {
-            return Some(match override_entry {
-                ModelSelectionOverride::Model(model) => EffectiveModel::Override(model.clone()),
-                ModelSelectionOverride::Role(role) => EffectiveModel::Role(role.clone()),
-            });
+        if let Some(override_entry) = self.model_overrides.get(name) {
+            return Some(override_entry.clone());
         }
-        if let Some(model) = &profile.model_override {
-            return Some(EffectiveModel::Override(model.clone()));
-        }
-        if let Some(role) = &profile.model_role {
-            return Some(EffectiveModel::Role(role.clone()));
-        }
-        Some(EffectiveModel::InheritDefault)
+        profile.model.clone()
     }
 
     /// Iterate over all registered profiles (including disabled ones) in deterministic name order.
@@ -295,7 +275,7 @@ impl AgentProfileRegistry {
     pub fn enabled_profiles(&self) -> impl Iterator<Item = &AgentProfile> {
         self.profiles
             .values()
-            .filter(|profile| !self.disabled_agents.contains(&profile.name))
+            .filter(|profile| !self.is_disabled(&profile.name) && !self.is_failed(&profile.name))
     }
 
     /// Non-fatal diagnostics captured during the last [`Self::discover`] call.
@@ -304,13 +284,13 @@ impl AgentProfileRegistry {
     }
 
     /// Authorize and attenuate spawn rights for `target` under `parent`, failing closed if `target`
-    /// is disabled, unknown, disallowed, cyclic, or over recursion depth.
+    /// is disabled, failed to load, unknown, disallowed, cyclic, or over recursion depth.
     pub fn attenuate_spawn(
         &self,
         parent: &ParentSpawnContext,
         target: &AgentProfileName,
     ) -> Result<AttenuatedSpawnRights, SpawnDenial> {
-        if self.is_disabled(target) {
+        if self.is_disabled(target) || self.is_failed(target) {
             return Err(SpawnDenial::ProfileDisabled(target.clone()));
         }
         let profile = self

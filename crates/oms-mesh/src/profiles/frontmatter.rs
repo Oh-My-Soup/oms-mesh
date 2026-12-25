@@ -1,18 +1,15 @@
 //! Markdown frontmatter extraction and typed [`AgentProfile`] field decoding.
 
-use std::collections::BTreeSet;
-
 use oms_contracts::ModelRole;
 
 use super::yaml::{YamlValue, parse_yaml_entries};
 use crate::{
     address::printable,
     profiles::{
-        AgentProfile, AgentProfileName, AgentProfileSource, DEFAULT_MAX_SPAWN_DEPTH,
-        MAX_FRONTMATTER_BYTES, MAX_FRONTMATTER_LINES, MAX_PROFILE_FILE_BYTES,
-        MAX_SKILL_ALLOWLIST_LEN, MAX_SPAWN_DEPTH_CAP, MAX_SPAWN_TARGETS_LEN,
-        MAX_TOOL_ALLOWLIST_LEN, ModelOverride, ProfileError, SkillAllowlist, SkillSelector,
-        SpawnTargets, ToolAllowlist, ToolName, is_read_only_tool, validate_description,
+        AgentProfile, AgentProfileName, AgentProfileSource, Allowlist,
+        DEFAULT_MAX_GENERATIONS_BELOW, MAX_FRONTMATTER_BYTES, MAX_FRONTMATTER_LINES,
+        MAX_PROFILE_FILE_BYTES, MAX_SPAWN_DEPTH_CAP, ModelOverride, ModelSelection, ProfileError,
+        SkillAllowlist, SkillSelector, SpawnTargets, ToolAllowlist, ToolName, validate_description,
         validate_system_prompt,
     },
 };
@@ -27,11 +24,10 @@ struct SplitFrontmatter<'a> {
 struct ParsedFields {
     name: Option<AgentProfileName>,
     description: Option<String>,
-    model_role: Option<ModelRole>,
-    model_override: Option<ModelOverride>,
+    model: Option<ModelSelection>,
     tool_allowlist: Option<ToolAllowlist>,
     read_only: Option<bool>,
-    max_spawn_depth: Option<u8>,
+    max_generations_below: Option<u8>,
     allowed_spawn_targets: Option<SpawnTargets>,
     skill_allowlist: Option<SkillAllowlist>,
 }
@@ -72,30 +68,30 @@ pub fn parse_profile_markdown(
     let trimmed_body = split.body.trim();
     validate_system_prompt(trimmed_body)?;
 
-    let tool_allowlist = fields.tool_allowlist.unwrap_or_default();
-    let read_only = fields.read_only.unwrap_or_else(|| match &tool_allowlist {
-        ToolAllowlist::InheritParent => false,
-        ToolAllowlist::AllowOnly { tools } => tools.iter().all(is_read_only_tool),
-    });
-    let allowed_spawn_targets = fields.allowed_spawn_targets.unwrap_or_default();
-    let max_spawn_depth = fields.max_spawn_depth.unwrap_or_else(|| {
-        if allowed_spawn_targets.is_none() {
+    let tool_allowlist = fields.tool_allowlist.unwrap_or(ToolAllowlist::All);
+    let read_only = fields
+        .read_only
+        .unwrap_or_else(|| tool_allowlist.is_empty());
+    let allowed_spawn_targets = fields
+        .allowed_spawn_targets
+        .unwrap_or_else(SpawnTargets::none);
+    let max_generations_below = fields.max_generations_below.unwrap_or_else(|| {
+        if allowed_spawn_targets.is_empty() {
             0
         } else {
-            DEFAULT_MAX_SPAWN_DEPTH
+            DEFAULT_MAX_GENERATIONS_BELOW
         }
     });
-    let skill_allowlist = fields.skill_allowlist.unwrap_or_default();
+    let skill_allowlist = fields.skill_allowlist.unwrap_or(SkillAllowlist::All);
 
     let profile = AgentProfile {
         name,
         description,
         system_prompt: trimmed_body.to_owned(),
-        model_role: fields.model_role,
-        model_override: fields.model_override,
+        model: fields.model,
         tool_allowlist,
         read_only,
-        max_spawn_depth,
+        max_generations_below,
         allowed_spawn_targets,
         skill_allowlist,
         source,
@@ -190,8 +186,8 @@ fn decode_fields(entries: Vec<(usize, String, YamlValue)>) -> Result<ParsedField
                 fields.description = Some(raw.trim().to_owned());
             }
             "model_role" | "model-role" => {
-                if fields.model_role.is_some() {
-                    return Err(ProfileError::DuplicateField("model_role"));
+                if fields.model.is_some() {
+                    return Err(ProfileError::DuplicateField("model"));
                 }
                 let raw = expect_string(line_no, "model_role", value)?;
                 let role_text = raw.strip_prefix('@').unwrap_or(&raw);
@@ -200,40 +196,33 @@ fn decode_fields(entries: Vec<(usize, String, YamlValue)>) -> Result<ParsedField
                         field: "model_role",
                         reason: error.to_string(),
                     })?;
-                fields.model_role = Some(role);
+                fields.model = Some(ModelSelection::Role(role));
             }
             "model_override" | "model-override" => {
-                if fields.model_override.is_some() {
-                    return Err(ProfileError::DuplicateField("model_override"));
+                if fields.model.is_some() {
+                    return Err(ProfileError::DuplicateField("model"));
                 }
                 let raw = expect_string(line_no, "model_override", value)?;
-                fields.model_override = Some(ModelOverride::parse(&raw)?);
+                fields.model = Some(ModelSelection::Model(ModelOverride::parse(&raw)?));
             }
             "model" => {
-                let raw = expect_string(line_no, "model", value)?;
-                if let Some(role_text) = raw.strip_prefix('@') {
-                    if fields.model_role.is_some() {
-                        return Err(ProfileError::DuplicateField("model_role"));
-                    }
-                    let role = ModelRole::parse(role_text).map_err(|error| {
-                        ProfileError::InvalidField {
-                            field: "model",
-                            reason: error.to_string(),
-                        }
-                    })?;
-                    fields.model_role = Some(role);
-                } else {
-                    if fields.model_override.is_some() {
-                        return Err(ProfileError::DuplicateField("model_override"));
-                    }
-                    fields.model_override = Some(ModelOverride::parse(&raw)?);
+                if fields.model.is_some() {
+                    return Err(ProfileError::DuplicateField("model"));
                 }
+                let raw = expect_string(line_no, "model", value)?;
+                fields.model = Some(ModelSelection::parse(&raw)?);
             }
             "tool_allowlist" | "tool-allowlist" | "tools" => {
                 if fields.tool_allowlist.is_some() {
                     return Err(ProfileError::DuplicateField("tool_allowlist"));
                 }
-                fields.tool_allowlist = Some(parse_tool_allowlist(line_no, value)?);
+                fields.tool_allowlist = Some(parse_allowlist(
+                    line_no,
+                    "tool_allowlist",
+                    value,
+                    false,
+                    ToolName::parse,
+                )?);
             }
             "read_only" | "read-only" => {
                 if fields.read_only.is_some() {
@@ -241,23 +230,38 @@ fn decode_fields(entries: Vec<(usize, String, YamlValue)>) -> Result<ParsedField
                 }
                 fields.read_only = Some(expect_bool(line_no, "read_only", value)?);
             }
-            "max_spawn_depth" | "max-spawn-depth" => {
-                if fields.max_spawn_depth.is_some() {
-                    return Err(ProfileError::DuplicateField("max_spawn_depth"));
+            "max_generations_below"
+            | "max-generations-below"
+            | "max_spawn_depth"
+            | "max-spawn-depth" => {
+                if fields.max_generations_below.is_some() {
+                    return Err(ProfileError::DuplicateField("max_generations_below"));
                 }
-                fields.max_spawn_depth = Some(parse_max_spawn_depth(line_no, value)?);
+                fields.max_generations_below = Some(parse_max_generations_below(line_no, value)?);
             }
             "allowed_spawn_targets" | "allowed-spawn-targets" | "spawns" => {
                 if fields.allowed_spawn_targets.is_some() {
                     return Err(ProfileError::DuplicateField("allowed_spawn_targets"));
                 }
-                fields.allowed_spawn_targets = Some(parse_spawn_targets(line_no, value)?);
+                fields.allowed_spawn_targets = Some(parse_allowlist(
+                    line_no,
+                    "allowed_spawn_targets",
+                    value,
+                    true,
+                    AgentProfileName::parse,
+                )?);
             }
             "skill_allowlist" | "skill-allowlist" | "skills" => {
                 if fields.skill_allowlist.is_some() {
                     return Err(ProfileError::DuplicateField("skill_allowlist"));
                 }
-                fields.skill_allowlist = Some(parse_skill_allowlist(line_no, value)?);
+                fields.skill_allowlist = Some(parse_allowlist(
+                    line_no,
+                    "skill_allowlist",
+                    value,
+                    false,
+                    SkillSelector::parse,
+                )?);
             }
             other => {
                 return Err(ProfileError::UnknownField(printable(other)));
@@ -309,7 +313,7 @@ fn expect_bool(
     }
 }
 
-fn parse_max_spawn_depth(line_no: usize, value: YamlValue) -> Result<u8, ProfileError> {
+fn parse_max_generations_below(line_no: usize, value: YamlValue) -> Result<u8, ProfileError> {
     let text = match value {
         YamlValue::Scalar {
             text,
@@ -317,13 +321,13 @@ fn parse_max_spawn_depth(line_no: usize, value: YamlValue) -> Result<u8, Profile
         } => text,
         YamlValue::Scalar { quoted: true, .. } | YamlValue::Null | YamlValue::List(_) => {
             return Err(ProfileError::InvalidField {
-                field: "max_spawn_depth",
+                field: "max_generations_below",
                 reason: format!("line {line_no}: expected integer in 0..={MAX_SPAWN_DEPTH_CAP}"),
             });
         }
     };
     let parsed = text.parse::<u8>().map_err(|_| ProfileError::InvalidField {
-        field: "max_spawn_depth",
+        field: "max_generations_below",
         reason: format!(
             "line {line_no}: `{}` is not a valid integer in 0..={MAX_SPAWN_DEPTH_CAP}",
             printable(&text)
@@ -331,7 +335,7 @@ fn parse_max_spawn_depth(line_no: usize, value: YamlValue) -> Result<u8, Profile
     })?;
     if parsed > MAX_SPAWN_DEPTH_CAP {
         return Err(ProfileError::InvalidField {
-            field: "max_spawn_depth",
+            field: "max_generations_below",
             reason: format!(
                 "line {line_no}: {parsed} exceeds maximum allowed depth {MAX_SPAWN_DEPTH_CAP}"
             ),
@@ -340,153 +344,64 @@ fn parse_max_spawn_depth(line_no: usize, value: YamlValue) -> Result<u8, Profile
     Ok(parsed)
 }
 
-fn parse_tool_allowlist(line_no: usize, value: YamlValue) -> Result<ToolAllowlist, ProfileError> {
+fn parse_allowlist<T, const MAX: usize>(
+    line_no: usize,
+    field: &'static str,
+    value: YamlValue,
+    allow_bool_shorthand: bool,
+    parse_item: fn(&str) -> Result<T, ProfileError>,
+) -> Result<Allowlist<T, MAX>, ProfileError>
+where
+    T: Ord,
+{
     match value {
-        // Explicit empty/null restriction fails closed to zero tools rather than widening access.
-        YamlValue::Null => Ok(ToolAllowlist::AllowOnly {
-            tools: BTreeSet::new(),
-        }),
+        // Explicit empty/null restriction fails closed to zero entries rather than widening.
+        YamlValue::Null => Ok(Allowlist::none()),
         YamlValue::Scalar { text, quoted } => {
             if !quoted && matches!(text.as_str(), "true" | "false") {
+                if allow_bool_shorthand {
+                    return Ok(if text == "true" {
+                        Allowlist::All
+                    } else {
+                        Allowlist::none()
+                    });
+                }
                 return Err(ProfileError::InvalidField {
-                    field: "tool_allowlist",
-                    reason: format!("line {line_no}: expected tool list, `*`, or `none`"),
+                    field,
+                    reason: format!("line {line_no}: expected list, `*`, or `none`"),
                 });
             }
             if text == "*" {
-                return Ok(ToolAllowlist::InheritParent);
+                return Ok(Allowlist::All);
             }
             if text == "none" {
-                return Ok(ToolAllowlist::AllowOnly {
-                    tools: BTreeSet::new(),
-                });
+                return Ok(Allowlist::none());
             }
             if !quoted && text.bytes().all(|byte| byte.is_ascii_digit()) {
                 return Err(ProfileError::InvalidField {
-                    field: "tool_allowlist",
-                    reason: format!("line {line_no}: numeric literal is not a valid tool list"),
+                    field,
+                    reason: format!("line {line_no}: numeric literal is not a valid list"),
                 });
             }
-            let items = split_csv_items(line_no, "tool_allowlist", &text, MAX_TOOL_ALLOWLIST_LEN)?;
-            let mut tools = BTreeSet::new();
-            for item in items {
-                tools.insert(ToolName::parse(item)?);
+            let raw_items = split_csv_items(line_no, field, &text, MAX)?;
+            let mut parsed = Vec::with_capacity(raw_items.len());
+            for item in raw_items {
+                parsed.push(parse_item(item)?);
             }
-            Ok(ToolAllowlist::AllowOnly { tools })
+            Allowlist::only_for(field, parsed)
         }
         YamlValue::List(items) => {
-            if items.len() > MAX_TOOL_ALLOWLIST_LEN {
+            if items.len() > MAX {
                 return Err(ProfileError::LimitReached {
-                    what: "tool_allowlist",
-                    limit: MAX_TOOL_ALLOWLIST_LEN,
+                    what: field,
+                    limit: MAX,
                 });
             }
-            let mut tools = BTreeSet::new();
+            let mut parsed = Vec::with_capacity(items.len());
             for item in items {
-                tools.insert(ToolName::parse(&item.text)?);
+                parsed.push(parse_item(&item.text)?);
             }
-            Ok(ToolAllowlist::AllowOnly { tools })
-        }
-    }
-}
-
-fn parse_spawn_targets(line_no: usize, value: YamlValue) -> Result<SpawnTargets, ProfileError> {
-    match value {
-        YamlValue::Null => Ok(SpawnTargets::None),
-        YamlValue::Scalar { text, quoted } => {
-            if !quoted && text == "false" {
-                return Ok(SpawnTargets::None);
-            }
-            if !quoted && text == "true" {
-                return Ok(SpawnTargets::Any);
-            }
-            if text == "*" {
-                return Ok(SpawnTargets::Any);
-            }
-            if text == "none" {
-                return Ok(SpawnTargets::None);
-            }
-            if !quoted && text.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(ProfileError::InvalidField {
-                    field: "allowed_spawn_targets",
-                    reason: format!("line {line_no}: numeric literal is not a valid spawn target"),
-                });
-            }
-            let items = split_csv_items(
-                line_no,
-                "allowed_spawn_targets",
-                &text,
-                MAX_SPAWN_TARGETS_LEN,
-            )?;
-            let mut targets = BTreeSet::new();
-            for item in items {
-                targets.insert(AgentProfileName::parse(item)?);
-            }
-            SpawnTargets::allow_only(targets)
-        }
-        YamlValue::List(items) => {
-            if items.len() > MAX_SPAWN_TARGETS_LEN {
-                return Err(ProfileError::LimitReached {
-                    what: "allowed_spawn_targets",
-                    limit: MAX_SPAWN_TARGETS_LEN,
-                });
-            }
-            let mut targets = BTreeSet::new();
-            for item in items {
-                targets.insert(AgentProfileName::parse(&item.text)?);
-            }
-            SpawnTargets::allow_only(targets)
-        }
-    }
-}
-
-fn parse_skill_allowlist(line_no: usize, value: YamlValue) -> Result<SkillAllowlist, ProfileError> {
-    match value {
-        // Explicit empty/null restriction fails closed to zero skills rather than widening access.
-        YamlValue::Null => Ok(SkillAllowlist::AllowOnly {
-            patterns: BTreeSet::new(),
-        }),
-        YamlValue::Scalar { text, quoted } => {
-            if !quoted && matches!(text.as_str(), "true" | "false") {
-                return Err(ProfileError::InvalidField {
-                    field: "skill_allowlist",
-                    reason: format!("line {line_no}: expected skill list, `*`, or `none`"),
-                });
-            }
-            if text == "*" {
-                return Ok(SkillAllowlist::InheritParent);
-            }
-            if text == "none" {
-                return Ok(SkillAllowlist::AllowOnly {
-                    patterns: BTreeSet::new(),
-                });
-            }
-            if !quoted && text.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(ProfileError::InvalidField {
-                    field: "skill_allowlist",
-                    reason: format!("line {line_no}: numeric literal is not a valid skill list"),
-                });
-            }
-            let items =
-                split_csv_items(line_no, "skill_allowlist", &text, MAX_SKILL_ALLOWLIST_LEN)?;
-            let mut patterns = BTreeSet::new();
-            for item in items {
-                patterns.insert(SkillSelector::parse(item)?);
-            }
-            Ok(SkillAllowlist::AllowOnly { patterns })
-        }
-        YamlValue::List(items) => {
-            if items.len() > MAX_SKILL_ALLOWLIST_LEN {
-                return Err(ProfileError::LimitReached {
-                    what: "skill_allowlist",
-                    limit: MAX_SKILL_ALLOWLIST_LEN,
-                });
-            }
-            let mut patterns = BTreeSet::new();
-            for item in items {
-                patterns.insert(SkillSelector::parse(&item.text)?);
-            }
-            Ok(SkillAllowlist::AllowOnly { patterns })
+            Allowlist::only_for(field, parsed)
         }
     }
 }
