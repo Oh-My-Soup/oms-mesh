@@ -845,6 +845,52 @@ fn spawn_policy_enforces_recursion_depth_target_restrictions_and_blocks_cycles()
 }
 
 #[test]
+fn targets_that_would_close_a_cycle_give_no_right_to_spawn() {
+    let root = ParentSpawnContext::root(5, false, delegate_only_caps(5), standard_tools());
+    let alpha = custom_profile(
+        "alpha",
+        false,
+        4,
+        SpawnTargets::All,
+        ToolAllowlist::All,
+        AgentProfileSource::User,
+    );
+    let alpha_ctx = attenuate_rights_for_profile(&root, &alpha)
+        .unwrap()
+        .to_child_context();
+    let beta_with_targets = |targets: &[&str]| {
+        custom_profile(
+            "beta",
+            false,
+            4,
+            SpawnTargets::only(targets.iter().map(|name| profile_name(name))).unwrap(),
+            ToolAllowlist::All,
+            AgentProfileSource::User,
+        )
+    };
+
+    // Itself and its ancestor are always refused, so nothing is left to spawn.
+    let stuck =
+        attenuate_rights_for_profile(&alpha_ctx, &beta_with_targets(&["alpha", "beta"])).unwrap();
+    assert!(is_within(&stuck, &alpha_ctx));
+    assert_eq!(stuck.allowed_spawn_targets, SpawnTargets::none());
+    assert_eq!(stuck.remaining_spawn_depth(), 0);
+    assert_eq!(stuck.capabilities, Vec::new());
+    assert!(!stuck.mesh_caps.contains(MeshCap::SPAWN_WORKER));
+
+    // Another target next to them still counts.
+    let useful =
+        attenuate_rights_for_profile(&alpha_ctx, &beta_with_targets(&["alpha", "beta", "gamma"]))
+            .unwrap();
+    assert!(is_within(&useful, &alpha_ctx));
+    assert_eq!(
+        useful.allowed_spawn_targets,
+        SpawnTargets::only([profile_name("gamma")]).unwrap()
+    );
+    assert!(useful.mesh_caps.contains(MeshCap::SPAWN_WORKER));
+}
+
+#[test]
 fn delegate_max_depth_decrements_every_spawn_hop_and_strips_when_exhausted() {
     let root_handle = ResourceHandleId::new("workspace-root").unwrap();
     let fs_read = CapabilitySpec::FsRead {

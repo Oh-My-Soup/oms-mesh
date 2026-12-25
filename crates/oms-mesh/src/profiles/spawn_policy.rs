@@ -17,8 +17,8 @@ use thiserror::Error;
 use crate::{
     caps::MeshCap,
     profiles::{
-        AgentProfile, AgentProfileName, Allowlist, MAX_SPAWN_DEPTH_CAP, SkillName, SpawnTargets,
-        ToolAllowlist, ToolName,
+        AgentProfile, AgentProfileName, Allowlist, BoundedSet, MAX_SPAWN_DEPTH_CAP, SkillName,
+        SpawnTargets, ToolAllowlist, ToolName,
     },
 };
 
@@ -289,9 +289,7 @@ pub fn attenuate_rights_for_profile(
     let candidate_targets = if budget_remaining == 0 {
         SpawnTargets::none()
     } else {
-        parent
-            .allowed_spawn_targets
-            .intersect(&profile.allowed_spawn_targets)
+        spawnable_targets(parent, profile)
     };
     let budget_allows_spawn = budget_remaining > 0 && !candidate_targets.is_empty();
 
@@ -362,6 +360,25 @@ pub fn attenuate_rights_for_profile(
         allowed_spawn_targets,
         ancestor_profiles,
     })
+}
+
+/// Targets that both `parent` and `profile` allow, without those that are always refused because
+/// they close a cycle. A list of only those must not look like a right to spawn.
+fn spawnable_targets(parent: &ParentSpawnContext, profile: &AgentProfile) -> SpawnTargets {
+    match parent
+        .allowed_spawn_targets
+        .intersect(&profile.allowed_spawn_targets)
+    {
+        Allowlist::All => Allowlist::All,
+        Allowlist::Only(names) => {
+            let spawnable = names
+                .iter()
+                .filter(|name| **name != profile.name && !parent.ancestor_profiles.contains(name))
+                .cloned()
+                .collect();
+            Allowlist::Only(BoundedSet::from_trusted_set(spawnable))
+        }
+    }
 }
 
 fn attenuate_tools(

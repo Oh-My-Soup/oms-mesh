@@ -7,7 +7,9 @@ use std::{
 };
 
 use oms_contracts::ModelRole;
-use oms_platform_fs_safe::{FsSafeError, SafeDir};
+use oms_platform_fs_safe::{
+    FsSafeError, SafeDir, is_reserved_metadata_component, validate_relative_path,
+};
 
 use crate::profiles::{
     AgentProfile, AgentProfileName, AgentProfileSource, Allowlist, BoundedSet,
@@ -171,67 +173,79 @@ pub fn render_profile_markdown(profile: &AgentProfile) -> String {
     out
 }
 
-/// Export all bundled profiles as `<name>.md` files into `target_dir` using `options`.
+/// Export all bundled profiles as `<name>.md` files into the directory `rel_subdir` of `root_dir`.
 ///
-/// Uses [`SafeDir`] confined atomic writes (`write_file_atomic`) and refuses symlinks at both
-/// `target_dir` and any destination file.
+/// The operator chooses `root_dir`: a project with [`crate::profiles::PROJECT_AGENTS_REL_DIR`], a
+/// user agent directory with [`crate::profiles::USER_AGENTS_REL_DIR`], or any directory with `""`
+/// to write directly into it. It is created if it is missing, and may be reached through links.
+///
+/// What is below `root_dir` can come from an untrusted repository. Links there are refused, both
+/// in `rel_subdir` and at the files, so nothing is written outside `root_dir`.
 pub fn unpack_bundled_profiles(
-    target_dir: &Path,
+    root_dir: &Path,
+    rel_subdir: &str,
     options: UnpackOptions,
 ) -> Result<UnpackReport, ProfileError> {
-    ensure_safe_target_dir(target_dir)?;
-    let safe_dir =
-        SafeDir::open(target_dir).map_err(|error| map_fs_error(target_dir, target_dir, error))?;
+    let components = if rel_subdir.is_empty() {
+        Vec::new()
+    } else {
+        validate_relative_path(rel_subdir)?
+    };
+    fs::create_dir_all(root_dir)?;
+    let root = oms_platform_user::canonicalize(root_dir)?;
+
+    // `SafeDir` does not write to paths with a reserved name such as `.oms`, so that directory is
+    // opened itself. Its parent is canonical, so only its own name could be a link.
+    let (base_dir, rel_dir) = match components.split_first() {
+        Some((name, rest)) if is_reserved_metadata_component(name) => {
+            let base_dir = root.join(name);
+            create_dir_if_missing(&base_dir)?;
+            (base_dir, rest.join("/"))
+        }
+        _ => (root, components.join("/")),
+    };
+    let base =
+        SafeDir::open(&base_dir).map_err(|error| map_fs_error(&base_dir, &base_dir, error))?;
+
     let profiles = bundled_profiles();
     let mut written = Vec::with_capacity(profiles.len());
     let mut skipped = Vec::new();
 
     for profile in &profiles {
         let file_name = profile.name.file_name();
+        let rel_file = if rel_dir.is_empty() {
+            file_name
+        } else {
+            format!("{rel_dir}/{file_name}")
+        };
         let markdown = render_profile_markdown(profile);
-        match safe_dir.write_file_atomic(&file_name, markdown.as_bytes(), false, options.overwrite)
-        {
+        match base.write_file_atomic(&rel_file, markdown.as_bytes(), true, options.overwrite) {
             Ok(()) => written.push(profile.name.clone()),
             Err(FsSafeError::AlreadyExists { .. }) if !options.overwrite => {
                 skipped.push(profile.name.clone());
             }
             Err(error) => {
-                let target_file = target_dir.join(&file_name);
-                return Err(map_fs_error(target_dir, &target_file, error));
+                return Err(map_fs_error(&base_dir, &base_dir.join(&rel_file), error));
             }
         }
     }
 
+    let mut target_dir = root_dir.to_path_buf();
+    target_dir.extend(&components);
     Ok(UnpackReport {
-        target_dir: target_dir.to_path_buf(),
+        target_dir,
         total: profiles.len(),
         written,
         skipped,
     })
 }
 
-fn ensure_safe_target_dir(target_dir: &Path) -> Result<(), ProfileError> {
-    match fs::symlink_metadata(target_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(ProfileError::UnsafePath {
-                    path: target_dir.to_path_buf(),
-                    reason: "target directory must not be a symlink".to_owned(),
-                });
-            }
-            if !meta.file_type().is_dir() {
-                return Err(ProfileError::UnsafePath {
-                    path: target_dir.to_path_buf(),
-                    reason: "target path exists and is not a directory".to_owned(),
-                });
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(target_dir)?;
-            Ok(())
-        }
-        Err(error) => Err(ProfileError::Io(error)),
+/// Creates `dir` unless its name is taken. A link there is not followed, so the caller still has to
+/// check what it opens.
+fn create_dir_if_missing(dir: &Path) -> io::Result<()> {
+    match fs::create_dir(dir) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        created => created,
     }
 }
 
