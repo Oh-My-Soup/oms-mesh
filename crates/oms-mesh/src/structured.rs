@@ -124,6 +124,40 @@ pub(crate) fn sanitize_and_redact_label(label: &Label) -> Label {
         .unwrap_or_else(|_| Label::shortened(&redacted))
 }
 
+/// Iteratively sanitize control/bidi characters and redact secrets across every string value and
+/// object key inside a JSON [`serde_json::Value`] (`CS-54`, `CS-55`, `R19`).
+pub(crate) fn sanitize_and_redact_json_value(
+    value: &mut serde_json::Value,
+    max_string_bytes: usize,
+) {
+    let mut stack = vec![value];
+    while let Some(current) = stack.pop() {
+        match current {
+            serde_json::Value::String(text) => {
+                *text = sanitize_and_redact(text, max_string_bytes);
+            }
+            serde_json::Value::Array(items) => {
+                for item in items.iter_mut() {
+                    stack.push(item);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                let entries: Vec<(String, serde_json::Value)> =
+                    std::mem::take(map).into_iter().collect();
+                for (key, val) in entries {
+                    let clean_key = sanitize_and_redact(&key, max_string_bytes);
+                    map.insert(clean_key, val);
+                }
+                for val in map.values_mut() {
+                    stack.push(val);
+                }
+            }
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            }
+        }
+    }
+}
+
 /// Redact common bearer/API key token formats from arbitrary text destined for snapshots or logs.
 fn redact_common_secrets(text: &str) -> String {
     const SECRET_PREFIXES: &[&str] = &[

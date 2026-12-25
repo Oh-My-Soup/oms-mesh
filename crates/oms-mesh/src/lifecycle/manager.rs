@@ -792,6 +792,7 @@ impl SubagentLifecycleManager {
             candidate.state = SubagentLifecycleState::Completed;
             candidate.updated_at_ms = now_ms;
             candidate.final_output = final_output;
+            candidate.sanitize_metadata();
             persist_manifest(self.store.as_ref(), &candidate)?;
             entry.manifest = candidate.clone();
             entry.idle_since_ms = None;

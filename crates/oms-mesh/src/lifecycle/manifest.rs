@@ -23,7 +23,7 @@ use crate::{
     profiles::AgentProfileName,
     structured::{
         BudgetSnapshot, MAX_STEP_TEXT_BYTES, OutputSchemaSpec, StepProgress, StructuredError,
-        sanitize_and_redact, sanitize_and_redact_label,
+        sanitize_and_redact, sanitize_and_redact_json_value, sanitize_and_redact_label,
     },
     text::Label,
 };
@@ -147,8 +147,8 @@ impl SubagentManifest {
         Ok(())
     }
 
-    /// Sanitize and redact persisted metadata, step prompts, and transcript tail entries in place
-    /// (`CS-54`, `CS-55`, `R19`).
+    /// Sanitize and redact persisted metadata, step prompts, transcript tail entries, and
+    /// structured final output in place (`CS-54`, `CS-55`, `R19`).
     pub(super) fn sanitize_metadata(&mut self) {
         self.task_summary = sanitize_and_redact_label(&self.task_summary);
         self.model = self.model.as_ref().map(sanitize_and_redact_label);
@@ -160,6 +160,9 @@ impl SubagentManifest {
         for record in &mut self.transcript_tail {
             record.role = sanitize_and_redact(&record.role, MAX_TRANSCRIPT_ROLE_BYTES);
             record.content = sanitize_and_redact(&record.content, MAX_TRANSCRIPT_RECORD_BYTES);
+        }
+        if let Some(output) = &mut self.final_output {
+            sanitize_and_redact_json_value(output, MAX_MANIFEST_BYTES);
         }
     }
 

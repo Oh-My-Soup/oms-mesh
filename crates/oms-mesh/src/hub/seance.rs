@@ -21,7 +21,7 @@ use crate::{
     hub::{HubError, TranscriptEntry, TranscriptRole, strip_command_prefix},
     lifecycle::{SubagentLifecycleManager, SubagentLifecycleState, SubagentManifest},
     runtime::lock,
-    structured::{sanitize_and_redact, sanitize_and_redact_label},
+    structured::{sanitize_and_redact, sanitize_and_redact_json_value, sanitize_and_redact_label},
     text::Label,
 };
 
@@ -354,6 +354,10 @@ impl SeanceManager {
             .or_else(|| manifest.model.clone())
             .as_ref()
             .map(sanitize_and_redact_label);
+        let source_final_output = manifest.final_output.clone().map(|mut value| {
+            sanitize_and_redact_json_value(&mut value, MAX_SEANCE_TEXT_BYTES);
+            value
+        });
         let session = SeanceSession {
             seance_id: seance_id.clone(),
             source_agent_id: manifest.agent_id.clone(),
@@ -362,7 +366,7 @@ impl SeanceManager {
             model: effective_model,
             read_only: true,
             opened_at_ms: now_ms,
-            source_final_output: manifest.final_output.clone(),
+            source_final_output,
             source_transcript,
             exchanges: Vec::new(),
             closed: false,

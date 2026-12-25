@@ -1,3 +1,6 @@
+//! Behavior-named unit tests for [`SubagentLifecycleManager`] state transitions, cold revival,
+//! revision overflow guards, and manifest redaction.
+
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -216,4 +219,137 @@ async fn managed_entry_revision_overflow_fails_closed_across_all_mutations() {
         SubagentLifecycleState::ParkedIdle
     );
     assert_eq!(entry_revision(&manager, &agent), u64::MAX);
+}
+
+#[test]
+fn complete_sanitizes_and_redacts_final_output_on_disk_and_in_seance() {
+    use crate::hub::SeanceManager;
+
+    let clock = Arc::new(FixedClock::new(2_000_000));
+    let dir = TempDir::new().unwrap();
+    let manager = SubagentLifecycleManager::new(
+        LifecycleConfig {
+            manifest_dir: Some(dir.path().join("manifests")),
+            ..LifecycleConfig::default()
+        },
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    )
+    .unwrap();
+    let store = manager.manifest_store().unwrap();
+
+    let agent: MemberId = "secret-worker".parse().unwrap();
+    manager
+        .register_running(register_request("secret-worker"))
+        .unwrap();
+
+    let dirty_output = json!({
+        "key": "sk-1234567890abcdef",
+        "auth": "Bearer secret_tok_987",
+        "invite": "omsmesh-invite1-abcdef0123456789",
+        "note": "\x1b[31m\u{202E}hi",
+        "nested": [
+            {
+                "\x1b[32mBearer key_hdr_secret": "ghp_abcdef1234567890",
+                "count": 42,
+                "ok": true
+            }
+        ]
+    });
+
+    let completed = manager
+        .complete(&agent, Some(dirty_output.clone()))
+        .unwrap();
+
+    let assert_redacted = |label: &str, value: &Value| {
+        let serialized = serde_json::to_string(value).unwrap();
+        for forbidden in [
+            "sk-1234567890abcdef",
+            "secret_tok_987",
+            "abcdef0123456789",
+            "ghp_abcdef1234567890",
+            "key_hdr_secret",
+            "\x1b",
+            "\u{001b}",
+            "\u{202E}",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "{label} leaked forbidden sequence `{forbidden}`: {serialized}"
+            );
+        }
+        assert!(
+            serialized.contains("sk-<redacted>")
+                && serialized.contains("Bearer <redacted>")
+                && serialized.contains("omsmesh-invite1-<redacted>")
+                && serialized.contains("ghp_<redacted>")
+                && serialized.contains("\"hi\""),
+            "{label} missing expected redacted content: {serialized}"
+        );
+    };
+
+    assert_redacted(
+        "returned manifest",
+        completed.final_output.as_ref().unwrap(),
+    );
+    assert_redacted(
+        "in-memory manifest",
+        manager.get(&agent).unwrap().final_output.as_ref().unwrap(),
+    );
+    assert_redacted(
+        "loaded manifest",
+        store
+            .load(&agent)
+            .unwrap()
+            .unwrap()
+            .final_output
+            .as_ref()
+            .unwrap(),
+    );
+
+    // Inspect raw `.manifest.json` bytes on disk directly to guarantee plaintext secrets and
+    // escape sequences were never persisted.
+    let manifest_files: Vec<_> = std::fs::read_dir(store.root_dir())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".manifest.json")
+        })
+        .collect();
+    assert_eq!(manifest_files.len(), 1);
+    let raw_disk = std::fs::read_to_string(manifest_files.first().unwrap().path()).unwrap();
+    for forbidden in [
+        "sk-1234567890abcdef",
+        "secret_tok_987",
+        "abcdef0123456789",
+        "ghp_abcdef1234567890",
+        "key_hdr_secret",
+        "\\u001b",
+        "\x1b",
+        "\u{202E}",
+    ] {
+        assert!(
+            !raw_disk.contains(forbidden),
+            "on-disk manifest leaked `{forbidden}`: {raw_disk}"
+        );
+    }
+
+    // Both lifecycle-backed seance and direct `open_from_manifest` on an unsanitized manifest
+    // must expose only sanitized/redacted `source_final_output`.
+    let seance = SeanceManager::new(clock);
+    let from_lifecycle = seance.open_from_lifecycle(&manager, &agent, None).unwrap();
+    assert_redacted(
+        "seance open_from_lifecycle",
+        from_lifecycle.source_final_output.as_ref().unwrap(),
+    );
+
+    let mut raw_manifest = completed;
+    raw_manifest.final_output = Some(dirty_output);
+    let from_direct = seance.open_from_manifest(&raw_manifest, None).unwrap();
+    assert_redacted(
+        "seance open_from_manifest",
+        from_direct.source_final_output.as_ref().unwrap(),
+    );
 }
