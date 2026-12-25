@@ -16,11 +16,11 @@ use tokio::sync::broadcast;
 
 use crate::{
     address::MemberId,
-    hub::{HubError, TranscriptEntry, TranscriptRole, TranscriptSnapshot},
+    hub::{HubError, TranscriptEntry, TranscriptRole, TranscriptSnapshot, strip_command_prefix},
     lifecycle::{SubagentLifecycleManager, SubagentLifecycleState, SubagentManifest},
     profiles::AgentProfileName,
     runtime::lock,
-    structured::sanitize_and_redact,
+    structured::{sanitize_and_redact, sanitize_and_redact_label},
     text::Label,
 };
 
@@ -91,10 +91,10 @@ impl HubAgentSummary {
             agent_id: manifest.agent_id.clone(),
             parent_id: manifest.parent_id.clone(),
             profile: manifest.profile.clone(),
-            model: manifest.model.clone(),
+            model: manifest.model.as_ref().map(sanitize_and_redact_label),
             state: manifest.state,
             read_only: manifest.read_only,
-            task_summary: manifest.task_summary.clone(),
+            task_summary: sanitize_and_redact_label(&manifest.task_summary),
             updated_at_ms: manifest.updated_at_ms,
             revival_count: manifest.revival_count,
             transcript_len: manifest.transcript_tail.len(),
@@ -157,12 +157,7 @@ pub enum HubCommand {
 impl HubCommand {
     /// Parse a `/hub` command line (with or without leading `/hub`).
     pub fn parse(input: &str) -> Result<Self, HubError> {
-        let trimmed = input.trim();
-        let rest = trimmed
-            .strip_prefix("/hub")
-            .or_else(|| trimmed.strip_prefix("hub"))
-            .unwrap_or(trimmed)
-            .trim();
+        let rest = strip_command_prefix(input, "hub")?;
         if rest.is_empty() {
             return Ok(Self::List {
                 filter: HubFilter::ActiveAndParked,
@@ -392,7 +387,9 @@ impl AgentHubView {
     }
 
     /// Register or update a subagent summary row in the hub.
-    pub fn upsert_agent(&self, summary: HubAgentSummary) -> Result<(), HubError> {
+    pub fn upsert_agent(&self, mut summary: HubAgentSummary) -> Result<(), HubError> {
+        summary.task_summary = sanitize_and_redact_label(&summary.task_summary);
+        summary.model = summary.model.as_ref().map(sanitize_and_redact_label);
         let key = normalized_key(&summary.agent_id);
         let (state_change, emitted_summary) = {
             let mut guard = lock(&self.state);

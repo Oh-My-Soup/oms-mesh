@@ -17,9 +17,11 @@ use oms_sdk::Clock;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    hub::{HubError, MAX_TRANSCRIPT_ENTRY_BYTES, TranscriptEntry, TranscriptRole},
+    hub::{
+        HubError, MAX_TRANSCRIPT_ENTRY_BYTES, TranscriptEntry, TranscriptRole, strip_command_prefix,
+    },
     runtime::lock,
-    structured::sanitize_and_redact,
+    structured::{sanitize_and_redact, sanitize_and_redact_label},
     text::{Body, Label},
 };
 
@@ -163,12 +165,7 @@ pub enum TangentCommand {
 impl TangentCommand {
     /// Parse a `/tan` command line (with or without leading `/tan`).
     pub fn parse(input: &str) -> Result<Self, HubError> {
-        let trimmed = input.trim();
-        let rest = trimmed
-            .strip_prefix("/tan")
-            .or_else(|| trimmed.strip_prefix("tan"))
-            .unwrap_or(trimmed)
-            .trim();
+        let rest = strip_command_prefix(input, "tan")?;
         if rest.is_empty() || rest.eq_ignore_ascii_case("list") {
             return Ok(Self::List);
         }
@@ -332,10 +329,11 @@ impl TangentManager {
             });
             next_seq = 2;
         }
-        let topic = if req.topic.is_empty() {
+        let sanitized_topic = sanitize_and_redact_label(&req.topic);
+        let topic = if sanitized_topic.is_empty() {
             Label::shortened(&format!("tangent {seq}"))
         } else {
-            req.topic
+            sanitized_topic
         };
         let stored = StoredTangent {
             id: id.clone(),
@@ -496,6 +494,12 @@ impl TangentManager {
                 what: "tangent",
                 name: id.to_string(),
             })?;
+        if stored.status != TangentStatus::Active {
+            return Err(HubError::Closed {
+                what: "tangent",
+                name: id.to_string(),
+            });
+        }
         stored.status = TangentStatus::Abandoned;
         stored.updated_at_ms = now_ms;
         if guard.focused.as_ref() == Some(id) {

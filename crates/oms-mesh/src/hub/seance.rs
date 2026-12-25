@@ -5,7 +5,7 @@
 //! transcript, or final output.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fmt,
     str::FromStr,
     sync::{Arc, Mutex},
@@ -18,15 +18,17 @@ use serde_json::Value;
 
 use crate::{
     address::MemberId,
-    hub::{HubError, TranscriptEntry, TranscriptRole},
+    hub::{HubError, TranscriptEntry, TranscriptRole, strip_command_prefix},
     lifecycle::{SubagentLifecycleManager, SubagentLifecycleState, SubagentManifest},
     runtime::lock,
-    structured::sanitize_and_redact,
+    structured::{sanitize_and_redact, sanitize_and_redact_label},
     text::Label,
 };
 
 /// Maximum concurrent open `/seance` sessions managed at once (`CS-37`).
 pub const MAX_ACTIVE_SEANCES: usize = 64;
+/// Maximum closed `/seance` sessions retained for read-only lookup before evicting oldest (`CS-37`).
+pub const MAX_CLOSED_SEANCES: usize = 64;
 /// Maximum follow-up Q&A exchanges recorded per `/seance` session (`CS-37`).
 pub const MAX_SEANCE_EXCHANGES: usize = 64;
 /// Maximum UTF-8 bytes retained per question or answer (`CS-37`).
@@ -134,12 +136,7 @@ pub enum SeanceCommand {
 impl SeanceCommand {
     /// Parse a `/seance` command line (with or without leading `/seance`).
     pub fn parse(input: &str) -> Result<Self, HubError> {
-        let trimmed = input.trim();
-        let rest = trimmed
-            .strip_prefix("/seance")
-            .or_else(|| trimmed.strip_prefix("seance"))
-            .unwrap_or(trimmed)
-            .trim();
+        let rest = strip_command_prefix(input, "seance")?;
         if rest.is_empty() || rest.eq_ignore_ascii_case("list") {
             return Ok(Self::List);
         }
@@ -203,11 +200,10 @@ fn parse_open(args: &str) -> Result<SeanceCommand, HubError> {
                     "`--model` requires a model selector",
                 ));
             };
-            model = Some(
-                model_val
-                    .parse::<Label>()
-                    .map_err(|error| HubError::invalid("model", error.to_string()))?,
-            );
+            let parsed_model = model_val
+                .parse::<Label>()
+                .map_err(|error| HubError::invalid("model", error.to_string()))?;
+            model = Some(sanitize_and_redact_label(&parsed_model));
         } else {
             question_words.push(tok);
         }
@@ -231,6 +227,7 @@ struct SeanceState {
     next_seq: u64,
     next_branch: BranchId,
     sessions: BTreeMap<SeanceId, SeanceSession>,
+    closed_order: VecDeque<SeanceId>,
 }
 
 /// Manages read-only `/seance` follow-up inspection sessions for completed subagents.
@@ -258,6 +255,7 @@ impl SeanceManager {
                 next_seq: 1,
                 next_branch: BranchId::new(1_000),
                 sessions: BTreeMap::new(),
+                closed_order: VecDeque::new(),
             })),
         }
     }
@@ -328,6 +326,13 @@ impl SeanceManager {
                 limit: MAX_ACTIVE_SEANCES,
             });
         }
+        let max_total = MAX_ACTIVE_SEANCES.saturating_add(MAX_CLOSED_SEANCES);
+        while guard.sessions.len() >= max_total {
+            let Some(evict_id) = guard.closed_order.pop_front() else {
+                break;
+            };
+            guard.sessions.remove(&evict_id);
+        }
         let seq = guard.next_seq;
         guard.next_seq = guard
             .next_seq
@@ -345,12 +350,16 @@ impl SeanceManager {
         guard.next_branch = branch_id;
 
         let seance_id = SeanceId(format!("seance-{seq}"));
+        let effective_model = model_override
+            .or_else(|| manifest.model.clone())
+            .as_ref()
+            .map(sanitize_and_redact_label);
         let session = SeanceSession {
             seance_id: seance_id.clone(),
             source_agent_id: manifest.agent_id.clone(),
             source_session_id: manifest.root_session_id,
             inspection_branch_id: branch_id,
-            model: model_override.or_else(|| manifest.model.clone()),
+            model: effective_model,
             read_only: true,
             opened_at_ms: now_ms,
             source_final_output: manifest.final_output.clone(),
@@ -409,18 +418,32 @@ impl SeanceManager {
         Ok(exchange)
     }
 
-    /// Close an open [`SeanceSession`], keeping its recorded exchanges readable.
+    /// Close an open [`SeanceSession`], keeping up to [`MAX_CLOSED_SEANCES`] recently closed
+    /// sessions readable and evicting the oldest closed session when over capacity (`CS-37`).
     pub fn close(&self, seance_id: &SeanceId) -> Result<SeanceSession, HubError> {
         let mut guard = lock(&self.state);
-        let session = guard
-            .sessions
-            .get_mut(seance_id)
-            .ok_or_else(|| HubError::NotFound {
-                what: "seance session",
-                name: seance_id.to_string(),
-            })?;
-        session.closed = true;
-        Ok(session.clone())
+        let (was_closed, snapshot) = {
+            let session = guard
+                .sessions
+                .get_mut(seance_id)
+                .ok_or_else(|| HubError::NotFound {
+                    what: "seance session",
+                    name: seance_id.to_string(),
+                })?;
+            let was_closed = session.closed;
+            session.closed = true;
+            (was_closed, session.clone())
+        };
+        if !was_closed {
+            guard.closed_order.push_back(seance_id.clone());
+            while guard.closed_order.len() > MAX_CLOSED_SEANCES {
+                let Some(evict_id) = guard.closed_order.pop_front() else {
+                    break;
+                };
+                guard.sessions.remove(&evict_id);
+            }
+        }
+        Ok(snapshot)
     }
 
     /// Look up one [`SeanceSession`] by [`SeanceId`].

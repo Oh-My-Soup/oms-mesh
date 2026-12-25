@@ -2,25 +2,32 @@
 //! restarts, parent model/mode change isolation), `/hub` focus registry, `/seance`, and `/tan`.
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
+use async_trait::async_trait;
 use oms_contracts::{BranchId, RelativeResourcePath, SessionId, TurnId};
 use oms_mesh::{
     address::MemberId,
     hub::{
-        AgentHubView, HubCommand, HubError, HubEvent, HubFilter, SeanceCommand, SeanceManager,
-        TangentCommand, TangentManager, TangentOpenRequest, TangentStatus, TranscriptRole,
+        AgentHubView, HubCommand, HubError, HubEvent, HubFilter, MAX_CLOSED_SEANCES,
+        MAX_SEANCE_EXCHANGES, SeanceCommand, SeanceManager, TangentCommand, TangentManager,
+        TangentOpenRequest, TangentStatus, TranscriptRole,
     },
     lifecycle::{
-        LifecycleConfig, LifecycleError, ManifestColdReviver, ParentSessionChange,
-        RegisterSubagentRequest, SubagentLifecycleManager, SubagentLifecycleState,
-        SubagentManifestStore,
+        ColdReviver, LifecycleConfig, LifecycleError, MAX_PERSISTED_MANIFESTS, ManifestColdReviver,
+        ParentSessionChange, RegisterSubagentRequest, RevivedSessionContext,
+        SubagentLifecycleManager, SubagentLifecycleState, SubagentManifest, SubagentManifestStore,
     },
     profiles::AgentProfileName,
+    structured::StepProgress,
 };
 use oms_sdk::{Clock, FixedClock};
 use serde_json::json;
 use tempfile::TempDir;
+use tokio::sync::Notify;
 
 #[cfg(test)]
 fn register_req(name: &str, model: &str) -> RegisterSubagentRequest {
@@ -592,6 +599,36 @@ fn seance_rejects_running_or_tombstoned_subagents_and_enforces_exchange_bounds()
             ..
         })
     ));
+
+    // Verify MAX_SEANCE_EXCHANGES bound fail-closed on an open seance for a completed agent.
+    let done_id: MemberId = "done-bounded".parse().unwrap();
+    manager
+        .register_running(register_req("done-bounded", "smol"))
+        .unwrap();
+    manager.complete(&done_id, None).unwrap();
+    let session = seances
+        .open_from_lifecycle(&manager, &done_id, None)
+        .unwrap();
+    for idx in 1..=MAX_SEANCE_EXCHANGES {
+        let exchange = seances
+            .record_exchange(&session.seance_id, &format!("question {idx}"), "answer")
+            .unwrap();
+        assert_eq!(usize::try_from(exchange.index).unwrap(), idx);
+    }
+    assert!(matches!(
+        seances.record_exchange(&session.seance_id, "overflow question", "overflow"),
+        Err(HubError::LimitReached {
+            limit: MAX_SEANCE_EXCHANGES,
+            ..
+        })
+    ));
+    assert!(matches!(
+        seances.record_exchange(&session.seance_id, "   ", "answer"),
+        Err(HubError::Invalid {
+            field: "question",
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -700,5 +737,534 @@ fn slash_command_parsers_handle_seance_and_tangent_commands_fail_closed() {
     assert!(matches!(
         TangentCommand::parse("/tan explore this side question").unwrap(),
         TangentCommand::Open { .. }
+    ));
+
+    // Word/EOF boundary enforcement: do not corrupt prefixes or accept glued slash commands.
+    assert_eq!(
+        TangentCommand::parse("tank design").unwrap(),
+        TangentCommand::Open {
+            prompt: "tank design".parse().unwrap(),
+        }
+    );
+    assert_eq!(
+        SeanceCommand::parse("seance-agent").unwrap(),
+        SeanceCommand::Open {
+            agent_id: "seance-agent".parse().unwrap(),
+            model: None,
+            initial_question: None,
+        }
+    );
+    assert!(HubCommand::parse("/hublist").is_err());
+    assert!(TangentCommand::parse("/tangent foo").is_err());
+    assert!(SeanceCommand::parse("/seance-agent").is_err());
+}
+
+struct BlockingReviver {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl ColdReviver for BlockingReviver {
+    async fn revive(
+        &self,
+        manifest: &SubagentManifest,
+    ) -> Result<RevivedSessionContext, LifecycleError> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(RevivedSessionContext {
+            model: manifest.model.clone(),
+            restored_transcript_entries: manifest.transcript_tail.len(),
+            note: "revived after barrier".to_owned(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_revive_rejects_concurrent_kill_complete_and_duplicate_revive_without_resurrecting()
+ {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(FixedClock::new(1_000));
+    let manager = SubagentLifecycleManager::new(
+        LifecycleConfig {
+            manifest_dir: Some(dir.path().join("manifests")),
+            ..LifecycleConfig::default()
+        },
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    )
+    .unwrap();
+
+    let agent_a: MemberId = "race-kill".parse().unwrap();
+    manager
+        .register_running(register_req("race-kill", "smol"))
+        .unwrap();
+    manager.park_idle(&agent_a).unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let reviver = Arc::new(BlockingReviver {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        calls: Arc::clone(&calls),
+    });
+
+    let revive_task = tokio::spawn({
+        let mgr = manager.clone();
+        let id = agent_a.clone();
+        let rev = Arc::clone(&reviver);
+        async move { mgr.revive(&id, rev.as_ref()).await }
+    });
+
+    entered.notified().await;
+
+    // Duplicate concurrent revive fails closed without re-invoking the reviver.
+    assert!(matches!(
+        manager.revive(&agent_a, &ManifestColdReviver).await,
+        Err(LifecycleError::ReviveFailed { .. })
+    ));
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+
+    // Concurrent kill writes tombstone to memory and disk while revive awaits.
+    let killed = manager
+        .kill(&agent_a, &"operator abort".parse().unwrap())
+        .unwrap();
+    assert!(killed.tombstoned);
+
+    release.notify_waiters();
+    assert!(matches!(
+        revive_task.await.unwrap(),
+        Err(LifecycleError::Tombstoned(_))
+    ));
+
+    // Tombstone remains intact in both memory and persisted manifest store.
+    let live = manager.get(&agent_a).unwrap();
+    assert_eq!(live.state, SubagentLifecycleState::Killed);
+    assert!(live.tombstoned);
+    let persisted = manager
+        .manifest_store()
+        .unwrap()
+        .load(&agent_a)
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.state, SubagentLifecycleState::Killed);
+    assert!(persisted.tombstoned);
+
+    // Concurrent complete during revive also fails closed with InvalidTransition.
+    let agent_b: MemberId = "race-complete".parse().unwrap();
+    manager
+        .register_running(register_req("race-complete", "smol"))
+        .unwrap();
+    manager.park_idle(&agent_b).unwrap();
+
+    let entered_b = Arc::new(Notify::new());
+    let release_b = Arc::new(Notify::new());
+    let reviver_b = Arc::new(BlockingReviver {
+        entered: Arc::clone(&entered_b),
+        release: Arc::clone(&release_b),
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let complete_race_task = tokio::spawn({
+        let mgr = manager.clone();
+        let id = agent_b.clone();
+        let rev = Arc::clone(&reviver_b);
+        async move { mgr.revive(&id, rev.as_ref()).await }
+    });
+    entered_b.notified().await;
+    manager
+        .complete(&agent_b, Some(json!({ "ok": true })))
+        .unwrap();
+    release_b.notify_waiters();
+    assert!(matches!(
+        complete_race_task.await.unwrap(),
+        Err(LifecycleError::InvalidTransition {
+            from: SubagentLifecycleState::Completed,
+            to: SubagentLifecycleState::Revived,
+            ..
+        })
+    ));
+    assert_eq!(
+        manager.get(&agent_b).unwrap().state,
+        SubagentLifecycleState::Completed
+    );
+}
+
+#[test]
+fn lifecycle_register_running_blocks_persisted_tombstone_and_terminal_states_reject_mutations() {
+    let dir = TempDir::new().unwrap();
+    let config = LifecycleConfig {
+        manifest_dir: Some(dir.path().join("manifests")),
+        ..LifecycleConfig::default()
+    };
+    let clock = Arc::new(FixedClock::new(5_000));
+    let first = SubagentLifecycleManager::new(config.clone(), Arc::clone(&clock) as Arc<dyn Clock>)
+        .unwrap();
+
+    let killed_id: MemberId = "tomb-agent".parse().unwrap();
+    let done_id: MemberId = "done-agent".parse().unwrap();
+    let parked_id: MemberId = "parked-agent".parse().unwrap();
+    first
+        .register_running(register_req("tomb-agent", "smol"))
+        .unwrap();
+    first
+        .register_running(register_req("done-agent", "smol"))
+        .unwrap();
+    first
+        .register_running(register_req("parked-agent", "smol"))
+        .unwrap();
+
+    // Invalid step_progress fails closed without diverging memory or disk.
+    let invalid_progress = StepProgress {
+        prompts: vec!["only one".to_owned()],
+        completed_steps: 2,
+    };
+    assert!(matches!(
+        first.update_progress(&done_id, Some(invalid_progress), None),
+        Err(LifecycleError::Invalid { .. })
+    ));
+    assert!(first.get(&done_id).unwrap().step_progress.is_none());
+
+    first.kill(&killed_id, &"stopped".parse().unwrap()).unwrap();
+    first.complete(&done_id, Some(json!({ "ok": 1 }))).unwrap();
+    first.park_idle(&parked_id).unwrap();
+
+    // Post-terminal and parked mutations must fail closed.
+    assert!(matches!(
+        first.record_activity(&killed_id),
+        Err(LifecycleError::Tombstoned(_))
+    ));
+    assert!(matches!(
+        first.append_transcript(&killed_id, "user", "late"),
+        Err(LifecycleError::Tombstoned(_))
+    ));
+    assert!(matches!(
+        first.update_progress(&killed_id, None, None),
+        Err(LifecycleError::Tombstoned(_))
+    ));
+
+    for immutable in [&done_id, &parked_id] {
+        assert!(matches!(
+            first.record_activity(immutable),
+            Err(LifecycleError::InvalidTransition { .. })
+        ));
+        assert!(matches!(
+            first.append_transcript(immutable, "user", "late"),
+            Err(LifecycleError::InvalidTransition { .. })
+        ));
+        assert!(matches!(
+            first.update_progress(immutable, None, None),
+            Err(LifecycleError::InvalidTransition { .. })
+        ));
+    }
+
+    // After restart (even without load_persisted), registering the same agent_id must not
+    // overwrite a persisted kill tombstone or existing manifest.
+    let restarted =
+        SubagentLifecycleManager::new(config, Arc::clone(&clock) as Arc<dyn Clock>).unwrap();
+    assert!(matches!(
+        restarted.register_running(register_req("tomb-agent", "smol")),
+        Err(LifecycleError::Tombstoned(_))
+    ));
+    assert!(matches!(
+        restarted.register_running(register_req("done-agent", "smol")),
+        Err(LifecycleError::AlreadyExists(_))
+    ));
+    let persisted_tomb = restarted.get(&killed_id).unwrap();
+    assert_eq!(persisted_tomb.state, SubagentLifecycleState::Killed);
+    assert!(persisted_tomb.tombstoned);
+}
+
+#[test]
+fn lifecycle_hub_seance_and_tangent_redact_secrets_in_label_metadata_fields() {
+    let dir = TempDir::new().unwrap();
+    let manifest_dir = dir.path().join("manifests");
+    let clock = Arc::new(FixedClock::new(10_000));
+    let manager = SubagentLifecycleManager::new(
+        LifecycleConfig {
+            manifest_dir: Some(manifest_dir.clone()),
+            ..LifecycleConfig::default()
+        },
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    )
+    .unwrap();
+
+    let id: MemberId = "meta-redact".parse().unwrap();
+    let mut req = register_req("meta-redact", "openai/sk-secretkey123456");
+    req.task_summary = "check Bearer  my_secret_99 for task-12345678"
+        .parse()
+        .unwrap();
+    let registered = manager.register_running(req).unwrap();
+    assert!(!registered.task_summary.as_str().contains("my_secret_99"));
+    assert!(registered.task_summary.as_str().contains("task-12345678"));
+    assert!(
+        !registered
+            .model
+            .as_ref()
+            .unwrap()
+            .as_str()
+            .contains("secretkey123456")
+    );
+
+    // Persisted JSON on disk must not contain the raw secrets.
+    for entry in std::fs::read_dir(&manifest_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert!(!raw.contains("my_secret_99"), "{raw}");
+            assert!(!raw.contains("secretkey123456"), "{raw}");
+            assert!(raw.contains("task-12345678"), "{raw}");
+        }
+    }
+
+    // /hub, /seance, and /tan all redact Label metadata fields.
+    let hub = AgentHubView::new(Arc::clone(&clock) as Arc<dyn Clock>);
+    hub.sync_from_lifecycle(&manager).unwrap();
+    let summary = hub.get(&id).unwrap();
+    assert!(!summary.task_summary.as_str().contains("my_secret_99"));
+    assert!(
+        !summary
+            .model
+            .as_ref()
+            .unwrap()
+            .as_str()
+            .contains("secretkey123456")
+    );
+
+    manager.complete(&id, None).unwrap();
+    let seances = SeanceManager::new(Arc::clone(&clock) as Arc<dyn Clock>);
+    let seance_sess = seances
+        .open_from_lifecycle(
+            &manager,
+            &id,
+            Some("custom/ghp_supersecret12345".parse().unwrap()),
+        )
+        .unwrap();
+    assert!(
+        !seance_sess
+            .model
+            .as_ref()
+            .unwrap()
+            .as_str()
+            .contains("supersecret12345")
+    );
+
+    let tangents = TangentManager::new(Arc::clone(&clock) as Arc<dyn Clock>);
+    let tan = tangents
+        .open(TangentOpenRequest {
+            parent_session_id: SessionId::new(1),
+            parent_branch_id: BranchId::new(1),
+            anchor_turn_id: None,
+            topic: "debug Bearer  tan_secret_777 on disk-partition-01"
+                .parse()
+                .unwrap(),
+            initial_prompt: Some("Authorization: Bearer\ttan_secret_888".parse().unwrap()),
+        })
+        .unwrap();
+    assert!(!tan.topic.as_str().contains("tan_secret_777"));
+    assert!(tan.topic.as_str().contains("disk-partition-01"));
+    assert!(!tan.messages[0].content.contains("tan_secret_888"));
+    let card = tangents.conclude(&tan.id, None).unwrap();
+    assert!(!card.topic.as_str().contains("tan_secret_777"));
+}
+
+#[test]
+fn manifest_store_enforces_state_tombstone_consistency_step_bounds_and_filename_verification() {
+    let dir = TempDir::new().unwrap();
+    let store_dir = dir.path().join("manifests");
+    let store = SubagentManifestStore::open(&store_dir).unwrap();
+    let manager = SubagentLifecycleManager::new(
+        LifecycleConfig {
+            manifest_dir: Some(store_dir.clone()),
+            ..LifecycleConfig::default()
+        },
+        Arc::new(FixedClock::new(100)),
+    )
+    .unwrap();
+
+    let id: MemberId = "checked-agent".parse().unwrap();
+    let manifest = manager
+        .register_running(register_req("checked-agent", "smol"))
+        .unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for entry in std::fs::read_dir(&store_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".manifest.json"))
+            {
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "manifest file must be owner-only 0o600");
+            }
+        }
+    }
+
+    // Tampered state: Completed + tombstoned: true fails validation fail-closed.
+    let mut bad_completed = manifest.clone();
+    bad_completed.state = SubagentLifecycleState::Completed;
+    bad_completed.tombstoned = true;
+    assert!(matches!(
+        bad_completed.validate(),
+        Err(LifecycleError::Invalid {
+            field: "tombstoned",
+            ..
+        })
+    ));
+
+    // Tampered state: Killed + tombstoned: false fails validation fail-closed.
+    let mut bad_killed = manifest.clone();
+    bad_killed.state = SubagentLifecycleState::Killed;
+    bad_killed.tombstoned = false;
+    assert!(matches!(
+        bad_killed.validate(),
+        Err(LifecycleError::Invalid {
+            field: "tombstoned",
+            ..
+        })
+    ));
+
+    // Out-of-bounds step_progress fails validation.
+    let mut bad_steps = manifest.clone();
+    bad_steps.step_progress = Some(StepProgress {
+        prompts: vec!["s1".to_owned()],
+        completed_steps: 5,
+    });
+    assert!(matches!(
+        bad_steps.validate(),
+        Err(LifecycleError::Invalid { .. })
+    ));
+
+    // A spoofed/renamed manifest file whose filename does not match its agent_id is rejected by list_all.
+    let spoofed_path = store_dir.join("spoofed-copy.manifest.json");
+    std::fs::write(&spoofed_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+    assert!(matches!(
+        store.list_all(),
+        Err(LifecycleError::Invalid {
+            field: "manifest.agent_id",
+            ..
+        })
+    ));
+    std::fs::remove_file(&spoofed_path).unwrap();
+
+    // On Unix, symlinked manifest entries fail closed in list_all, and a persistence error
+    // leaves in-memory lifecycle state unchanged (no memory/disk divergence).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let target_file = dir.path().join("outside.json");
+        std::fs::write(&target_file, b"{}").unwrap();
+        let linked_manifest = store_dir.join("linked.manifest.json");
+        symlink(&target_file, &linked_manifest).unwrap();
+        assert!(matches!(
+            store.list_all(),
+            Err(LifecycleError::UnsafePath { .. })
+        ));
+        std::fs::remove_file(&linked_manifest).unwrap();
+
+        std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            manager.park_idle(&id),
+            Err(LifecycleError::UnsafePath { .. })
+        ));
+        assert_eq!(
+            manager.get(&id).unwrap().state,
+            SubagentLifecycleState::Running
+        );
+        std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    assert_eq!(store.list_all().unwrap().len(), 1);
+    assert!(store.load(&id).unwrap().is_some());
+
+    // Directory listing truncation fails closed in list_all instead of silently dropping manifests.
+    let crowded_dir = dir.path().join("crowded");
+    let crowded_store = SubagentManifestStore::open(&crowded_dir).unwrap();
+    let max_entries = MAX_PERSISTED_MANIFESTS.saturating_mul(2);
+    for idx in 0..=max_entries {
+        std::fs::write(crowded_dir.join(format!("filler-{idx:04}.tmp")), b"").unwrap();
+    }
+    assert!(matches!(
+        crowded_store.list_all(),
+        Err(LifecycleError::LimitReached { .. })
+    ));
+}
+
+#[test]
+fn seance_bounds_closed_sessions_and_tangent_abandon_rejects_concluded_tangents() {
+    let clock = Arc::new(FixedClock::new(1_000));
+    let manager = SubagentLifecycleManager::new(
+        LifecycleConfig::default(),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    )
+    .unwrap();
+    let done_id: MemberId = "completed-worker".parse().unwrap();
+    manager
+        .register_running(register_req("completed-worker", "smol"))
+        .unwrap();
+    manager.complete(&done_id, None).unwrap();
+
+    let seances = SeanceManager::new(Arc::clone(&clock) as Arc<dyn Clock>);
+    let total_opened = MAX_CLOSED_SEANCES + 10;
+    let mut ids = Vec::with_capacity(total_opened);
+    for _ in 0..total_opened {
+        let sess = seances
+            .open_from_lifecycle(&manager, &done_id, None)
+            .unwrap();
+        seances.close(&sess.seance_id).unwrap();
+        ids.push(sess.seance_id);
+    }
+    assert_eq!(seances.list().len(), MAX_CLOSED_SEANCES);
+    // Oldest 10 closed seances were evicted; newest MAX_CLOSED_SEANCES remain readable.
+    for evicted in ids.iter().take(10) {
+        assert!(seances.get(evicted).is_none());
+    }
+    for retained in ids.iter().skip(10) {
+        assert!(seances.get(retained).is_some());
+    }
+
+    // Abandoning an already-concluded tangent fails closed and preserves its status and summary.
+    let tangents = TangentManager::new(Arc::clone(&clock) as Arc<dyn Clock>);
+    let opened = tangents
+        .open(TangentOpenRequest {
+            parent_session_id: SessionId::new(1),
+            parent_branch_id: BranchId::new(1),
+            anchor_turn_id: None,
+            topic: "keep concluded immutable".parse().unwrap(),
+            initial_prompt: None,
+        })
+        .unwrap();
+    let card = tangents
+        .conclude(&opened.id, Some("final summary"))
+        .unwrap();
+    assert_eq!(card.summary, "final summary");
+    assert!(matches!(
+        tangents.abandon(&opened.id),
+        Err(HubError::Closed { .. })
+    ));
+    let after = tangents.get(&opened.id).unwrap();
+    assert_eq!(after.status, TangentStatus::Concluded);
+    assert_eq!(after.summary.as_deref(), Some("final summary"));
+
+    // Abandoning an active tangent succeeds once, then rejects repeat abandon.
+    let second = tangents
+        .open(TangentOpenRequest {
+            parent_session_id: SessionId::new(1),
+            parent_branch_id: BranchId::new(1),
+            anchor_turn_id: None,
+            topic: "drop me".parse().unwrap(),
+            initial_prompt: None,
+        })
+        .unwrap();
+    let abandoned = tangents.abandon(&second.id).unwrap();
+    assert_eq!(abandoned.status, TangentStatus::Abandoned);
+    assert!(matches!(
+        tangents.abandon(&second.id),
+        Err(HubError::Closed { .. })
     ));
 }

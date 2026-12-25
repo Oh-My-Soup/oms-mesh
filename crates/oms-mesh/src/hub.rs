@@ -13,8 +13,8 @@ use thiserror::Error;
 
 pub use self::{
     seance::{
-        MAX_ACTIVE_SEANCES, MAX_SEANCE_EXCHANGES, MAX_SEANCE_TEXT_BYTES, SeanceCommand,
-        SeanceExchange, SeanceId, SeanceManager, SeanceSession,
+        MAX_ACTIVE_SEANCES, MAX_CLOSED_SEANCES, MAX_SEANCE_EXCHANGES, MAX_SEANCE_TEXT_BYTES,
+        SeanceCommand, SeanceExchange, SeanceId, SeanceManager, SeanceSession,
     },
     tangent::{
         MAX_TANGENT_MESSAGES, MAX_TANGENTS, TANGENT_PREVIEW_CHARS, TangentCommand, TangentId,
@@ -130,10 +130,36 @@ pub enum HubError {
 }
 
 impl HubError {
-    pub(crate) fn invalid(field: &'static str, reason: impl Into<String>) -> Self {
+    fn invalid(field: &'static str, reason: impl Into<String>) -> Self {
         Self::Invalid {
             field,
             reason: reason.into(),
         }
     }
+}
+
+/// Strip an optional leading `/<cmd>` or `<cmd>` token only at a whitespace or EOF boundary.
+///
+/// Any leading slash token other than `/<cmd>` fails closed (`CS-34`).
+fn strip_command_prefix<'a>(input: &'a str, cmd: &'static str) -> Result<&'a str, HubError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok("");
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let first = parts.next().unwrap_or_default();
+    let tail = parts.next().map_or("", str::trim);
+    if let Some(slash_word) = first.strip_prefix('/') {
+        if slash_word.eq_ignore_ascii_case(cmd) {
+            return Ok(tail);
+        }
+        return Err(HubError::invalid(
+            cmd,
+            format!("unexpected slash command `{first}`; expected `/{cmd}`"),
+        ));
+    }
+    if first == cmd {
+        return Ok(tail);
+    }
+    Ok(trimmed)
 }
