@@ -18,7 +18,9 @@ clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = "3"
 getrandom = "0.4"
 hex = "0.4"
+oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
 oms-mesh-kernel = { path = "../oms-mesh-kernel" }
+oms-platform-fs-safe = { path = "../../../oms-platform/crates/oms-platform-fs-safe" }
 oms-platform-ipc = { path = "../../../oms-platform/crates/oms-platform-ipc" }
 oms-platform-user = { path = "../../../oms-platform/crates/oms-platform-user" }
 oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
