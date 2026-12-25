@@ -1478,7 +1478,7 @@ async fn renew_credential_only_propagates_to_the_target_and_its_live_local_desce
     let visitor_two_child =
         register_guest("VisitorTwoChild", visitor_two.address().clone(), &epoch_one);
 
-    // 1. Renewing WorkerA propagates ONLY to WorkerA and its live descendant WorkerAGrandchild —
+    // 1. Renewing WorkerA propagates ONLY to WorkerA and its live descendant WorkerAGrandchild,
     // never to sibling WorkerB, WorkerBChild, Visitor, VisitorTwoChild, or OrphanChild.
     let renewed_alpha = bus
         .renew_credential(alpha.id(), None, epoch_two.clone())
@@ -1510,7 +1510,7 @@ async fn renew_credential_only_propagates_to_the_target_and_its_live_local_desce
     }
 
     // 2. Renewing Visitor (second generation) propagates ONLY to Visitor (second generation) and
-    // its own live child VisitorTwoChild — never to dead first generation's OrphanChild or WorkerB.
+    // its own live child VisitorTwoChild, never to dead first generation's OrphanChild or WorkerB.
     let renewed_visitor = bus
         .renew_credential(visitor_two.id(), None, epoch_two.clone())
         .unwrap();
