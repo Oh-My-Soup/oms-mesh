@@ -1,0 +1,633 @@
+//! Integration tests for `OutputSchemaSpec` validation and `YieldTool` (`oms_sdk::Tool`)
+//! terminal, incremental, workpool, repair-nudge, and secret-redaction behavior.
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use oms_contracts::{BranchId, LogicalCallId, SessionId, ToolInvocation, TurnId};
+use oms_mesh::structured::{
+    MAX_SCHEMA_DEPTH, MAX_SCHEMA_REPAIR_RETRIES, OutputSchemaMode, OutputSchemaSpec,
+    StructuredError, WorkPoolYieldItem, YIELD_TOOL_ID, YieldStatus, YieldTool, YieldToolConfig,
+};
+use oms_sdk::{
+    CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, SdkError, Tool,
+    ToolExecutionContext,
+};
+use serde_json::{Value, json};
+
+fn make_ctx(cancel: CancelSignal) -> ToolExecutionContext {
+    ToolExecutionContext {
+        host_caps: Arc::new(DenyAllHostCapProxy::new("yield requires no host caps")),
+        progress: ProgressReporter::noop(LogicalCallId::initial()),
+        cancel,
+        earlier_settled: EarlierSettled::default(),
+    }
+}
+
+fn make_invocation(call_num: u64, arguments_json: Value) -> ToolInvocation {
+    ToolInvocation {
+        logical_call_id: LogicalCallId::new(call_num),
+        tool_id: YIELD_TOOL_ID.to_owned(),
+        arguments_json,
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+fn review_schema() -> OutputSchemaSpec {
+    OutputSchemaSpec::from_json_value(json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["verdict", "score", "findings"],
+        "properties": {
+            "verdict": {
+                "type": "string",
+                "enum": ["approve", "request_changes", "comment"]
+            },
+            "score": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100
+            },
+            "confidence": {
+                "type": "number",
+                "exclusiveMinimum": 0.0,
+                "exclusiveMaximum": 1.0
+            },
+            "passed": {
+                "type": "boolean"
+            },
+            "summary": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 40
+            },
+            "findings": {
+                "type": "array",
+                "minItems": 0,
+                "maxItems": 4,
+                "uniqueItems": true,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["path", "severity"],
+                    "properties": {
+                        "path": { "type": "string", "minLength": 1 },
+                        "severity": { "type": "string", "enum": ["low", "medium", "high"] },
+                        "line": { "type": "integer", "minimum": 1, "multipleOf": 1 }
+                    }
+                }
+            }
+        }
+    }))
+    .unwrap()
+}
+
+#[test]
+fn output_schema_validates_objects_arrays_primitives_required_enum_properties_and_bounds() {
+    let schema = review_schema();
+    assert_eq!(schema.required_fields(), &["verdict", "score", "findings"]);
+    assert!(schema.rejects_unknown_sections());
+    assert!(schema.is_known_section("findings"));
+    assert!(!schema.is_known_section("unknown_section"));
+
+    let valid = json!({
+        "verdict": "approve",
+        "score": 95,
+        "confidence": 0.85,
+        "passed": true,
+        "summary": "Looks clean and well tested",
+        "findings": [
+            { "path": "src/lib.rs", "severity": "low", "line": 42 }
+        ]
+    });
+    assert!(schema.validate(&valid).is_valid());
+
+    // Missing required field, enum mismatch, integer bound violation, float exclusive bound,
+    // duplicate array items, string length bound, and unexpected additional property.
+    let invalid = json!({
+        "verdict": "ship_it",
+        "score": 150,
+        "confidence": 1.0,
+        "passed": "yes",
+        "summary": "no",
+        "extra_key": 123,
+        "findings": [
+            { "path": "a.rs", "severity": "high", "line": 0 },
+            { "path": "a.rs", "severity": "high", "line": 0 }
+        ]
+    });
+    let result = schema.validate(&invalid);
+    assert!(!result.is_valid());
+    let keywords: Vec<&str> = result
+        .issues
+        .iter()
+        .map(|issue| issue.keyword.as_str())
+        .collect();
+    assert!(keywords.contains(&"enum"), "{keywords:?}");
+    assert!(keywords.contains(&"maximum"), "{keywords:?}");
+    assert!(keywords.contains(&"exclusiveMaximum"), "{keywords:?}");
+    assert!(keywords.contains(&"type"), "{keywords:?}");
+    assert!(keywords.contains(&"minLength"), "{keywords:?}");
+    assert!(keywords.contains(&"additionalProperties"), "{keywords:?}");
+    assert!(keywords.contains(&"uniqueItems"), "{keywords:?}");
+    assert!(keywords.contains(&"minimum"), "{keywords:?}");
+
+    // Float with fractional part fails `integer` check.
+    let float_for_int = json!({
+        "verdict": "comment",
+        "score": 42.5,
+        "findings": []
+    });
+    let int_check = schema.validate(&float_for_int);
+    assert!(!int_check.is_valid());
+    assert_eq!(int_check.issues[0].path, "score");
+    assert_eq!(int_check.issues[0].keyword, "type");
+}
+
+#[test]
+fn output_schema_rejects_refs_unknown_keywords_inverted_bounds_and_excessive_depth() {
+    let invalid_schemas = [
+        json!(false),
+        json!("string_schema"),
+        json!({ "$ref": "#/definitions/Foo" }),
+        json!({ "type": "unknown_primitive" }),
+        json!({ "type": "string", "minLength": 10, "maxLength": 5 }),
+        json!({ "type": "number", "minimum": 10, "maximum": 2 }),
+        json!({ "type": "number", "multipleOf": 0 }),
+        json!({ "type": "array", "minItems": 5, "maxItems": 2 }),
+        json!({ "type": "object", "minProperties": 4, "maxProperties": 1 }),
+        json!({ "type": "string", "enum": [] }),
+        json!({ "type": "object", "unsupportedKeyword": true }),
+    ];
+
+    for bad in invalid_schemas {
+        assert!(
+            OutputSchemaSpec::from_json_value(bad.clone()).is_err(),
+            "expected fail-closed rejection for schema {bad}"
+        );
+    }
+
+    // Build a schema deeper than MAX_SCHEMA_DEPTH.
+    let mut deep = json!({ "type": "string" });
+    for _ in 0..=MAX_SCHEMA_DEPTH {
+        deep = json!({
+            "type": "object",
+            "properties": { "next": deep }
+        });
+    }
+    assert!(matches!(
+        OutputSchemaSpec::from_json_value(deep),
+        Err(StructuredError::LimitReached { .. })
+    ));
+}
+
+#[test]
+fn output_schema_validates_combinators_and_roundtrips_through_serde() {
+    let schema = OutputSchemaSpec::from_json_value(json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["ok", "value"],
+                "properties": {
+                    "ok": { "const": true },
+                    "value": { "type": "integer", "multipleOf": 5 }
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["ok", "reason"],
+                "properties": {
+                    "ok": { "const": false },
+                    "reason": { "type": "string", "minLength": 1 }
+                }
+            }
+        ]
+    }))
+    .unwrap();
+
+    let encoded = serde_json::to_string(&schema).unwrap();
+    let decoded: OutputSchemaSpec = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, schema);
+
+    assert!(
+        decoded
+            .validate(&json!({ "ok": true, "value": 15 }))
+            .is_valid()
+    );
+    assert!(
+        decoded
+            .validate(&json!({ "ok": false, "reason": "blocked" }))
+            .is_valid()
+    );
+    assert!(
+        !decoded
+            .validate(&json!({ "ok": true, "value": 7 }))
+            .is_valid()
+    );
+    assert!(
+        !decoded
+            .validate(&json!({ "ok": false, "reason": "" }))
+            .is_valid()
+    );
+}
+
+#[tokio::test]
+async fn yield_tool_accepts_valid_terminal_payload_and_recovers_json_encoded_string() {
+    let tool = YieldTool::with_schema(review_schema());
+    let desc = tool.descriptor();
+    assert_eq!(desc.tool_id, YIELD_TOOL_ID);
+    assert_eq!(desc.required_capabilities.len(), 0);
+
+    // Submit a JSON-encoded string matching the schema (lossless recovery path).
+    let encoded_payload = serde_json::to_string(&json!({
+        "verdict": "approve",
+        "score": 100,
+        "findings": []
+    }))
+    .unwrap();
+    let out = tool
+        .execute(
+            make_invocation(1, json!({ "data": encoded_payload, "error": "none" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+
+    assert!(!out.is_error);
+    assert!(tool.is_terminated());
+    assert_eq!(tool.repair_failures(), 0);
+    let assembled = tool.assembled_output().unwrap();
+    assert!(!assembled.schema_overridden);
+    assert_eq!(assembled.data["verdict"], "approve");
+    assert_eq!(assembled.data["score"], 100);
+}
+
+#[tokio::test]
+async fn yield_tool_emits_bounded_repair_nudges_and_strictly_rejects_when_exhausted() {
+    let config = YieldToolConfig {
+        output_schema: Some(review_schema()),
+        schema_mode: OutputSchemaMode::Strict,
+        max_repair_retries: 2,
+        ..YieldToolConfig::default()
+    };
+    let tool = YieldTool::new(config).unwrap();
+
+    // First failure -> repair nudge with 1 retry remaining.
+    let first = tool
+        .execute(
+            make_invocation(1, json!({ "data": { "verdict": "approve" } })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(first.is_error);
+    assert!(!tool.is_terminated());
+    assert_eq!(
+        first.details_json["status"],
+        json!(YieldStatus::RepairRequired)
+    );
+    assert_eq!(first.details_json["remaining_retries"], 1);
+    assert_eq!(tool.repair_failures(), 1);
+
+    // Second failure -> repair nudge with 0 retries remaining.
+    let second = tool
+        .execute(
+            make_invocation(
+                2,
+                json!({ "data": { "verdict": "invalid", "score": 10, "findings": [] } }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(second.is_error);
+    assert!(!tool.is_terminated());
+    assert_eq!(
+        second.details_json["status"],
+        json!(YieldStatus::RepairRequired)
+    );
+    assert_eq!(second.details_json["remaining_retries"], 0);
+    assert_eq!(tool.repair_failures(), 2);
+
+    // Third failure exhausts the bounded retry budget -> strict fail-closed terminal rejection.
+    let third = tool
+        .execute(
+            make_invocation(
+                3,
+                json!({ "data": { "verdict": "invalid", "score": -1, "findings": [] } }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(third.is_error);
+    assert!(tool.is_terminated());
+    assert_eq!(third.details_json["status"], json!(YieldStatus::Rejected));
+    assert_eq!(third.details_json["schema_violation"], true);
+    assert_eq!(third.details_json["retries_exhausted"], true);
+    assert!(tool.assembled_output().is_none());
+
+    // Config exceeding MAX_SCHEMA_REPAIR_RETRIES fails closed.
+    let bad_cfg = YieldToolConfig {
+        max_repair_retries: MAX_SCHEMA_REPAIR_RETRIES + 1,
+        ..YieldToolConfig::default()
+    };
+    assert!(matches!(
+        YieldTool::new(bad_cfg),
+        Err(StructuredError::LimitReached { .. })
+    ));
+}
+
+#[tokio::test]
+async fn yield_tool_permissive_mode_overrides_after_exhausting_repair_nudges() {
+    let config = YieldToolConfig {
+        output_schema: Some(review_schema()),
+        schema_mode: OutputSchemaMode::Permissive,
+        max_repair_retries: 1,
+        ..YieldToolConfig::default()
+    };
+    let tool = YieldTool::new(config).unwrap();
+
+    let first = tool
+        .execute(
+            make_invocation(1, json!({ "data": { "verdict": "nope" } })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(first.is_error);
+    assert!(!tool.is_terminated());
+
+    let second = tool
+        .execute(
+            make_invocation(2, json!({ "data": { "verdict": "nope" } })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(!second.is_error);
+    assert!(tool.is_terminated());
+    assert_eq!(second.details_json["schema_overridden"], true);
+    let assembled = tool.assembled_output().unwrap();
+    assert!(assembled.schema_overridden);
+    assert_eq!(assembled.data["verdict"], "nope");
+}
+
+#[tokio::test]
+async fn yield_tool_assembles_incremental_sections_and_validates_on_terminal_finalize() {
+    let tool = YieldTool::with_schema(review_schema());
+
+    // Unknown section rejected fail-closed under `additionalProperties: false`.
+    let unknown_err = tool
+        .execute(
+            make_invocation(1, json!({ "type": ["nonexistent"], "data": "x" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(unknown_err, SdkError::InvalidArgument(_)));
+
+    // Submit incremental sections.
+    let s1 = tool
+        .execute(
+            make_invocation(2, json!({ "type": ["verdict"], "data": "request_changes" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(!s1.is_error);
+    assert!(!tool.is_terminated());
+
+    let s2 = tool
+        .execute(
+            make_invocation(3, json!({ "type": ["score"], "data": 70 })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(!s2.is_error);
+
+    let s3 = tool
+        .execute(
+            make_invocation(
+                4,
+                json!({
+                    "type": ["findings"],
+                    "data": { "path": "src/main.rs", "severity": "high", "line": 12 }
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(!s3.is_error);
+    assert!(!tool.is_terminated());
+
+    // Finalize incremental sections with data-less terminal label.
+    let finalized = tool
+        .execute(
+            make_invocation(5, json!({ "type": "result" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(!finalized.is_error);
+    assert!(tool.is_terminated());
+
+    let assembled = tool.assembled_output().unwrap();
+    assert_eq!(assembled.data["verdict"], "request_changes");
+    assert_eq!(assembled.data["score"], 70);
+    assert_eq!(assembled.data["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(assembled.data["findings"][0]["path"], "src/main.rs");
+
+    // Resetting turn state clears accumulated records for a follow-up turn.
+    tool.reset_turn_state();
+    assert!(!tool.is_terminated());
+    assert_eq!(tool.records().len(), 0);
+}
+
+#[tokio::test]
+async fn yield_tool_aborts_after_exhausting_empty_submission_retries_and_rejects_data_error_conflict()
+ {
+    let config = YieldToolConfig {
+        max_empty_retries: 2,
+        ..YieldToolConfig::default()
+    };
+    let tool = YieldTool::new(config).unwrap();
+
+    // Conflict between data and genuine error fails immediately.
+    let conflict = tool
+        .execute(
+            make_invocation(1, json!({ "data": { "x": 1 }, "error": "disk full" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(conflict, SdkError::InvalidArgument(_)));
+
+    // Unsupported root field fails closed.
+    let extra = tool
+        .execute(
+            make_invocation(2, json!({ "data": { "x": 1 }, "rogue": true })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(extra, SdkError::InvalidArgument(_)));
+
+    // Two empty retries produce repair nudges; third aborts the subagent.
+    let e1 = tool
+        .execute(
+            make_invocation(3, json!({})),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(e1.is_error);
+    assert!(!tool.is_terminated());
+    assert_eq!(tool.empty_failures(), 1);
+
+    let e2 = tool
+        .execute(
+            make_invocation(4, json!({})),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(e2.is_error);
+    assert!(!tool.is_terminated());
+    assert_eq!(tool.empty_failures(), 2);
+
+    let e3 = tool
+        .execute(
+            make_invocation(5, json!({})),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(e3.is_error);
+    assert!(tool.is_terminated());
+    assert_eq!(e3.details_json["status"], json!(YieldStatus::Aborted));
+    assert_eq!(e3.details_json["empty_retries_exhausted"], true);
+}
+
+#[tokio::test]
+async fn yield_tool_workpool_keyed_mode_tracks_remaining_items_and_blocks_duplicate_keys() {
+    let config = YieldToolConfig {
+        workpool_items: vec![
+            WorkPoolYieldItem {
+                index: 1,
+                id: "pool#1".to_owned(),
+            },
+            WorkPoolYieldItem {
+                index: 2,
+                id: "pool#2".to_owned(),
+            },
+        ],
+        ..YieldToolConfig::default()
+    };
+    let tool = YieldTool::new(config).unwrap();
+
+    // Unknown key rejected.
+    assert!(matches!(
+        tool.execute(
+            make_invocation(1, json!({ "key": 9, "data": "x" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await,
+        Err(SdkError::InvalidArgument(_))
+    ));
+
+    let first = tool
+        .execute(
+            make_invocation(2, json!({ "key": 1, "data": { "done": true } })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(!first.is_error);
+    assert_eq!(first.details_json["complete"], false);
+    assert!(!tool.is_terminated());
+
+    // Duplicate key submission rejected.
+    assert!(matches!(
+        tool.execute(
+            make_invocation(3, json!({ "key": 1, "data": { "done": true } })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await,
+        Err(SdkError::InvalidArgument(_))
+    ));
+
+    let second = tool
+        .execute(
+            make_invocation(4, json!({ "key": 2, "error": "timeout fetching URL" })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(!second.is_error);
+    assert_eq!(second.details_json["complete"], true);
+    assert!(tool.is_terminated());
+}
+
+#[tokio::test]
+async fn yield_tool_enforces_payload_size_limit_cancellation_and_redacts_secrets_in_debug() {
+    let config = YieldToolConfig {
+        max_payload_bytes: 128,
+        ..YieldToolConfig::default()
+    };
+    let tool = YieldTool::new(config).unwrap();
+
+    // Cancelled execution fails immediately before mutating state.
+    let (cancel_tx, cancel_sig) = CancelSignal::channel();
+    cancel_tx.send(true).unwrap();
+    let cancelled = tool
+        .execute(
+            make_invocation(1, json!({ "data": "ok" })),
+            make_ctx(cancel_sig),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(cancelled, SdkError::Cancelled(_)));
+    assert!(!tool.is_terminated());
+
+    // Oversized payload fails closed.
+    let oversized = tool
+        .execute(
+            make_invocation(2, json!({ "data": "x".repeat(256) })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(oversized.is_error);
+    assert_eq!(oversized.details_json["payload_too_large"], true);
+
+    // Explicit abort redacts secrets/invitations in records and Debug output.
+    let secret_tool = YieldTool::unconstrained();
+    let secret_msg = "failed with Bearer supersecretvalue123 and sk-abcdefghijklmnopqrstuvwxyz";
+    let aborted = secret_tool
+        .execute(
+            make_invocation(3, json!({ "error": secret_msg })),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(!aborted.is_error);
+    let record_debug = format!("{:?}", secret_tool.records());
+    assert!(
+        !record_debug.contains("supersecretvalue123"),
+        "{record_debug}"
+    );
+    assert!(
+        !record_debug.contains("abcdefghijklmnopqrstuvwxyz"),
+        "{record_debug}"
+    );
+}

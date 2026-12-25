@@ -66,6 +66,7 @@ pub mod router;
 mod running;
 mod runtime;
 pub mod server;
+pub mod structured;
 pub mod text;
 pub mod token;
 pub mod transport;
