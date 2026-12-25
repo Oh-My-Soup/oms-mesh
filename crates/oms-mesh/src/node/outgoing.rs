@@ -192,14 +192,19 @@ impl Uplink for NodeUplink {
 
     fn spawn_worker(&self, spawn: RemoteSpawn) -> Result<RelayTicket, MeshError> {
         let node = self.0.upgrade().ok_or(MeshError::NotConnected)?;
-        let running: BTreeSet<_> = node
-            .bus
-            .members()
-            .into_iter()
+        let members = node.bus.members();
+        let running: BTreeSet<_> = members
+            .iter()
             .filter(|record| !record.state.has_ended())
-            .map(|record| record.address())
+            .map(crate::roster::MemberRecord::address)
+            .collect();
+        let ended: BTreeSet<_> = members
+            .iter()
+            .filter(|record| record.state.has_ended())
+            .map(crate::roster::MemberRecord::address)
             .collect();
         let mut state = lock(&node.state);
+        state.prune_ended_matching_workers(&spawn.worker, &ended);
         let in_flight = state.pending_spawn_count();
         if state.workers.len().saturating_add(in_flight) >= MAX_WORKERS {
             state.prune_ended_workers(&running);
@@ -288,24 +293,38 @@ impl State {
         confirmation: SpawnConfirmation,
         rights: WorkerRights,
     ) -> Result<WorkerEntryId, MeshError> {
-        let prior = (!self.workers.contains_key(&worker))
-            .then(|| {
-                self.workers
-                    .keys()
-                    .find(|existing| Self::same_remote_worker(existing, &worker))
-                    .cloned()
-            })
-            .flatten();
-        if let Some(prior) = prior {
-            self.workers.remove(&prior);
-        }
-        if !self.workers.contains_key(&worker) && self.workers.len() >= MAX_WORKERS {
+        self.workers
+            .retain(|existing, _| !Self::same_remote_worker(existing, &worker));
+        if self.workers.len() >= MAX_WORKERS {
             return Err(MeshError::LimitReached {
                 what: "workers on other nodes",
                 limit: MAX_WORKERS,
             });
         }
         self.record_worker(worker, confirmation, rights)
+    }
+
+    /// Removes tracked entries matching `worker` whose exact recorded address is already marked
+    /// ended in the roster, preserving any confirmed spawn floor for older in-flight spawns.
+    fn prune_ended_matching_workers(
+        &mut self,
+        worker: &MemberAddress,
+        ended: &BTreeSet<MemberAddress>,
+    ) {
+        let to_remove: Vec<_> = self
+            .workers
+            .iter()
+            .filter(|(existing, _)| {
+                Self::same_remote_worker(existing, worker) && ended.contains(*existing)
+            })
+            .map(|(existing, tracked)| (existing.clone(), tracked.confirmation.confirmed_seq()))
+            .collect();
+        for (existing, confirmed_seq) in to_remove {
+            self.workers.remove(&existing);
+            if let Some(spawn_seq) = confirmed_seq {
+                self.note_ended_confirmed_spawn(existing, spawn_seq);
+            }
+        }
     }
 
     fn has_newer_confirmed_spawn(&self, worker: &MemberAddress, spawn_seq: u64) -> bool {
@@ -789,19 +808,9 @@ impl Inner {
         state.clear_ended_confirmed_spawn(&confirmed);
         match self.parent_token_changed(state, &pending_spawn) {
             None => {
-                let prior = (!state.workers.contains_key(&confirmed))
-                    .then(|| {
-                        state
-                            .workers
-                            .keys()
-                            .find(|existing| State::same_remote_worker(existing, &confirmed))
-                            .cloned()
-                    })
-                    .flatten();
-                if let Some(prior) = prior {
-                    state.workers.remove(&prior);
-                }
-                state.workers.remove(&confirmed);
+                state
+                    .workers
+                    .retain(|existing, _| !State::same_remote_worker(existing, &confirmed));
                 state.note_ended_confirmed_spawn(confirmed, spawn_seq);
                 Ok(())
             }
@@ -824,8 +833,9 @@ impl Inner {
 
     /// Retains a worker's rights when its `SpawnWorker` envelope ended without a signed reply from
     /// the remote node (router error or dropped connection), so future renewals reach it if it did
-    /// start and evict it once its node refuses a renewal. Keeps an already-confirmed running
-    /// worker intact unless the roster reports that it has ended.
+    /// start and evict it once its node refuses a renewal. Keeps any still-recorded confirmed
+    /// worker intact (workers that had already ended in the roster were pruned when the new spawn
+    /// was sent).
     fn record_uncertain_spawn(&self, state: &mut State, pending_spawn: PendingSpawn) {
         let worker = pending_spawn.worker.clone();
         let spawn_seq = pending_spawn.seq;
@@ -837,12 +847,7 @@ impl Inner {
                 && tracked.confirmation.confirmed_seq().is_some()
         });
         if has_confirmed_entry {
-            let ended_in_roster = self.bus.members().iter().any(|record| {
-                State::same_remote_worker(&record.address(), &worker) && record.state.has_ended()
-            });
-            if !ended_in_roster {
-                return;
-            }
+            return;
         }
         let Some(rotated) = self.parent_token_changed(state, &pending_spawn) else {
             return;
@@ -3609,6 +3614,256 @@ mod tests {
             assert_eq!(
                 tracked.confirmation,
                 SpawnConfirmation::Confirmed(lead_env.header.seq)
+            );
+            assert_eq!(tracked.rights.spawner.as_str(), "Lead");
+            assert_eq!(tracked.rights.caps, MeshCap::worker());
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_respawn_after_ended_worker_records_new_rights_even_when_roster_shows_running_and_checks_exact_name()
+     {
+        let mut harness = SpawnRouter::start().await;
+        let (lab, mut conn) = harness.connect_lab().await;
+        let server_id = harness.server.node_id();
+        let server_cert = harness
+            .mesh
+            .control_plane
+            .issue(server_id)
+            .unwrap()
+            .certificate;
+
+        let lead = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let scout = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Scout".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+
+        let make_record =
+            |name: &str, state: crate::roster::MemberState| crate::roster::MemberRecord {
+                member_id: name.parse().unwrap(),
+                node_id: server_id,
+                role: Label::default(),
+                model: None,
+                state,
+                channels: BTreeSet::new(),
+                capabilities: MeshCap::worker(),
+                waiting_for: None,
+                spawned_by: None,
+                updated_at_ms: 1,
+            };
+        let sync_roster = |members: Vec<crate::roster::MemberRecord>| {
+            lab.bus()
+                .apply_roster(crate::protocol::RosterSync {
+                    node: server_cert.clone(),
+                    session: 1,
+                    complete: true,
+                    members,
+                    removed: Vec::new(),
+                    left: false,
+                })
+                .unwrap();
+        };
+        let spawn_req = |name: &str, caps: MeshCap| SpawnRequest {
+            member: MemberAddress::new(server_id, name.parse().unwrap()).into(),
+            role: "worker".parse().unwrap(),
+            model: None,
+            task: "work".parse().unwrap(),
+            channels: BTreeSet::new(),
+            capabilities: caps,
+        };
+
+        // 1. Lead starts `server/Worker` with DISCOVER only and receives Spawned confirmation.
+        let worker_upper = MemberAddress::new(server_id, "Worker".parse().unwrap());
+        let mut first_spawn = {
+            let bus = lab.bus().clone();
+            let from = lead.id().clone();
+            let req = spawn_req("Worker", MeshCap::DISCOVER);
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let first_env = next_envelope(&mut conn).await;
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &first_env,
+                &ReplyBody::Spawned("Worker".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, &mut first_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // 2. First `server/Worker` ends in the roster. Scout then starts a new `server/Worker`.
+        //    Before the reply arrives, the remote node publishes the new running `server/Worker`
+        //    in the roster and the router connection drops. Because `spawn_worker` already pruned
+        //    the ended worker when Scout sent the request, Scout's uncertain rights are recorded.
+        sync_roster(vec![make_record(
+            "Worker",
+            crate::roster::MemberState::Stopped,
+        )]);
+        let mut second_spawn = {
+            let bus = lab.bus().clone();
+            let from = scout.id().clone();
+            let req = spawn_req("Worker", MeshCap::worker());
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let second_env = next_envelope(&mut conn).await;
+        sync_roster(vec![make_record(
+            "Worker",
+            crate::roster::MemberState::Idle,
+        )]);
+        lab.inner.disconnect();
+        assert!(
+            timeout(SOON, &mut second_spawn)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        {
+            let state = lock(&lab.inner.state);
+            let tracked = state
+                .workers
+                .get(&worker_upper)
+                .expect("Scout's lost respawn after ended worker must be retained");
+            assert_eq!(
+                tracked.confirmation,
+                SpawnConfirmation::Uncertain(second_env.header.seq)
+            );
+            assert_eq!(tracked.rights.spawner.as_str(), "Scout");
+            assert_eq!(tracked.rights.caps, MeshCap::worker());
+        }
+
+        // 3. In a fresh session, confirm `server/worker` (lowercase) while the roster lists an
+        //    ended `Worker` next to the running `worker`. A lost duplicate spawn of `worker` must
+        //    check the exact recorded name (`worker`) and keep Lead's running worker intact.
+        let mut harness2 = SpawnRouter::start().await;
+        let (lab2, mut conn2) = harness2.connect_lab().await;
+        let server_id2 = harness2.server.node_id();
+        let server_cert2 = harness2
+            .mesh
+            .control_plane
+            .issue(server_id2)
+            .unwrap()
+            .certificate;
+        let lead2 = lab2
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let scout2 = lab2
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Scout".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let make_record2 =
+            |name: &str, state: crate::roster::MemberState| crate::roster::MemberRecord {
+                member_id: name.parse().unwrap(),
+                node_id: server_id2,
+                role: Label::default(),
+                model: None,
+                state,
+                channels: BTreeSet::new(),
+                capabilities: MeshCap::worker(),
+                waiting_for: None,
+                spawned_by: None,
+                updated_at_ms: 1,
+            };
+        let sync_roster2 = |members: Vec<crate::roster::MemberRecord>| {
+            lab2.bus()
+                .apply_roster(crate::protocol::RosterSync {
+                    node: server_cert2.clone(),
+                    session: 1,
+                    complete: true,
+                    members,
+                    removed: Vec::new(),
+                    left: false,
+                })
+                .unwrap();
+        };
+        let spawn_req2 = |name: &str, caps: MeshCap| SpawnRequest {
+            member: MemberAddress::new(server_id2, name.parse().unwrap()).into(),
+            role: "worker".parse().unwrap(),
+            model: None,
+            task: "work".parse().unwrap(),
+            channels: BTreeSet::new(),
+            capabilities: caps,
+        };
+
+        let worker_lower = MemberAddress::new(server_id2, "worker".parse().unwrap());
+        sync_roster2(vec![make_record2(
+            "Worker",
+            crate::roster::MemberState::Stopped,
+        )]);
+        let mut lower_spawn = {
+            let bus = lab2.bus().clone();
+            let from = lead2.id().clone();
+            let req = spawn_req2("worker", MeshCap::worker());
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let lower_env = next_envelope(&mut conn2).await;
+        conn2
+            .writer
+            .send(&harness2.reply_from(
+                &harness2.server,
+                &lower_env,
+                &ReplyBody::Spawned("worker".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, &mut lower_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let lower_entry = lock(&lab2.inner.state)
+            .workers
+            .get(&worker_lower)
+            .unwrap()
+            .id;
+
+        sync_roster2(vec![
+            make_record2("Worker", crate::roster::MemberState::Stopped),
+            make_record2("worker", crate::roster::MemberState::Idle),
+        ]);
+        let mut dup_lower = {
+            let bus = lab2.bus().clone();
+            let from = scout2.id().clone();
+            let req = spawn_req2("worker", MeshCap::DISCOVER);
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let _dup_env = next_envelope(&mut conn2).await;
+        lab2.inner.disconnect();
+        assert!(
+            timeout(SOON, &mut dup_lower)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        {
+            let state = lock(&lab2.inner.state);
+            let tracked = state.workers.get(&worker_lower).unwrap();
+            assert_eq!(tracked.id, lower_entry);
+            assert_eq!(
+                tracked.confirmation,
+                SpawnConfirmation::Confirmed(lower_env.header.seq)
             );
             assert_eq!(tracked.rights.spawner.as_str(), "Lead");
             assert_eq!(tracked.rights.caps, MeshCap::worker());
