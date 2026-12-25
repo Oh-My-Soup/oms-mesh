@@ -15,6 +15,7 @@ use tokio::{
 use super::{Inner, State};
 use crate::{
     address::{ChannelName, MemberAddress, MemberId},
+    caps::MeshCap,
     channels::{
         MemberKey, Outgoing, OwnCredential, RelayTicket, RemoteSpawn, Uplink, WorkerRights,
         same_name,
@@ -191,6 +192,7 @@ impl Uplink for NodeUplink {
                 limit: MAX_WORKERS,
             });
         }
+        node.check_spawn_channels(&spawn.rights)?;
         let (credential, parent_token, _) = node.narrow(
             &state,
             &spawn.worker,
@@ -782,12 +784,17 @@ impl Inner {
             if let (Some(pending_spawn), EnvelopeBody::SpawnWorker(request)) =
                 (&mut letter.spawn, &mut letter.outgoing.body)
             {
-                match self.narrow(
-                    state,
-                    &pending_spawn.worker,
-                    &pending_spawn.rights,
-                    letter.outgoing.credential.as_ref(),
-                ) {
+                let narrowed = self
+                    .check_spawn_channels(&pending_spawn.rights)
+                    .and_then(|()| {
+                        self.narrow(
+                            state,
+                            &pending_spawn.worker,
+                            &pending_spawn.rights,
+                            letter.outgoing.credential.as_ref(),
+                        )
+                    });
+                match narrowed {
                     Ok((delegated, parent_token, _)) => {
                         request.credential = delegated;
                         pending_spawn.parent_token = parent_token;
@@ -839,6 +846,26 @@ impl Inner {
 
     // --- Workers on other nodes ---
 
+    /// Checks that neither the spawner nor its local ancestors are explicitly denied `SEND_A2A` on
+    /// any channel requested for a newly started remote worker. Other capabilities and later
+    /// renewals are enforced per request by the kernel via the recorded delegators.
+    fn check_spawn_channels(&self, rights: &WorkerRights) -> Result<(), MeshError> {
+        if !rights.caps.contains(MeshCap::SEND_A2A) || rights.channels.is_empty() {
+            return Ok(());
+        }
+        let explicit_scope: Vec<_> = rights
+            .channels
+            .iter()
+            .map(|channel| TargetPattern::Exact(Target::Channel(channel.clone())))
+            .collect();
+        lock(&self.policy).check_delegation_denied(
+            self.node(),
+            &rights.delegators,
+            &explicit_scope,
+            MeshCap::SEND_A2A,
+        )
+    }
+
     /// The part of a credential that a worker on another node gets. It is good for the channels of
     /// the worker, and as far as the credential itself is, for `#main` and the members of both
     /// nodes. Also returns the parent token narrowed from and the giver's own credential (if any).
@@ -872,19 +899,6 @@ impl Inner {
             .filter(|channel| **channel != main)
             .map(|channel| TargetPattern::Exact(Target::Channel(channel.clone())))
             .collect();
-        let explicit_scope: Vec<_> = rights
-            .channels
-            .iter()
-            .map(|channel| TargetPattern::Exact(Target::Channel(channel.clone())))
-            .collect();
-        if !explicit_scope.is_empty() {
-            lock(&self.policy).check_delegation_denied(
-                self.node(),
-                &rights.delegators,
-                &explicit_scope,
-                rights.caps,
-            )?;
-        }
         // Nobody has asked for these, so a credential that does not have them is no error.
         let usual = [
             TargetPattern::Exact(Target::Channel(main)),
@@ -971,7 +985,6 @@ mod tests {
     use super::*;
     use crate::{
         address::{NodeRef, Recipient},
-        caps::MeshCap,
         channels::{DeliveryOutcome, MemberCredential, MemberSpec, OutgoingMessage, SpawnRequest},
         identity::MeshIdentity,
         node::{
