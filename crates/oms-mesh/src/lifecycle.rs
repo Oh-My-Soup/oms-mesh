@@ -11,6 +11,7 @@
 
 mod manager;
 mod manifest;
+mod reviver;
 
 use std::{fmt, path::PathBuf};
 
@@ -19,15 +20,16 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use self::{
-    manager::{
-        ColdReviver, DEFAULT_IDLE_TTL_MS, DEFAULT_MAX_LIVE_IDLE, LifecycleConfig,
-        MAX_MANAGED_AGENTS, ManifestColdReviver, RegisterSubagentRequest, RevivedSessionContext,
-        RevivedSubagent, SubagentLifecycleManager,
-    },
+    manager::SubagentLifecycleManager,
     manifest::{
         MAX_MANIFEST_BYTES, MAX_PERSISTED_MANIFESTS, MAX_PERSISTED_TRANSCRIPT_ENTRIES,
         MAX_TRANSCRIPT_RECORD_BYTES, PersistedTranscriptRecord, SUBAGENT_MANIFEST_SCHEMA_VERSION,
         SubagentManifest, SubagentManifestStore,
+    },
+    reviver::{
+        ColdReviver, DEFAULT_IDLE_TTL_MS, DEFAULT_MAX_LIVE_IDLE, LifecycleConfig,
+        MAX_MANAGED_AGENTS, ManifestColdReviver, RegisterSubagentRequest, RevivedSessionContext,
+        RevivedSubagent,
     },
 };
 use crate::{address::MemberId, roster::MemberState, text::Label};
@@ -222,7 +224,7 @@ pub enum LifecycleError {
 }
 
 impl LifecycleError {
-    pub(crate) fn invalid(field: &'static str, reason: impl Into<String>) -> Self {
+    fn invalid(field: &'static str, reason: impl Into<String>) -> Self {
         Self::Invalid {
             field,
             reason: reason.into(),

@@ -21,7 +21,10 @@ use crate::{
     data_dir::check_private,
     lifecycle::{LifecycleError, SubagentLifecycleState},
     profiles::AgentProfileName,
-    structured::{BudgetSnapshot, OutputSchemaSpec, StepProgress, sanitize_and_redact},
+    structured::{
+        BudgetSnapshot, OutputSchemaSpec, StepProgress, StructuredError, sanitize_and_redact,
+        sanitize_and_redact_label,
+    },
     text::Label,
 };
 
@@ -88,7 +91,8 @@ pub struct SubagentManifest {
 }
 
 impl SubagentManifest {
-    /// Validate manifest schema version and collection bounds fail-closed (`CS-34`, `CS-37`).
+    /// Validate manifest schema version, state/tombstone invariants, `step_progress`, and
+    /// collection bounds fail-closed (`CS-34`, `CS-37`).
     pub fn validate(&self) -> Result<(), LifecycleError> {
         if self.schema_version != SUBAGENT_MANIFEST_SCHEMA_VERSION {
             return Err(LifecycleError::invalid(
@@ -98,6 +102,24 @@ impl SubagentManifest {
                     self.schema_version
                 ),
             ));
+        }
+        if self.tombstoned && self.state != SubagentLifecycleState::Killed {
+            return Err(LifecycleError::invalid(
+                "tombstoned",
+                format!(
+                    "tombstoned manifest must be in `killed` state, found `{}`",
+                    self.state
+                ),
+            ));
+        }
+        if !self.tombstoned && self.state == SubagentLifecycleState::Killed {
+            return Err(LifecycleError::invalid(
+                "tombstoned",
+                "manifest in `killed` state must set `tombstoned = true`",
+            ));
+        }
+        if let Some(progress) = &self.step_progress {
+            progress.validate().map_err(map_structured_error)?;
         }
         if self.transcript_tail.len() > MAX_PERSISTED_TRANSCRIPT_ENTRIES {
             return Err(LifecycleError::LimitReached {
@@ -122,6 +144,13 @@ impl SubagentManifest {
             }
         }
         Ok(())
+    }
+
+    /// Sanitize and redact persisted `Label` metadata fields (`task_summary`, `model`) in place
+    /// (`CS-54`, `R19`).
+    pub(super) fn sanitize_metadata(&mut self) {
+        self.task_summary = sanitize_and_redact_label(&self.task_summary);
+        self.model = self.model.as_ref().map(sanitize_and_redact_label);
     }
 
     /// Append a sanitized, redacted transcript record, evicting the oldest if at capacity.
@@ -172,10 +201,13 @@ impl SubagentManifestStore {
         &self.root_dir
     }
 
-    /// Atomically persist `manifest` after validating schema version and byte bounds.
+    /// Atomically persist `manifest` with owner-only permissions (`0o600` on Unix, owner-only ACL
+    /// on Windows, `CS-49`) after validating invariants and redacting metadata labels (`CS-54`).
     pub fn save(&self, manifest: &SubagentManifest) -> Result<(), LifecycleError> {
         manifest.validate()?;
-        let encoded = serde_json::to_vec_pretty(manifest)
+        let mut sanitized = manifest.clone();
+        sanitized.sanitize_metadata();
+        let encoded = serde_json::to_vec_pretty(&sanitized)
             .map_err(|error| LifecycleError::invalid("manifest", error.to_string()))?;
         if encoded.len() > MAX_MANIFEST_BYTES {
             return Err(LifecycleError::TooLarge {
@@ -184,16 +216,45 @@ impl SubagentManifestStore {
                 limit: MAX_MANIFEST_BYTES,
             });
         }
+        ensure_private_dir(&self.root_dir)?;
         let safe =
             SafeDir::open(&self.root_dir).map_err(|error| map_fs_error(&self.root_dir, error))?;
-        let file_name = manifest_file_name(&manifest.agent_id);
-        safe.write_file_atomic(&file_name, &encoded, false, true)
-            .map_err(|error| map_fs_error(&self.root_dir.join(&file_name), error))?;
+        let file_name = manifest_file_name(&sanitized.agent_id);
+        let target_path = self.root_dir.join(&file_name);
+        match safe.stat_entry(&file_name) {
+            Ok(info) if info.kind == EntryKind::File => {}
+            Ok(info) if info.kind == EntryKind::Symlink => {
+                return Err(LifecycleError::UnsafePath {
+                    path: target_path,
+                    reason: "symlink blocked".to_owned(),
+                });
+            }
+            Ok(info) => {
+                return Err(LifecycleError::UnsafePath {
+                    path: target_path,
+                    reason: format!("expected regular file, found {:?}", info.kind),
+                });
+            }
+            Err(FsSafeError::NotFound { .. }) => {}
+            Err(error) => return Err(map_fs_error(&target_path, error)),
+        }
+        private::replace_file(&target_path, &encoded).map_err(|error| {
+            if error.kind() == io::ErrorKind::InvalidInput && error.to_string().contains("symlink")
+            {
+                LifecycleError::UnsafePath {
+                    path: target_path,
+                    reason: error.to_string(),
+                }
+            } else {
+                LifecycleError::Io(error)
+            }
+        })?;
         Ok(())
     }
 
     /// Load a single subagent manifest from disk, returning `Ok(None)` when absent.
     pub fn load(&self, agent_id: &MemberId) -> Result<Option<SubagentManifest>, LifecycleError> {
+        ensure_private_dir(&self.root_dir)?;
         let safe =
             SafeDir::open(&self.root_dir).map_err(|error| map_fs_error(&self.root_dir, error))?;
         let file_name = manifest_file_name(agent_id);
@@ -209,7 +270,7 @@ impl SubagentManifestStore {
                 limit: MAX_MANIFEST_BYTES,
             });
         }
-        let manifest: SubagentManifest = serde_json::from_slice(&read.bytes)
+        let mut manifest: SubagentManifest = serde_json::from_slice(&read.bytes)
             .map_err(|error| LifecycleError::invalid("manifest", error.to_string()))?;
         manifest.validate()?;
         if !manifest
@@ -225,21 +286,43 @@ impl SubagentManifestStore {
                 ),
             ));
         }
+        manifest.sanitize_metadata();
         Ok(Some(manifest))
     }
 
     /// Scan and load all valid persisted manifests in deterministic order (bounded by
-    /// [`MAX_PERSISTED_MANIFESTS`]). Symlinks are refused/skipped fail-closed.
+    /// [`MAX_PERSISTED_MANIFESTS`]). Fails closed on directory truncation, mismatched manifest
+    /// filenames, or symlinked manifest entries (`CS-34`, `CS-37`).
     pub fn list_all(&self) -> Result<Vec<SubagentManifest>, LifecycleError> {
+        ensure_private_dir(&self.root_dir)?;
         let safe =
             SafeDir::open(&self.root_dir).map_err(|error| map_fs_error(&self.root_dir, error))?;
+        let max_scan = MAX_PERSISTED_MANIFESTS.saturating_mul(2);
         let listing = safe
-            .list_dir_page_bounded("", MAX_PERSISTED_MANIFESTS.saturating_mul(2))
+            .list_dir_page_bounded("", max_scan)
             .map_err(|error| map_fs_error(&self.root_dir, error))?;
+        if listing.truncated {
+            return Err(LifecycleError::LimitReached {
+                what: "manifest directory entries",
+                limit: max_scan,
+            });
+        }
         let mut manifests = Vec::new();
         for entry in listing.entries {
-            if entry.kind != EntryKind::File || !entry.name.ends_with(MANIFEST_SUFFIX) {
+            if !entry.name.ends_with(MANIFEST_SUFFIX) {
                 continue;
+            }
+            if entry.kind == EntryKind::Symlink {
+                return Err(LifecycleError::UnsafePath {
+                    path: self.root_dir.join(&entry.name),
+                    reason: "manifest file must not be a symlink".to_owned(),
+                });
+            }
+            if entry.kind != EntryKind::File {
+                return Err(LifecycleError::UnsafePath {
+                    path: self.root_dir.join(&entry.name),
+                    reason: format!("expected regular manifest file, found {:?}", entry.kind),
+                });
             }
             if manifests.len() >= MAX_PERSISTED_MANIFESTS {
                 return Err(LifecycleError::LimitReached {
@@ -257,9 +340,20 @@ impl SubagentManifestStore {
                     limit: MAX_MANIFEST_BYTES,
                 });
             }
-            let manifest: SubagentManifest = serde_json::from_slice(&read.bytes)
+            let mut manifest: SubagentManifest = serde_json::from_slice(&read.bytes)
                 .map_err(|error| LifecycleError::invalid("manifest", error.to_string()))?;
             manifest.validate()?;
+            let expected_name = manifest_file_name(&manifest.agent_id);
+            if entry.name != expected_name {
+                return Err(LifecycleError::invalid(
+                    "manifest.agent_id",
+                    format!(
+                        "manifest file `{}` does not match canonical filename `{expected_name}` for `{}`",
+                        entry.name, manifest.agent_id
+                    ),
+                ));
+            }
+            manifest.sanitize_metadata();
             manifests.push(manifest);
         }
         Ok(manifests)
@@ -330,6 +424,19 @@ fn ensure_private_dir(dir: &Path) -> Result<(), LifecycleError> {
         reason: error.to_string(),
     })?;
     Ok(())
+}
+
+fn map_structured_error(error: StructuredError) -> LifecycleError {
+    match error {
+        StructuredError::Invalid { field, reason } => LifecycleError::invalid(field, reason),
+        StructuredError::LimitReached { what, limit } => {
+            LifecycleError::LimitReached { what, limit }
+        }
+        StructuredError::TooLarge { what, size, limit } => {
+            LifecycleError::TooLarge { what, size, limit }
+        }
+        other => LifecycleError::invalid("step_progress", other.to_string()),
+    }
 }
 
 fn map_fs_error(path: &Path, error: FsSafeError) -> LifecycleError {
