@@ -151,13 +151,13 @@ impl ChannelBus {
         self.resolve_node_for_now(viewer, node)
     }
 
-    pub(crate) async fn resolve_for(
+    pub(crate) async fn resolve_for_wait(
         &self,
         viewer: &MemberId,
         member: &MemberRef,
     ) -> Result<MemberAddress, MeshError> {
         self.await_credential(viewer).await?;
-        self.with_state(|state, now_ms| state.resolve_for(viewer, member, now_ms))
+        self.with_state(|state, now_ms| state.resolve_for_wait(viewer, member, now_ms))
     }
 
     pub(crate) fn set_node_name(&self, name: NodeName) {

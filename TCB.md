@@ -15,11 +15,11 @@ The kernel is verified on Linux with these pinned versions.
 
 ## Kernel inventory
 
-All 199 items verify with 0 errors. `scripts/verify-kernel.sh` checks them and fails if the count differs from this table. CI runs it for every change to the kernel.
+All 202 items verify with 0 errors. `scripts/verify-kernel.sh` checks them and fails if the count differs from this table. CI runs it for every change to the kernel.
 
 | Kernel | Verified items | Covers |
 | --- | ---: | --- |
-| `crates/oms-mesh-kernel` | 199 | Policy, delegated credentials, revocation, waits, automatic answers, mailboxes |
+| `crates/oms-mesh-kernel` | 202 | Policy, delegated credentials, revocation, waits, automatic answers, mailboxes |
 
 ## Proof rules
 
@@ -67,7 +67,7 @@ A credential is a grant of the control plane and the delegations that its holder
 - An allow rule for a single member of the subject does not count for a credential that was passed on to another principal or bound to an agent key; pure same-principal hops on the root subject keep its per-member allow rules.
 - The reason of a refused credential is a true one (`refusal_is_true_spec`). Revocations are checked first, so a revoked credential is refused as `Revoked` even if it is out of date too, and a router cuts its holder off at once.
 - Whatever is allowed at the end of a chain is within the capabilities, the lifetime, the targets and the task of the grant and of every holder on the way.
-- Proofs: `chain::lemma_chain_only_narrows`, `proof::theorems::{theorem_delegation_never_widens, theorem_only_the_holder_delegates, theorem_denied_participant_ends_the_request, theorem_denied_agent_ends_the_request, theorem_denied_delegator_ends_the_request}`. Trace: `verified_trace_delegation`.
+- Proofs: `chain::lemma_chain_only_narrows`, `proof::theorems::{theorem_delegation_never_widens, theorem_only_the_holder_delegates, theorem_denied_participant_ends_the_request, theorem_denied_agent_ends_the_request, theorem_denied_delegator_ends_the_request}`. Traces: `verified_trace_delegation`, `verified_trace_delegator_deny`.
 
 ### fence
 

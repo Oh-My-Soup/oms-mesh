@@ -656,14 +656,15 @@ async fn a_guest_cannot_probe_hidden_nodes_or_members_through_resolution_mention
         .unwrap_err();
     assert_eq!(err_direct.code(), ErrorCode::NotFound, "{err_direct}");
 
-    // `wait` for anyone must not treat hidden working members (Butler / server/Anchor) as runnable.
-    let err_anyone = guest
+    // `wait` for anyone counts hidden running members (Butler / server/Anchor) as runnable,
+    // matching how a node treats hidden members of other nodes.
+    let timed_out = guest
         .wait(WaitRequest::for_anyone(Duration::from_millis(50)))
         .await
-        .unwrap_err();
+        .unwrap();
     assert!(
-        matches!(err_anyone, MeshError::NoRunnablePeer),
-        "hidden working members leaked through wait-for-anyone: {err_anyone:?}"
+        timed_out.is_none(),
+        "wait-for-anyone with hidden working peers should wait until timeout: {timed_out:?}"
     );
 
     // 4. Mentions in `#lab` must not resolve hidden local or remote members in `#lab`.
@@ -758,7 +759,10 @@ async fn ended_guests_and_members_without_discover_cannot_probe_hidden_targets()
         "unknown member leaked hidden remote member: {ghost_err}"
     );
 
-    // 2. Live regular member lacking MeshCap::DISCOVER fails closed everywhere.
+    // 2. Live regular member lacking MeshCap::DISCOVER (with SEND_A2A only):
+    //    - hidden remote node names and `only server/Anchor` hints stay hidden,
+    //    - `peers` and mentions stay hidden,
+    //    - `wait <member>` (when SEND_A2A is allowed, matching `post`) and `wait` for anyone work!
     let blind = desktop
         .bus()
         .register(MemberSpec {
@@ -774,29 +778,38 @@ async fn ended_guests_and_members_without_discover_cannot_probe_hidden_targets()
         !err_anchor.to_string().contains("server") && !err_anchor.to_string().contains("only"),
         "member without DISCOVER leaked remote hint: {err_anchor}"
     );
-    let err_butler = run(&desktop, &blind, "wait Butler").await.unwrap_err();
-    assert_eq!(err_butler.code(), ErrorCode::NotFound, "{err_butler}");
     let err_node = run(&desktop, &blind, "wait server/Anchor")
         .await
         .unwrap_err();
     assert_eq!(err_node.code(), ErrorCode::NotFound, "{err_node}");
     assert!(!err_node.to_string().contains(&server_hex), "{err_node}");
 
-    let err_direct = blind
-        .wait(WaitRequest::for_member(
-            butler.address().clone(),
-            Duration::from_millis(50),
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(err_direct.code(), ErrorCode::NotFound, "{err_direct}");
-    let err_anyone = blind
-        .wait(WaitRequest::for_anyone(Duration::from_millis(50)))
-        .await
-        .unwrap_err();
+    // `Blind` has `SEND_A2A` on `Butler`, so both `wait Butler` and `wait` for anyone return
+    // `Butler`'s answer while `Butler` is working.
+    let (waited_named, ()) = tokio::join!(run(&desktop, &blind, "wait Butler"), async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        butler
+            .send(to_member(blind.address(), "named reply from butler"))
+            .await
+            .unwrap();
+    });
     assert!(
-        matches!(err_anyone, MeshError::NoRunnablePeer),
-        "hidden working peers leaked to member without DISCOVER: {err_anyone:?}"
+        waited_named
+            .unwrap()
+            .text
+            .contains("named reply from butler"),
+        "member with SEND_A2A without DISCOVER could not wait by name"
+    );
+    let (waited_any, ()) = tokio::join!(run(&desktop, &blind, "wait"), async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        butler
+            .send(to_member(blind.address(), "any reply from butler"))
+            .await
+            .unwrap();
+    });
+    assert!(
+        waited_any.unwrap().text.contains("any reply from butler"),
+        "member with SEND_A2A without DISCOVER could not wait for anyone"
     );
     let err_peers = run(&desktop, &blind, "peers").await.unwrap_err();
     assert!(
@@ -815,8 +828,9 @@ async fn ended_guests_and_members_without_discover_cannot_probe_hidden_targets()
         );
     }
 
-    // 3. Live regular member WITH DISCOVER denied `discover` on `server/*` and `desktop/Butler`,
-    // plus its local child, must also have those targets hidden across peers, waits, and mentions.
+    // 3. Live regular member WITH DISCOVER denied `discover` on `server/*` and denied `discover` +
+    // `send-a2a` on `desktop/Butler`, plus its local child, must have those targets hidden across
+    // peers, named waits, and mentions.
     let filtered = agent(desktop.bus(), "Filtered");
     run(&desktop, &filtered, "add FilteredChild --caps all work")
         .await
@@ -824,15 +838,21 @@ async fn ended_guests_and_members_without_discover_cannot_probe_hidden_targets()
     let child = soon("filtered child", workers.recv()).await.unwrap();
     next_turn(&child).await;
 
-    for target in [
-        TargetPattern::members_of(server.node().node()),
-        TargetPattern::Exact(oms_mesh::policy::Target::Member(butler.address().clone())),
+    for (target, caps) in [
+        (
+            TargetPattern::members_of(server.node().node()),
+            MeshCap::DISCOVER,
+        ),
+        (
+            TargetPattern::Exact(oms_mesh::policy::Target::Member(butler.address().clone())),
+            MeshCap::DISCOVER | MeshCap::SEND_A2A,
+        ),
     ] {
         control_plane(&home)
             .add_rule(PolicyRule::deny(
                 SubjectPattern::Member(filtered.address().clone()),
                 target,
-                MeshCap::DISCOVER,
+                caps,
             ))
             .await
             .unwrap();

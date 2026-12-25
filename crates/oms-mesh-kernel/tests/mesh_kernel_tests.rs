@@ -8,8 +8,9 @@ use oms_mesh_kernel::{
     automatic_reply, check_wait_admission, check_wait_edge_acyclic, evaluate_chain,
     find_hanging_wait, next_sequence,
     proof::traces::{
-        READ, WRITE, verified_trace_delegation, verified_trace_last_runner, verified_trace_mailbox,
-        verified_trace_policy, verified_trace_wait_cycle, verified_trace_wake_reply,
+        READ, WRITE, verified_trace_delegation, verified_trace_delegator_deny,
+        verified_trace_last_runner, verified_trace_mailbox, verified_trace_policy,
+        verified_trace_wait_cycle, verified_trace_wake_reply,
     },
     scope_admits, scope_within, should_trigger_wake_reply,
 };
@@ -94,6 +95,9 @@ fn the_traces_reach_what_they_promise() {
         Some(MeshKernelError::CapabilityEscalation { hop: 0 })
     );
     assert_eq!(revoked.err(), Some(MeshKernelError::Revoked));
+    let (delegator_allowed, delegator_denied) = verified_trace_delegator_deny();
+    assert!(delegator_allowed.is_ok_and(|grant| grant.holder == BOB && grant.hops == 1));
+    assert_eq!(delegator_denied.err(), Some(MeshKernelError::ExplicitDeny));
     assert_eq!(
         verified_trace_wait_cycle(),
         (Ok(()), Err(MeshKernelError::WaitCycle))
