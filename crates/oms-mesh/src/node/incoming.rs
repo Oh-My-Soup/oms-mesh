@@ -20,7 +20,7 @@ use crate::{
     roster::MAX_MEMBERS_PER_NODE,
     runtime::lock,
     text::Label,
-    token::MeshToken,
+    token::{MeshToken, VerifiedToken},
 };
 
 /// What this node has accepted from one signer.
@@ -166,6 +166,7 @@ impl Inner {
     fn note_session(&self, sync: &RosterSync) {
         let node = sync.node.node;
         let mut state = lock(&self.state);
+        state.note_enrolled(node);
         if sync.left {
             state.sessions.remove(&node);
             return;
@@ -237,6 +238,7 @@ impl Inner {
         let header = &envelope.header;
         let (subject, signer) = (envelope.token.subject(), envelope.token.holder());
         let mut state = lock(&self.state);
+        state.note_enrolled(subject);
         let gates = &mut state.gates;
         if !gates.contains_key(&subject) && gates.len() >= MAX_NODES {
             gates.retain(|root, entry| {
@@ -273,6 +275,18 @@ impl Inner {
         Ok(())
     }
 
+    /// Which node pays for wakes caused by this envelope: the enrolled node that signed it, or
+    /// the credential's root subject if the signer is not enrolled (such as an agent with its own
+    /// key).
+    fn wake_source(&self, token: &VerifiedToken) -> NodeId {
+        let signer = token.holder();
+        if lock(&self.state).is_enrolled(&signer) {
+            signer
+        } else {
+            token.subject()
+        }
+    }
+
     async fn dispatch(self: &Arc<Self>, id: EnvelopeId, opened: OpenedEnvelope) {
         let OpenedEnvelope {
             header,
@@ -280,7 +294,7 @@ impl Inner {
             body,
         } = opened;
         let from = header.from;
-        let wake_source = token.subject();
+        let wake_source = self.wake_source(&token);
         let reply = match (body, header.to) {
             (EnvelopeBody::DirectMessage(message), EnvelopeTarget::Member(to)) => {
                 let received =
@@ -1030,6 +1044,117 @@ mod tests {
             desk.node.bus().member(scout.id()).unwrap().state,
             MemberState::Idle,
             "21st fresh delegated key bypassed WAKE_BUDGET"
+        );
+    }
+
+    #[tokio::test]
+    async fn enrolled_signers_under_a_delegated_credential_each_have_their_own_wake_budget() {
+        use crate::{channels::TurnOutcome, roster::MemberState};
+
+        let desk = Desk::start().await;
+        let desktop = identity(2);
+        let own = desk.mesh.token_of(&desktop);
+        let lead = desk
+            .node
+            .bus()
+            .register(MemberSpec {
+                answers_automatically: false,
+                ..MemberSpec::worker("Lead".parse().unwrap(), "agent".parse().unwrap())
+            })
+            .unwrap();
+
+        // Register laptop and server as known enrolled nodes via verified RosterSync certificates.
+        for peer in [&desk.laptop, &desk.server] {
+            let cert = desk
+                .mesh
+                .control_plane
+                .issue(peer.node_id())
+                .unwrap()
+                .certificate;
+            desk.node
+                .inner
+                .receive(Frame::RosterSync(Box::new(RosterSync {
+                    node: cert,
+                    session: 1,
+                    complete: true,
+                    members: Vec::new(),
+                    removed: Vec::new(),
+                    left: false,
+                })))
+                .await
+                .unwrap();
+        }
+
+        // Both laptop and server act with credentials delegated from desktop (token.subject == desktop).
+        let laptop_token = own
+            .attenuate(&desktop, rights(&desk.laptop, &own, MeshCap::SEND_A2A))
+            .unwrap();
+        let server_token = own
+            .attenuate(&desktop, rights(&desk.server, &own, MeshCap::SEND_A2A))
+            .unwrap();
+
+        let send_from = |peer: &MeshIdentity, token: &MeshToken, seq: u64| {
+            let from = MemberAddress::new(peer.node_id(), format!("W{seq}").parse().unwrap());
+            let body = EnvelopeBody::DirectMessage(DirectMessage {
+                id: MessageId::new(&peer.node_id(), 1, seq),
+                body: format!("done {seq}").parse().unwrap(),
+                reply_to: None,
+                flags: MessageFlags::default(),
+            });
+            desk.seal(from, desk.member("Lead"), &body, (token, peer), seq)
+        };
+
+        // 12 wakes from laptop + 12 wakes from server = 24 wakes total (> 20), all under desktop's
+        // root grant, must all wake the idle Lead because each enrolled signer has its own 20.
+        let wake_wait = std::time::Duration::from_secs(2);
+        for seq in 1..=12_u64 {
+            desk.node
+                .inner
+                .receive_envelope(&send_from(&desk.laptop, &laptop_token, seq))
+                .await;
+            assert!(
+                tokio::time::timeout(wake_wait, lead.next_event())
+                    .await
+                    .expect("laptop wake timed out")
+                    .is_some()
+            );
+            lead.finish_turn(TurnOutcome::Finished("ok".into())).await;
+
+            desk.node
+                .inner
+                .receive_envelope(&send_from(&desk.server, &server_token, seq))
+                .await;
+            assert!(
+                tokio::time::timeout(wake_wait, lead.next_event())
+                    .await
+                    .expect("server wake timed out")
+                    .is_some()
+            );
+            lead.finish_turn(TurnOutcome::Finished("ok".into())).await;
+        }
+
+        // Sending 8 more from laptop fills laptop's 20-wake budget; the 21st from laptop is blocked.
+        for seq in 13..=20_u64 {
+            desk.node
+                .inner
+                .receive_envelope(&send_from(&desk.laptop, &laptop_token, seq))
+                .await;
+            assert!(
+                tokio::time::timeout(wake_wait, lead.next_event())
+                    .await
+                    .expect("laptop wake timed out")
+                    .is_some()
+            );
+            lead.finish_turn(TurnOutcome::Finished("ok".into())).await;
+        }
+        desk.node
+            .inner
+            .receive_envelope(&send_from(&desk.laptop, &laptop_token, 21))
+            .await;
+        assert_eq!(
+            desk.node.bus().member(lead.id()).unwrap().state,
+            MemberState::Idle,
+            "21st wake from enrolled signer exceeded WAKE_BUDGET"
         );
     }
 }

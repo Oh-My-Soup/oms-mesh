@@ -257,8 +257,8 @@ impl ChannelBus {
             .await
     }
 
-    /// Delivers a message from a member of another node. `wake_source` is the enrolled root
-    /// subject of the sender's credential, which pays for any turn started here.
+    /// Delivers a message from a member of another node. `wake_source` is the enrolled node that
+    /// pays for any turn started here (the enrolled signer, or the root subject if unenrolled).
     pub(crate) async fn receive_direct(
         &self,
         from: MemberAddress,

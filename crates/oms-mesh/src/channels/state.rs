@@ -623,8 +623,8 @@ impl BusState {
     }
 
     /// Interrupts a member. An idle one starts a turn with the instruction, and so does one whose
-    /// turn ends before its host has taken the instruction. `wake_source` is the enrolled root
-    /// subject of a remote instruction, or `None` for a local one.
+    /// turn ends before its host has taken the instruction. `wake_source` is the enrolled node
+    /// that pays for a remote instruction, or `None` for a local one.
     pub(super) fn steer(
         &mut self,
         id: &MemberId,
@@ -836,7 +836,7 @@ impl BusState {
         }
     }
 
-    /// Whether `node` (an enrolled root subject) may start one more turn here now. Counts it if so.
+    /// Whether `node` (an enrolled node) may start one more turn here now. Counts it if so.
     /// Only prunes all entries when the map reaches `MAX_NODES`, keeping normal wakes O(1).
     fn spend_wake(&mut self, node: &NodeId, now_ms: u64) -> bool {
         if !self.wakes.contains_key(node) && self.wakes.len() >= MAX_NODES {

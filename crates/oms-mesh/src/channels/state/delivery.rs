@@ -99,7 +99,7 @@ pub(in crate::channels) struct Composed {
     pub(in crate::channels) message: Arc<BusMessage>,
     /// The member that sends it, or `None` for a message from another node.
     pub(in crate::channels) sender: Option<Sender>,
-    /// The enrolled root subject that pays for remote turns, or `None` for local messages.
+    /// The enrolled node that pays for remote turns, or `None` for local messages.
     pub(in crate::channels) wake_source: Option<NodeId>,
     pub(in crate::channels) route: Route,
     pub(in crate::channels) unreached: Vec<String>,
@@ -116,7 +116,7 @@ pub(in crate::channels) struct Incoming {
     pub(in crate::channels) flags: MessageFlags,
     pub(in crate::channels) mentions: Vec<Mention>,
     pub(in crate::channels) sent_at_ms: u64,
-    /// The enrolled root subject of the sender's credential.
+    /// The enrolled node that pays for wakes caused by this message.
     pub(in crate::channels) wake_source: NodeId,
 }
 
