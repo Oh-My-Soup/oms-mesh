@@ -922,7 +922,7 @@ mod tests {
         };
 
         // Compressed equivalent chain: laptop -> desktop (1 counted hop, remaining = 4 - 1 = 3).
-        // Same caps, scope, holder, participant set, and delegator — must still be refused.
+        // Same caps, scope, holder, participant set, and delegator: must still be refused.
         let compressed = own
             .attenuate_as(
                 laptop,

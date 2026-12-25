@@ -23,7 +23,8 @@ pub const PROJECT_AGENTS_REL_DIR: &str = ".oms/agents";
 /// Relative path under a user agent directory (`$OMS_AGENT_DIR` or `~/.oms/agent`) containing
 /// user-scoped agent profiles.
 pub const USER_AGENTS_REL_DIR: &str = "agents";
-/// Maximum discovery warnings retained in one [`DiscoveryReport`] (`CS-37`).
+/// Maximum discovery warnings retained in one [`DiscoveryReport`] (`CS-37`), not counting
+/// [`DiscoveryWarning::ProjectProfileOverride`]. There is at most one of those per profile file.
 pub const MAX_DISCOVERY_WARNINGS: usize = 256;
 /// Bundled review profiles that project repositories are never permitted to override (`RFC-0002` §3).
 pub const PROJECT_PROTECTED_PROFILES: &[&str] = &["reviewer", "security-reviewer"];
@@ -338,14 +339,12 @@ pub(super) fn discover_profiles_with_baselines(
                     );
                     continue;
                 }
-                push_warning(
-                    &mut warnings,
-                    DiscoveryWarning::ProjectProfileOverride {
-                        file_name,
-                        profile_name: profile.name.clone(),
-                        replaced_source: baseline.source,
-                    },
-                );
+                // Always kept, or a repository could hide it behind many broken files.
+                warnings.push(DiscoveryWarning::ProjectProfileOverride {
+                    file_name,
+                    profile_name: profile.name.clone(),
+                    replaced_source: baseline.source,
+                });
             } else if !profiles.contains_key(&profile.name)
                 && profiles.len() >= MAX_REGISTRY_PROFILES
             {

@@ -776,9 +776,7 @@ impl ChannelBus {
                 // The awaited member may have been woken just now on another node.
                 (Err(error), true) if !is_settled && WaitRefusal::of(&error).is_some() => {
                     if !settling_started {
-                        if let Some(deadline) = Instant::now().checked_add(SETTLING_TIME) {
-                            settling.as_mut().reset(deadline);
-                        }
+                        settling.set(sleep(SETTLING_TIME));
                         settling_started = true;
                     }
                     is_settled = tokio::select! {

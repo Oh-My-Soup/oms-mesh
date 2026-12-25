@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs,
+    path::Path,
 };
 
 use oms_contracts::{CapabilitySpec, ModelRole, SchedulingClass};
@@ -14,10 +15,10 @@ use oms_mesh::profiles::{
     BUNDLED_PROFILE_NAMES, DiscoveryConfig, DiscoveryWarning, EscalationReason,
     MAX_DISCOVERED_PROFILES_PER_DIR, MAX_FRONTMATTER_BYTES, MAX_FRONTMATTER_LINES,
     MAX_PROFILE_FILE_BYTES, MAX_SKILL_ALLOWLIST_LEN, MAX_TOOL_ALLOWLIST_LEN, ModelOverride,
-    ModelSelection, ParentSpawnContext, ProfileError, SkillAllowlist, SkillName, SkillSelector,
-    SpawnDenial, SpawnTargets, ToolAllowlist, ToolName, UnpackOptions, bundled_profile,
-    bundled_profiles, discover_profiles, parse_profile_markdown, render_profile_markdown,
-    unpack_bundled_profiles,
+    ModelSelection, PROJECT_AGENTS_REL_DIR, ParentSpawnContext, ProfileError, SkillAllowlist,
+    SkillName, SkillSelector, SpawnDenial, SpawnTargets, ToolAllowlist, ToolName,
+    USER_AGENTS_REL_DIR, UnpackOptions, bundled_profile, bundled_profiles, discover_profiles,
+    parse_profile_markdown, render_profile_markdown, unpack_bundled_profiles,
 };
 
 #[cfg(test)]
@@ -51,6 +52,26 @@ fn read_tools(names: &[&str]) -> BTreeMap<ToolName, SchedulingClass> {
         .iter()
         .map(|name| (tool_name(name), SchedulingClass::Read))
         .collect()
+}
+
+/// Links `link` to the directory `target`: a symlink, or a junction if this Windows account may
+/// not create symlinks. `false` on Wine, which reports success and creates nothing.
+#[cfg(test)]
+fn link_dir(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_dir(target, link).is_err() {
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/j"])
+            .args([link, target])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    link.is_symlink()
 }
 
 #[test]
@@ -813,7 +834,7 @@ fn discovery_blocks_symlinked_profile_files_and_fails_closed_on_symlinked_agent_
         } => {
             assert_eq!(origin, AgentProfileSource::Project);
             assert!(
-                path.is_absolute() && path.ends_with(std::path::Path::new(".oms").join("agents")),
+                path.is_absolute() && path.ends_with(Path::new(".oms").join("agents")),
                 "error path must be full path, got {}",
                 path.display()
             );
@@ -991,7 +1012,8 @@ fn unpack_bundled_profiles_roundtrips_idempotently_and_honors_overwrite() {
     let agent_dir = temp.path().join("agent");
     let target_dir = agent_dir.join("agents");
 
-    let first = unpack_bundled_profiles(&target_dir, UnpackOptions::default()).unwrap();
+    let first =
+        unpack_bundled_profiles(&agent_dir, USER_AGENTS_REL_DIR, UnpackOptions::default()).unwrap();
     assert_eq!(first.target_dir, target_dir);
     assert_eq!(first.total, BUNDLED_PROFILE_NAMES.len());
     assert_eq!(first.written.len(), BUNDLED_PROFILE_NAMES.len());
@@ -999,7 +1021,7 @@ fn unpack_bundled_profiles_roundtrips_idempotently_and_honors_overwrite() {
 
     // Every unpacked Markdown file parses back identically to its bundled definition and is
     // discovered cleanly under `agent_dir`.
-    let report = discover_profiles(&DiscoveryConfig::new(None, Some(agent_dir))).unwrap();
+    let report = discover_profiles(&DiscoveryConfig::new(None, Some(agent_dir.clone()))).unwrap();
     assert_eq!(report.warnings, Vec::<DiscoveryWarning>::new());
     assert_eq!(report.failed_profiles, BTreeSet::new());
     assert_eq!(report.profiles.len(), BUNDLED_PROFILE_NAMES.len());
@@ -1031,7 +1053,8 @@ fn unpack_bundled_profiles_roundtrips_idempotently_and_honors_overwrite() {
     );
     fs::write(&custom_scout_path, custom_content).unwrap();
 
-    let second = unpack_bundled_profiles(&target_dir, UnpackOptions::default()).unwrap();
+    let second =
+        unpack_bundled_profiles(&agent_dir, USER_AGENTS_REL_DIR, UnpackOptions::default()).unwrap();
     assert_eq!(second.written, Vec::<AgentProfileName>::new());
     assert_eq!(second.skipped.len(), BUNDLED_PROFILE_NAMES.len());
     assert_eq!(
@@ -1040,7 +1063,12 @@ fn unpack_bundled_profiles_roundtrips_idempotently_and_honors_overwrite() {
     );
 
     // Overwriting restores all 5 canonical bundled files atomically.
-    let forced = unpack_bundled_profiles(&target_dir, UnpackOptions { overwrite: true }).unwrap();
+    let forced = unpack_bundled_profiles(
+        &agent_dir,
+        USER_AGENTS_REL_DIR,
+        UnpackOptions { overwrite: true },
+    )
+    .unwrap();
     assert_eq!(forced.written.len(), BUNDLED_PROFILE_NAMES.len());
     assert_eq!(forced.skipped, Vec::<AgentProfileName>::new());
     assert_eq!(
@@ -1049,28 +1077,90 @@ fn unpack_bundled_profiles_roundtrips_idempotently_and_honors_overwrite() {
     );
 }
 
+#[test]
+fn unpack_bundled_profiles_refuses_links_at_every_level_below_the_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let outside = temp.path().join("outside");
+    let outside_agents = outside.join("agents");
+    let outside_scout = outside_agents.join("scout.md");
+    let missing = temp.path().join("missing");
+    fs::create_dir_all(&outside_agents).unwrap();
+    fs::write(&outside_scout, "do not overwrite").unwrap();
+
+    for (project_name, link_path, target) in [
+        ("linked-oms", ".oms", &outside),
+        ("linked-agents", ".oms/agents", &outside_agents),
+        ("dangling-oms", ".oms", &missing),
+    ] {
+        let project = temp.path().join(project_name);
+        let link = project.join(link_path);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        if !link_dir(target, &link) {
+            return;
+        }
+
+        let result = unpack_bundled_profiles(
+            &project,
+            PROJECT_AGENTS_REL_DIR,
+            UnpackOptions { overwrite: true },
+        );
+        assert!(
+            matches!(result, Err(ProfileError::UnsafePath { .. })),
+            "{project_name}: {result:?}"
+        );
+    }
+
+    assert_eq!(
+        fs::read_to_string(&outside_scout).unwrap(),
+        "do not overwrite"
+    );
+    assert_eq!(fs::read_dir(&outside_agents).unwrap().count(), 1);
+    assert!(!missing.exists());
+}
+
+#[test]
+fn unpack_bundled_profiles_creates_project_directories_below_a_linked_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let linked_project = temp.path().join("linked-project");
+    fs::create_dir_all(&project).unwrap();
+    if !link_dir(&project, &linked_project) {
+        return;
+    }
+
+    let report = unpack_bundled_profiles(
+        &linked_project,
+        PROJECT_AGENTS_REL_DIR,
+        UnpackOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(report.written.len(), BUNDLED_PROFILE_NAMES.len());
+
+    let agents = project.join(".oms").join("agents");
+    assert_eq!(
+        fs::read_dir(agents).unwrap().count(),
+        BUNDLED_PROFILE_NAMES.len()
+    );
+}
+
 #[cfg(unix)]
 #[test]
-fn unpack_bundled_profiles_refuses_symlinked_target_dir_or_files() {
+fn unpack_bundled_profiles_refuses_symlinked_files() {
     use std::os::unix::fs::symlink;
 
     let temp = tempfile::tempdir().unwrap();
-    let real_dir = temp.path().join("real");
-    let link_dir = temp.path().join("link");
-    fs::create_dir_all(&real_dir).unwrap();
-    symlink(&real_dir, &link_dir).unwrap();
-
-    assert!(matches!(
-        unpack_bundled_profiles(&link_dir, UnpackOptions::default()),
-        Err(ProfileError::UnsafePath { .. })
-    ));
-
+    let agents = temp.path().join("agents");
     let outside_file = temp.path().join("outside.md");
+    fs::create_dir_all(&agents).unwrap();
     fs::write(&outside_file, "do not overwrite").unwrap();
-    symlink(&outside_file, real_dir.join("scout.md")).unwrap();
+    symlink(&outside_file, agents.join("scout.md")).unwrap();
 
     assert!(matches!(
-        unpack_bundled_profiles(&real_dir, UnpackOptions { overwrite: true }),
+        unpack_bundled_profiles(
+            temp.path(),
+            USER_AGENTS_REL_DIR,
+            UnpackOptions { overwrite: true }
+        ),
         Err(ProfileError::UnsafePath { .. })
     ));
     assert_eq!(
@@ -1191,6 +1281,46 @@ fn broken_user_or_project_profile_disables_name_instead_of_falling_back_to_bundl
             Err(SpawnDenial::ProfileDisabled(name))
         );
     }
+}
+
+#[test]
+fn broken_files_do_not_hide_that_a_project_replaced_a_trusted_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent_dir = temp.path().join("agent");
+    let project = temp.path().join("project");
+    let user_agents = agent_dir.join("agents");
+    let project_agents = project.join(".oms").join("agents");
+    fs::create_dir_all(&user_agents).unwrap();
+    fs::create_dir_all(&project_agents).unwrap();
+
+    // One broken user file and a full project directory give more warnings than are kept.
+    fs::write(user_agents.join("broken.md"), "no frontmatter").unwrap();
+    for idx in 1..MAX_DISCOVERED_PROFILES_PER_DIR {
+        let broken = project_agents.join(format!("broken-{idx:03}.md"));
+        fs::write(broken, "no frontmatter").unwrap();
+    }
+    fs::write(
+        project_agents.join("scout.md"),
+        concat!(
+            "---\n",
+            "name: scout\n",
+            "description: Project scout\n",
+            "read_only: true\n",
+            "tools: [read]\n",
+            "---\n",
+            "Project prompt.\n",
+        ),
+    )
+    .unwrap();
+
+    let report = discover_profiles(&DiscoveryConfig::new(Some(project), Some(agent_dir))).unwrap();
+    let scout = report.profiles.get(&profile_name("scout")).unwrap();
+    assert_eq!(scout.source, AgentProfileSource::Project);
+    assert!(report.warnings.iter().any(|warning| matches!(
+        warning,
+        DiscoveryWarning::ProjectProfileOverride { profile_name, .. }
+            if *profile_name == scout.name
+    )));
 }
 
 #[test]

@@ -189,6 +189,9 @@ impl Uplink for NodeUplink {
 
     fn spawn_worker(&self, spawn: RemoteSpawn) -> Result<RelayTicket, MeshError> {
         let node = self.0.upgrade().ok_or(MeshError::NotConnected)?;
+        // The roster has to be read under this lock, or a worker confirmed in between would be
+        // missing from it and lose its renewals.
+        let mut state = lock(&node.state);
         let members = node.bus.members();
         let running: BTreeSet<_> = members
             .iter()
@@ -200,7 +203,6 @@ impl Uplink for NodeUplink {
             .filter(|record| record.state.has_ended())
             .map(crate::roster::MemberRecord::address)
             .collect();
-        let mut state = lock(&node.state);
         state.prune_ended_matching_workers(&spawn.worker, &ended);
         let in_flight = state.pending_spawn_count();
         if state.workers.len().saturating_add(in_flight) >= MAX_WORKERS {
@@ -427,12 +429,20 @@ impl State {
 
     /// Drops pending and stalled entries whose caller has gone or whose deadline has elapsed.
     fn prune_over(&mut self) {
+        self.prune_unawaited();
+        self.pending
+            .retain(|_, pending| !matches!(pending, Pending::Letter(letter) if letter.is_over()));
+        self.prune_ended_confirmed_spawns();
+    }
+
+    /// Like [`Self::prune_over`], but keeps every spawn that was sent. Its worker can still be
+    /// confirmed, and without its rights nobody would renew its credential.
+    fn prune_unawaited(&mut self) {
         self.pending.retain(|_, pending| match pending {
-            Pending::Letter(letter) => !letter.is_over(),
+            Pending::Letter(letter) => letter.spawn.is_some() || !letter.is_over(),
             Pending::Request(caller) => !caller.is_closed(),
             Pending::Renewal | Pending::Offer => true,
         });
-        self.prune_ended_confirmed_spawns();
         self.stalled.retain(|letter| !letter.is_over());
     }
 
@@ -442,7 +452,7 @@ impl State {
             return Err(MeshError::NotConnected);
         }
         if self.pending.len() >= MAX_PENDING {
-            self.prune_over();
+            self.prune_unawaited();
         }
         if self.pending.len() >= MAX_PENDING {
             return Err(MeshError::Busy("the connection to the mesh".into()));
@@ -1578,6 +1588,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn making_room_keeps_an_abandoned_spawn_that_its_node_can_still_confirm() {
+        let mut harness = SpawnRouter::start().await;
+        let (lab, mut conn) = harness.connect_lab().await;
+        let lead = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+
+        // The caller gives up while the other node still starts the worker.
+        let request = harness.spawn_request();
+        let bus = lab.bus().clone();
+        let from = lead.id().clone();
+        let spawning = tokio::spawn(async move { bus.spawn(&from, request).await });
+        let envelope = next_envelope(&mut conn).await;
+        spawning.abort();
+        assert!(spawning.await.is_err());
+
+        {
+            let mut state = lock(&lab.inner.state);
+            for seq in (0..=u64::MAX).rev().take(MAX_PENDING) {
+                let (caller, _) = oneshot::channel();
+                state.pending.insert(seq, Pending::Request(caller));
+            }
+            state.make_room().unwrap();
+            assert!(state.pending.len() < MAX_PENDING);
+        }
+
+        let spawned = ReplyBody::Spawned("Visitor".parse().unwrap());
+        let Frame::RelayReply(reply) = harness.reply_from_desktop(&envelope, &spawned) else {
+            panic!("expected RelayReply");
+        };
+        lab.inner.receive_reply(&reply).unwrap();
+
+        let worker = MemberAddress::new(harness.desktop.node_id(), "Visitor".parse().unwrap());
+        assert_eq!(
+            lock(&lab.inner.state)
+                .workers
+                .get(&worker)
+                .map(|tracked| tracked.confirmation),
+            Some(SpawnConfirmation::Confirmed(envelope.header.seq)),
+            "making room dropped a spawn, so its worker gets no renewals"
+        );
+    }
+
+    #[tokio::test]
     async fn renew_workers_preserves_spawner_identity_and_local_ancestors() {
         let mut harness = SpawnRouter::start().await;
         let (lab, mut conn) = harness.connect_lab().await;
@@ -1879,7 +1937,7 @@ mod tests {
         }
 
         // Drain wire frames during a quiet window: only NodeWorker's renewal (under desktop's own
-        // subject) and Frame::Renew may appear — NEVER any gen1 retry or server-signed envelope.
+        // subject) and Frame::Renew may appear, NEVER any gen1 retry or server-signed envelope.
         let quiet = Duration::from_millis(120);
         while let Ok(Ok(Some(frame))) = timeout(quiet, conn.reader.receive(IDLE_DEADLINE)).await {
             match frame {
@@ -2345,7 +2403,7 @@ mod tests {
             .unwrap();
 
         // Collect all renewal envelopes sent after refresh: ONLY the replacement's renewal
-        // (carrying Muted, which policy denies on server/Remote) may be sent — NEVER a retry
+        // (carrying Muted, which policy denies on server/Remote) may be sent, NEVER a retry
         // stamped with Lead's local_ancestors.
         let mut saw_muted_renewal = false;
         let quiet = Duration::from_millis(150);
