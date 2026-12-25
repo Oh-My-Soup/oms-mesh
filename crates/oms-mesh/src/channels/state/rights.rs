@@ -531,6 +531,33 @@ impl BusState {
         .is_ok()
     }
 
+    /// Whether `viewer` may target `member` in a named `wait`: anyone permitted to `DISCOVER` or
+    /// `SEND_A2A` to `member` (matching `post`).
+    pub(super) fn can_wait_for(
+        &self,
+        viewer: &MemberId,
+        member: &MemberAddress,
+        now_ms: u64,
+    ) -> bool {
+        if self.can_discover(viewer, member, now_ms) {
+            return true;
+        }
+        let is_live = self
+            .members
+            .get(viewer)
+            .is_some_and(|local| local.live.is_some());
+        if !is_live {
+            return false;
+        }
+        self.check(
+            viewer,
+            &Target::Member(member.clone()),
+            MeshCap::SEND_A2A,
+            now_ms,
+        )
+        .is_ok()
+    }
+
     /// Whether `viewer` may know that another node exists (it is live and can `DISCOVER` at least
     /// one member there, matching [`Self::visible_nodes`]).
     pub(super) fn can_discover_node(&self, viewer: &MemberId, node: NodeId, now_ms: u64) -> bool {

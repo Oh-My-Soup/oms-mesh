@@ -281,7 +281,7 @@ impl MeshNode {
                 timeout,
             } => {
                 let from = match from {
-                    Some(member) => Some(bus.resolve_for(by, &member).await?),
+                    Some(member) => Some(bus.resolve_for_wait(by, &member).await?),
                     None => None,
                 };
                 let request = WaitRequest {

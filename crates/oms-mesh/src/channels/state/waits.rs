@@ -74,8 +74,11 @@ impl BusState {
                 }
             }
         }
-        let visible = self.visible_members(id, now_ms);
-        WaitView::of_node(self.node, visible.iter()).admit(&address, &target)?;
+        if let WaitTarget::Member(member) = &target {
+            if !self.can_wait_for(id, member, now_ms) {
+                return Err(MeshError::not_found("member", member));
+            }
+        }
         if let Err(error) =
             WaitView::of_node(self.node, self.all_records()).admit(&address, &target)
         {

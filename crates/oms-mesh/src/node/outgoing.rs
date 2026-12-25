@@ -45,12 +45,35 @@ type Answer = Result<Option<ReplyBody>, MeshError>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WorkerEntryId(u64);
 
-/// A confirmed worker on another node tracked for credential renewals.
+/// Whether a tracked remote worker was confirmed by a signed `ReplyBody::Spawned` or retained
+/// speculatively because no signed answer arrived before a router error or link drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpawnConfirmation {
+    Confirmed(u64),
+    Uncertain(u64),
+}
+
+impl SpawnConfirmation {
+    fn seq(self) -> u64 {
+        match self {
+            Self::Confirmed(seq) | Self::Uncertain(seq) => seq,
+        }
+    }
+
+    fn confirmed_seq(self) -> Option<u64> {
+        match self {
+            Self::Confirmed(seq) => Some(seq),
+            Self::Uncertain(_) => None,
+        }
+    }
+}
+
+/// A worker on another node tracked for credential renewals.
 #[derive(Debug, Clone)]
 pub(super) struct TrackedWorker {
     id: WorkerEntryId,
-    /// Sequence number (`EnvelopeHeader::seq`) of the confirmed `SpawnWorker` envelope.
-    spawn_seq: u64,
+    /// Confirmation state and `EnvelopeHeader::seq` of the tracked `SpawnWorker` envelope.
+    confirmation: SpawnConfirmation,
     rights: WorkerRights,
 }
 
@@ -242,7 +265,7 @@ impl State {
     fn record_worker(
         &mut self,
         worker: MemberAddress,
-        spawn_seq: u64,
+        confirmation: SpawnConfirmation,
         rights: WorkerRights,
     ) -> Result<WorkerEntryId, MeshError> {
         let id = self.next_worker_id()?;
@@ -250,7 +273,7 @@ impl State {
             worker,
             TrackedWorker {
                 id,
-                spawn_seq,
+                confirmation,
                 rights,
             },
         );
@@ -259,7 +282,11 @@ impl State {
 
     fn has_newer_confirmed_spawn(&self, worker: &MemberAddress, spawn_seq: u64) -> bool {
         let in_workers = self.workers.iter().any(|(existing, tracked)| {
-            Self::same_remote_worker(existing, worker) && tracked.spawn_seq >= spawn_seq
+            Self::same_remote_worker(existing, worker)
+                && tracked
+                    .confirmation
+                    .confirmed_seq()
+                    .is_some_and(|seq| seq >= spawn_seq)
         });
         in_workers
             || self.ended_confirmed_spawns.iter().any(|(existing, seq)| {
@@ -314,11 +341,13 @@ impl State {
             .workers
             .iter()
             .filter(|(worker, _)| !running.contains(*worker))
-            .map(|(worker, tracked)| (worker.clone(), tracked.spawn_seq))
+            .map(|(worker, tracked)| (worker.clone(), tracked.confirmation.confirmed_seq()))
             .collect();
-        for (worker, spawn_seq) in ended {
+        for (worker, confirmed_seq) in ended {
             self.workers.remove(&worker);
-            self.note_ended_confirmed_spawn(worker, spawn_seq);
+            if let Some(spawn_seq) = confirmed_seq {
+                self.note_ended_confirmed_spawn(worker, spawn_seq);
+            }
         }
     }
 
@@ -331,7 +360,9 @@ impl State {
     fn remove_worker_if_entry(&mut self, worker: &MemberAddress, entry: WorkerEntryId) {
         if self.has_worker_entry(worker, entry) {
             if let Some(removed) = self.workers.remove(worker) {
-                self.note_ended_confirmed_spawn(worker.clone(), removed.spawn_seq);
+                if let Some(spawn_seq) = removed.confirmation.confirmed_seq() {
+                    self.note_ended_confirmed_spawn(worker.clone(), spawn_seq);
+                }
             }
         }
     }
@@ -500,9 +531,10 @@ impl Inner {
             _ => None,
         };
         match (state.pending.remove(&request), error) {
-            (Some(Pending::Letter(letter)), error) => {
+            (Some(Pending::Letter(mut letter)), error) => {
                 // Nobody has signed this, so the other node can have begun the work.
-                if letter.spawn.is_some() {
+                if let Some(pending_spawn) = letter.spawn.take() {
+                    self.record_uncertain_spawn(&mut state, pending_spawn);
                     state.prune_ended_confirmed_spawns();
                 }
                 match error {
@@ -540,12 +572,8 @@ impl Inner {
         let target = {
             let mut state = lock(&self.state);
             match state.pending.get(&request.seq) {
-                Some(Pending::Letter(letter)) if letter.is_over() => {
-                    if let Some(Pending::Letter(removed)) = state.pending.remove(&request.seq) {
-                        if removed.spawn.is_some() {
-                            state.prune_ended_confirmed_spawns();
-                        }
-                    }
+                Some(Pending::Letter(letter)) if letter.is_over() && letter.spawn.is_none() => {
+                    state.pending.remove(&request.seq);
                     None
                 }
                 Some(Pending::Letter(letter)) => Some(letter.outgoing.to.clone()),
@@ -567,15 +595,20 @@ impl Inner {
             return Ok(());
         };
         let had_spawn = letter.spawn.is_some();
-        if !letter.is_over() {
-            match checked {
-                Err(error) => self.settle(&mut state, *letter, Err(error)),
-                Ok(()) => match body {
-                    ReplyBody::WrongSession { session } if letter.can_go_to_next_run() => {
-                        letter.named_session = Some(session);
-                        self.repeat(&mut state, letter);
-                    }
-                    ReplyBody::WrongSession { .. } => {
+        let is_over = letter.is_over();
+        match checked {
+            Err(error) => {
+                if !is_over {
+                    self.settle(&mut state, *letter, Err(error));
+                }
+            }
+            Ok(()) => match body {
+                ReplyBody::WrongSession { session } if !is_over && letter.can_go_to_next_run() => {
+                    letter.named_session = Some(session);
+                    self.repeat(&mut state, letter);
+                }
+                ReplyBody::WrongSession { .. } => {
+                    if !is_over {
                         let error = MeshError::Remote {
                             code: ErrorCode::Unavailable,
                             message:
@@ -584,19 +617,23 @@ impl Inner {
                         };
                         self.settle(&mut state, *letter, Err(error));
                     }
-                    ReplyBody::Refused {
+                }
+                ReplyBody::Refused {
+                    code: ErrorCode::StaleCredential,
+                    message,
+                } if !is_over => {
+                    let error = MeshError::Remote {
                         code: ErrorCode::StaleCredential,
                         message,
-                    } => {
-                        let error = MeshError::Remote {
-                            code: ErrorCode::StaleCredential,
-                            message,
-                        };
-                        self.fail(&mut state, *letter, error);
+                    };
+                    self.fail(&mut state, *letter, error);
+                }
+                body => {
+                    if !is_over || matches!(body, ReplyBody::Spawned(_)) {
+                        self.settle(&mut state, *letter, Ok(Some(body)));
                     }
-                    body => self.settle(&mut state, *letter, Ok(Some(body))),
-                },
-            }
+                }
+            },
         }
         if had_spawn {
             state.prune_ended_confirmed_spawns();
@@ -750,11 +787,79 @@ impl Inner {
                         limit: MAX_WORKERS,
                     });
                 }
-                state.record_worker(confirmed.clone(), spawn_seq, pending_spawn.rights)?;
+                state.record_worker(
+                    confirmed.clone(),
+                    SpawnConfirmation::Confirmed(spawn_seq),
+                    pending_spawn.rights,
+                )?;
                 if rotated {
                     self.renew_workers(state, |worker, _| *worker == confirmed);
                 }
                 Ok(())
+            }
+        }
+    }
+
+    /// Retains a worker's rights when its `SpawnWorker` envelope ended without a signed reply from
+    /// the remote node (router error or dropped connection), so future renewals reach it if it did
+    /// start and evict it once its node refuses a renewal.
+    fn record_uncertain_spawn(&self, state: &mut State, pending_spawn: PendingSpawn) {
+        let worker = pending_spawn.worker.clone();
+        let spawn_seq = pending_spawn.seq;
+        if state.has_newer_confirmed_spawn(&worker, spawn_seq) {
+            return;
+        }
+        let Some(rotated) = self.parent_token_changed(state, &pending_spawn) else {
+            return;
+        };
+        let has_newer_entry = state.workers.iter().any(|(existing, tracked)| {
+            State::same_remote_worker(existing, &worker) && tracked.confirmation.seq() >= spawn_seq
+        });
+        if has_newer_entry {
+            return;
+        }
+        let prior = (!state.workers.contains_key(&worker))
+            .then(|| {
+                state
+                    .workers
+                    .keys()
+                    .find(|existing| State::same_remote_worker(existing, &worker))
+                    .cloned()
+            })
+            .flatten();
+        if let Some(prior) = prior {
+            state.workers.remove(&prior);
+        }
+        let fits = state.workers.contains_key(&worker) || state.workers.len() < MAX_WORKERS;
+        if !fits {
+            return;
+        }
+        if state
+            .record_worker(
+                worker.clone(),
+                SpawnConfirmation::Uncertain(spawn_seq),
+                pending_spawn.rights,
+            )
+            .is_ok()
+            && rotated
+            && state.link.is_some()
+        {
+            self.renew_workers(state, |candidate, _| *candidate == worker);
+        }
+    }
+
+    /// Extracts any in-flight `PendingSpawn` payloads from dropped `pending` entries (e.g. on link
+    /// disconnect) and retains their rights until confirmed or explicitly refused on renewal.
+    pub(super) fn retain_uncertain_spawns(
+        &self,
+        state: &mut State,
+        pending: &mut BTreeMap<u64, Pending>,
+    ) {
+        for entry in pending.values_mut() {
+            if let Pending::Letter(letter) = entry {
+                if let Some(pending_spawn) = letter.spawn.take() {
+                    self.record_uncertain_spawn(state, pending_spawn);
+                }
             }
         }
     }
@@ -1467,7 +1572,9 @@ mod tests {
                     format!("Filler{index}").parse().unwrap(),
                 );
                 if !state.workers.contains_key(&addr) {
-                    state.record_worker(addr, 0, template.clone()).unwrap();
+                    state
+                        .record_worker(addr, SpawnConfirmation::Confirmed(0), template.clone())
+                        .unwrap();
                 }
             }
             assert_eq!(state.workers.len(), MAX_WORKERS);
@@ -1804,7 +1911,7 @@ mod tests {
             let old_guest_entry = state
                 .record_worker(
                     old_guest_worker.clone(),
-                    1,
+                    SpawnConfirmation::Confirmed(1),
                     WorkerRights {
                         spawner: visitor_one.id().clone(),
                         giver: Some(visitor_one_key.clone()),
@@ -1818,7 +1925,7 @@ mod tests {
             state
                 .record_worker(
                     node_worker.clone(),
-                    2,
+                    SpawnConfirmation::Confirmed(2),
                     WorkerRights {
                         spawner: lead.id().clone(),
                         giver: None,
@@ -2922,7 +3029,10 @@ mod tests {
             assert!(!state.workers.contains_key(&remote_upper));
             let tracked = state.workers.get(&remote_lower).unwrap();
             assert_eq!(tracked.id, muted_entry_id);
-            assert_eq!(tracked.spawn_seq, muted_env.header.seq);
+            assert_eq!(
+                tracked.confirmation,
+                SpawnConfirmation::Confirmed(muted_env.header.seq)
+            );
             assert_eq!(tracked.rights.spawner.as_str(), "Muted");
             assert_eq!(tracked.rights.delegators, vec![muted.id().clone()]);
             assert!(tracked.rights.channels.is_empty());
@@ -2995,7 +3105,10 @@ mod tests {
                 .workers
                 .get(&in_flight_addr)
                 .expect("first confirmed worker should be recorded while newer spawn is pending");
-            assert_eq!(tracked.spawn_seq, old_in_flight_env.header.seq);
+            assert_eq!(
+                tracked.confirmation,
+                SpawnConfirmation::Confirmed(old_in_flight_env.header.seq)
+            );
             assert_eq!(tracked.rights.spawner.as_str(), "Lead");
             tracked.id
         };
@@ -3025,7 +3138,10 @@ mod tests {
             let state = lock(&lab.inner.state);
             let tracked = state.workers.get(&in_flight_addr).unwrap();
             assert_ne!(tracked.id, old_entry_id);
-            assert_eq!(tracked.spawn_seq, new_in_flight_env.header.seq);
+            assert_eq!(
+                tracked.confirmation,
+                SpawnConfirmation::Confirmed(new_in_flight_env.header.seq)
+            );
             assert_eq!(tracked.rights.spawner.as_str(), "Muted");
         }
 
@@ -3156,12 +3272,13 @@ mod tests {
             lock(&lab.inner.state)
                 .workers
                 .get(&protected_addr)
-                .map(|tracked| tracked.spawn_seq),
-            Some(protected_env.header.seq),
+                .map(|tracked| tracked.confirmation),
+            Some(SpawnConfirmation::Confirmed(protected_env.header.seq)),
             "ended guest gen1 late Spawned reply evicted newer gen2"
         );
 
-        // 5. A Spawned reply arriving after the caller gave up (`is_over()`) is dropped.
+        // 5. A Spawned reply arriving after the caller gave up (`is_over()`) still records the
+        //    worker so its credential is renewed on subsequent policy epochs.
         let abandoned_addr = MemberAddress::new(server_id, "Abandoned".parse().unwrap());
         let abandoned_handle = {
             let bus = lab.bus().clone();
@@ -3190,9 +3307,173 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(
-            !lock(&lab.inner.state).workers.contains_key(&abandoned_addr),
-            "expired/abandoned Spawned reply registered worker"
+        assert_eq!(
+            lock(&lab.inner.state)
+                .workers
+                .get(&abandoned_addr)
+                .map(|tracked| tracked.confirmation),
+            Some(SpawnConfirmation::Confirmed(abandoned_env.header.seq)),
+            "abandoned Spawned reply did not record running worker"
+        );
+        let epoch_four = harness
+            .mesh
+            .control_plane
+            .bump_policy_epoch()
+            .await
+            .unwrap();
+        let signed_policy = harness.mesh.control_plane.watch_policy().borrow().clone();
+        conn.writer
+            .send(&Frame::RevokeEpoch(Box::new((*signed_policy).clone())))
+            .await
+            .unwrap();
+        let mut saw_abandoned_renew = false;
+        timeout(SOON, async {
+            while !saw_abandoned_renew {
+                let env = next_envelope(&mut conn).await;
+                if env.header.to == EnvelopeTarget::Member(abandoned_addr.clone()) {
+                    let opened = env
+                        .open(&harness.mesh.control_plane.trust_root(), lab.bus().now_ms())
+                        .unwrap();
+                    let EnvelopeBody::RenewCredential(renewed) = opened.body else {
+                        panic!("expected RenewCredential, got {:?}", opened.body);
+                    };
+                    assert_eq!(renewed.grant().policy_epoch, epoch_four);
+                    saw_abandoned_renew = true;
+                }
+                conn.writer
+                    .send(&harness.reply_from(&harness.server, &env, &ReplyBody::Done))
+                    .await
+                    .unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn router_error_and_disconnect_during_spawn_keep_renewing_until_refused() {
+        let mut harness = SpawnRouter::start().await;
+        let (lab, mut conn) = harness.connect_lab().await;
+        let server_id = harness.server.node_id();
+        let lead = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+
+        let spawn_req = |name: &str| SpawnRequest {
+            member: MemberAddress::new(server_id, name.parse().unwrap()).into(),
+            role: "worker".parse().unwrap(),
+            model: None,
+            task: "work".parse().unwrap(),
+            channels: BTreeSet::new(),
+            capabilities: MeshCap::worker(),
+        };
+
+        // 1. Router returns Frame::Error while SpawnWorker is in flight: lab retains the worker's
+        //    rights, renews it on the next policy epoch, and drops it only once the remote node
+        //    explicitly refuses a renewal.
+        let router_err_addr = MemberAddress::new(server_id, "RouterLost".parse().unwrap());
+        let mut err_spawn = {
+            let bus = lab.bus().clone();
+            let from = lead.id().clone();
+            let req = spawn_req("RouterLost");
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let err_env = next_envelope(&mut conn).await;
+        conn.writer
+            .send(&Frame::Error {
+                request: Some(err_env.header.seq),
+                code: ErrorCode::Unavailable,
+                message: "peer unreachable".into(),
+            })
+            .await
+            .unwrap();
+        let outcome = timeout(SOON, &mut err_spawn).await.unwrap().unwrap();
+        assert!(matches!(
+            outcome,
+            Err(MeshError::Remote {
+                code: ErrorCode::Unavailable,
+                ..
+            })
+        ));
+        assert_eq!(
+            lock(&lab.inner.state)
+                .workers
+                .get(&router_err_addr)
+                .map(|tracked| tracked.confirmation),
+            Some(SpawnConfirmation::Uncertain(err_env.header.seq)),
+            "router error dropped uncertain worker before remote node refused renewal"
+        );
+
+        let epoch_two = harness
+            .mesh
+            .control_plane
+            .bump_policy_epoch()
+            .await
+            .unwrap();
+        let signed_policy = harness.mesh.control_plane.watch_policy().borrow().clone();
+        conn.writer
+            .send(&Frame::RevokeEpoch(Box::new((*signed_policy).clone())))
+            .await
+            .unwrap();
+        let renew_env = next_envelope(&mut conn).await;
+        let opened = renew_env
+            .open(&harness.mesh.control_plane.trust_root(), lab.bus().now_ms())
+            .unwrap();
+        assert_eq!(
+            opened.header.to,
+            EnvelopeTarget::Member(router_err_addr.clone())
+        );
+        let EnvelopeBody::RenewCredential(renewed) = opened.body else {
+            panic!("expected RenewCredential, got {:?}", opened.body);
+        };
+        assert_eq!(renewed.grant().policy_epoch, epoch_two);
+        // Remote node refuses the renewal -> now evicted.
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &renew_env,
+                &ReplyBody::Refused {
+                    code: ErrorCode::NotFound,
+                    message: "no such member".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, async {
+            while lock(&lab.inner.state)
+                .workers
+                .contains_key(&router_err_addr)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 2. Link disconnects while SpawnWorker is in flight: lab retains the worker's rights so
+        //    reconnecting immediately attempts renewal.
+        let drop_addr = MemberAddress::new(server_id, "LinkLost".parse().unwrap());
+        let mut drop_spawn = {
+            let bus = lab.bus().clone();
+            let from = lead.id().clone();
+            let req = spawn_req("LinkLost");
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let drop_env = next_envelope(&mut conn).await;
+        lab.inner.disconnect();
+        let drop_outcome = timeout(SOON, &mut drop_spawn).await.unwrap().unwrap();
+        assert!(matches!(drop_outcome, Err(MeshError::Closed)));
+        assert_eq!(
+            lock(&lab.inner.state)
+                .workers
+                .get(&drop_addr)
+                .map(|tracked| tracked.confirmation),
+            Some(SpawnConfirmation::Uncertain(drop_env.header.seq)),
+            "disconnect dropped uncertain worker before remote node refused renewal"
         );
     }
 
@@ -3370,8 +3651,8 @@ mod tests {
                 lock(&lab.inner.state)
                     .workers
                     .get(&gen1_addr)
-                    .map(|tracked| tracked.spawn_seq),
-                Some(gen1_env.header.seq),
+                    .map(|tracked| tracked.confirmation),
+                Some(SpawnConfirmation::Confirmed(gen1_env.header.seq)),
                 "confirmed gen1 worker was not recorded after unconfirmed parallel gen2 failed ({gen1_name})"
             );
             let renew_env = next_envelope(&mut conn).await;
@@ -3451,8 +3732,8 @@ mod tests {
             lock(&lab.inner.state)
                 .workers
                 .get(&worker_addr)
-                .map(|tracked| tracked.spawn_seq),
-            Some(first_env.header.seq),
+                .map(|tracked| tracked.confirmation),
+            Some(SpawnConfirmation::Confirmed(first_env.header.seq)),
             "first confirmed worker was not recorded while parallel spawn was pending"
         );
 
@@ -4004,7 +4285,11 @@ mod tests {
                 let addr =
                     MemberAddress::new(server_id, format!("ActiveFiller{index}").parse().unwrap());
                 state
-                    .record_worker(addr.clone(), 0, template.clone())
+                    .record_worker(
+                        addr.clone(),
+                        SpawnConfirmation::Confirmed(0),
+                        template.clone(),
+                    )
                     .unwrap();
                 live_records.push(crate::roster::MemberRecord {
                     member_id: addr.member,

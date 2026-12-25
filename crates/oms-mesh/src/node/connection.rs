@@ -276,11 +276,11 @@ impl Inner {
             let mut state = lock(&self.state);
             state.link = None;
             state.sessions.clear();
+            let mut pending = std::mem::take(&mut state.pending);
+            let stalled = std::mem::take(&mut state.stalled);
+            self.retain_uncertain_spawns(&mut state, &mut pending);
             state.ended_confirmed_spawns.clear();
-            (
-                std::mem::take(&mut state.pending),
-                std::mem::take(&mut state.stalled),
-            )
+            (pending, stalled)
         };
         drop((pending, stalled));
         self.bus.disconnect();
