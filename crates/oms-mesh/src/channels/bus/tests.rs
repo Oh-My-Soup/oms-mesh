@@ -1,3 +1,5 @@
+//! Behavior-named unit tests for [`ChannelBus`] rooms, mentions, waits, and credential renewals.
+
 use std::{future::ready, path::Path};
 
 use oms_sdk::FixedClock;
