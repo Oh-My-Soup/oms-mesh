@@ -1,6 +1,10 @@
 //! What the node receives from its router, and how it answers other nodes.
 
-use std::{collections::BTreeMap, future::Future, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    sync::Arc,
+};
 
 use oms_mesh_kernel::{MeshKernelError, SequenceGate};
 
@@ -121,8 +125,53 @@ impl Inner {
             Frame::RosterSync(sync) => {
                 // The router cannot give a node the name of another one.
                 sync.node.verify(&self.trust_root)?;
+                if sync.members.len() > MAX_MEMBERS_PER_NODE
+                    || sync.removed.len() > MAX_MEMBERS_PER_NODE
+                {
+                    return Err(MeshError::LimitReached {
+                        what: "members in one roster update",
+                        limit: MAX_MEMBERS_PER_NODE,
+                    });
+                }
                 self.note_session(&sync);
-                self.bus.apply_roster(*sync)
+
+                // A complete roster can be policy-filtered, so only explicit removals are hints
+                // that a tracked worker ended. A re-listed member wins over a contradictory hint.
+                // The hint is ephemeral and never weakens the signed spawn confirmation sequence.
+                let (removed, running) = if sync.left {
+                    (BTreeSet::new(), BTreeSet::new())
+                } else {
+                    let node = sync.node.node;
+                    let listed: BTreeSet<_> = sync
+                        .members
+                        .iter()
+                        .map(|record| record.member_id.clone())
+                        .collect();
+                    let removed = sync
+                        .removed
+                        .iter()
+                        .filter(|member| !listed.contains(*member))
+                        .cloned()
+                        .map(|member| MemberAddress::new(node, member))
+                        .collect();
+                    let running = sync
+                        .members
+                        .iter()
+                        .filter(|record| !record.state.has_ended())
+                        .map(crate::roster::MemberRecord::address)
+                        .collect();
+                    (removed, running)
+                };
+
+                // Serialize roster application with worker admission. `spawn_worker` takes these
+                // locks in the same state-then-roster order.
+                let mut state = lock(&self.state);
+                let applied = self.bus.apply_roster(*sync);
+                if applied.is_ok() {
+                    state.clear_router_removed_workers(&running);
+                    state.mark_router_removed_workers(&removed);
+                }
+                applied
             }
             Frame::RouterCredential(credential) => self.adopt_router_credential(&credential),
             Frame::WaitRefused {

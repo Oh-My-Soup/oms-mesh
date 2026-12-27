@@ -276,6 +276,7 @@ impl Inner {
             let mut state = lock(&self.state);
             state.link = None;
             state.sessions.clear();
+            state.clear_router_removed_hints();
             let mut pending = std::mem::take(&mut state.pending);
             let stalled = std::mem::take(&mut state.stalled);
             self.retain_uncertain_spawns(&mut state, &mut pending);
