@@ -300,7 +300,7 @@ async fn a_key_is_created_once_and_a_credential_for_it_can_be_read() {
         "token delegate {node} --caps discover --scope #ops --minutes 5"
     ))
     .await;
-    let token = format!("omsmesh-token1-{}", one.says("omsmesh-token1-").await);
+    let token = format!("omsmesh-token2-{}", one.says("omsmesh-token2-").await);
     one.quit().await;
     // The credential comes through the standard input, so other users cannot see it.
     let mut inspect = Program::start(command(&["token", "inspect"]));
@@ -314,6 +314,6 @@ async fn a_key_is_created_once_and_a_credential_for_it_can_be_read() {
         text.contains(node) && text.contains("discover on #ops")
     })
     .await;
-    let refused = run(&["token", "inspect", "omsmesh-token1-nonsense"]).await;
+    let refused = run(&["token", "inspect", "omsmesh-token2-nonsense"]).await;
     assert!(!refused.status.success());
 }

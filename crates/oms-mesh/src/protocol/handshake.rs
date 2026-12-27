@@ -446,6 +446,30 @@ mod tests {
         assert!(version.unwrap_err().to_string().contains("version"));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn version_one_is_refused_before_the_handshake_challenge() {
+        let result = accept_from(async |stream| {
+            let own = Own::new()?;
+            let hello = Hello {
+                version: 1,
+                key: identity(1).public_key(),
+                nonce: own.nonce,
+                temporary_key: own.temporary_key(),
+            };
+            send(stream, &hello).await
+        })
+        .await;
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                MeshError::Malformed { what: "handshake", reason }
+                    if reason == "protocol version 1 instead of 2"
+            ),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn an_unknown_client_cannot_send_long_messages() {
         let refused = accept_from(async |stream| {
