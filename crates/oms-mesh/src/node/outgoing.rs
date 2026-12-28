@@ -71,6 +71,8 @@ pub(super) struct TrackedWorker {
     id: WorkerEntryId,
     /// Confirmation state and `EnvelopeHeader::seq` of the tracked `SpawnWorker` envelope.
     confirmation: SpawnConfirmation,
+    /// Ephemeral hint from the current router; never weakens the signed confirmation sequence.
+    router_removed: bool,
     rights: WorkerRights,
 }
 
@@ -193,11 +195,6 @@ impl Uplink for NodeUplink {
         // missing from it and lose its renewals.
         let mut state = lock(&node.state);
         let members = node.bus.members();
-        let running: BTreeSet<_> = members
-            .iter()
-            .filter(|record| !record.state.has_ended())
-            .map(crate::roster::MemberRecord::address)
-            .collect();
         let ended: BTreeSet<_> = members
             .iter()
             .filter(|record| record.state.has_ended())
@@ -206,8 +203,21 @@ impl Uplink for NodeUplink {
         state.prune_ended_matching_workers(&spawn.worker, &ended);
         let in_flight = state.pending_spawn_count();
         if state.workers.len().saturating_add(in_flight) >= MAX_WORKERS {
-            state.prune_ended_workers(&running);
-            state.prune_over();
+            let running = members
+                .iter()
+                .filter(|record| !record.state.has_ended())
+                .map(crate::roster::MemberRecord::address)
+                .collect();
+            state.prune_ended_workers(&ended, &running);
+            node.retain_abandoned_spawns(&mut state);
+            if state
+                .workers
+                .len()
+                .saturating_add(state.pending_spawn_count())
+                >= MAX_WORKERS
+            {
+                state.prune_ended_workers(&ended, &running);
+            }
         }
         let in_flight = state.pending_spawn_count();
         let replaces_existing = state
@@ -279,6 +289,7 @@ impl State {
             TrackedWorker {
                 id,
                 confirmation,
+                router_removed: false,
                 rights,
             },
         );
@@ -382,17 +393,59 @@ impl State {
             .retain(|worker, seq| Self::has_older_pending_spawn(pending, worker, *seq));
     }
 
-    fn prune_ended_workers(&mut self, running: &BTreeSet<MemberAddress>) {
-        let ended: Vec<_> = self
+    /// A disconnect or a policy can hide a confirmed worker. Only an explicit end releases
+    /// its place. A speculative start, on the other hand, may never have reached the node.
+    fn prune_ended_workers(
+        &mut self,
+        ended: &BTreeSet<MemberAddress>,
+        running: &BTreeSet<MemberAddress>,
+    ) {
+        let to_remove: Vec<_> = self
             .workers
             .iter()
-            .filter(|(worker, _)| !running.contains(*worker))
+            .filter(|(worker, tracked)| match tracked.confirmation {
+                SpawnConfirmation::Confirmed(_) => {
+                    ended.contains(*worker)
+                        || (tracked.router_removed && !running.contains(*worker))
+                }
+                SpawnConfirmation::Uncertain(_) => !running.contains(*worker),
+            })
             .map(|(worker, tracked)| (worker.clone(), tracked.confirmation.confirmed_seq()))
             .collect();
-        for (worker, confirmed_seq) in ended {
+        for (worker, confirmed_seq) in to_remove {
             self.workers.remove(&worker);
             if let Some(spawn_seq) = confirmed_seq {
                 self.note_ended_confirmed_spawn(worker, spawn_seq);
+            }
+        }
+    }
+
+    pub(super) fn mark_router_removed_workers(&mut self, removed: &BTreeSet<MemberAddress>) {
+        for worker in removed {
+            if let Some(tracked) = self.workers.get_mut(worker) {
+                tracked.router_removed = true;
+            }
+        }
+    }
+
+    pub(super) fn clear_router_removed_workers(&mut self, running: &BTreeSet<MemberAddress>) {
+        for worker in running {
+            if let Some(tracked) = self.workers.get_mut(worker) {
+                tracked.router_removed = false;
+            }
+        }
+    }
+
+    pub(super) fn clear_router_removed_hints(&mut self) {
+        for tracked in self.workers.values_mut() {
+            tracked.router_removed = false;
+        }
+    }
+
+    fn clear_router_removed_if_entry(&mut self, worker: &MemberAddress, entry: WorkerEntryId) {
+        if let Some(tracked) = self.workers.get_mut(worker) {
+            if tracked.id == entry {
+                tracked.router_removed = false;
             }
         }
     }
@@ -427,16 +480,7 @@ impl State {
         in_pending.saturating_add(in_stalled)
     }
 
-    /// Drops pending and stalled entries whose caller has gone or whose deadline has elapsed.
-    fn prune_over(&mut self) {
-        self.prune_unawaited();
-        self.pending
-            .retain(|_, pending| !matches!(pending, Pending::Letter(letter) if letter.is_over()));
-        self.prune_ended_confirmed_spawns();
-    }
-
-    /// Like [`Self::prune_over`], but keeps every spawn that was sent. Its worker can still be
-    /// confirmed, and without its rights nobody would renew its credential.
+    /// Keep every sent spawn that can still be confirmed, even if its caller has gone.
     fn prune_unawaited(&mut self) {
         self.pending.retain(|_, pending| match pending {
             Pending::Letter(letter) => letter.spawn.is_some() || !letter.is_over(),
@@ -482,6 +526,20 @@ impl State {
 }
 
 impl Inner {
+    /// At the worker limit, settle abandoned starts as we would on a disconnect. Do this
+    /// after pruning the roster so that a new start has a chance to appear in it.
+    fn retain_abandoned_spawns(&self, state: &mut State) {
+        state.prune_unawaited();
+        let mut abandoned = state
+            .pending
+            .extract_if(.., |_, pending| {
+                matches!(pending, Pending::Letter(letter) if letter.spawn.is_some() && letter.is_over())
+            })
+            .collect();
+        self.retain_uncertain_spawns(state, &mut abandoned);
+        state.prune_ended_confirmed_spawns();
+    }
+
     /// Signs an envelope and puts it in line. Gives the letter back if that is not possible.
     fn post(
         &self,
@@ -783,6 +841,11 @@ impl Inner {
             (Interest::Worker { worker, entry }, _) if is_refused => {
                 state.remove_worker_if_entry(&worker, entry);
             }
+            // Only a remote-node-signed positive renewal reply disproves the current router's
+            // removal hint. Unsigned router acknowledgements settle with `Ok(None)` and must not.
+            (Interest::Worker { worker, entry }, Ok(Some(ReplyBody::Done))) => {
+                state.clear_router_removed_if_entry(&worker, entry);
+            }
             (Interest::Node, Err(error)) => {
                 self.report
                     .problem("a channel of this node is not shared with the mesh", &error);
@@ -900,6 +963,7 @@ mod tests {
         protocol::{
             Attached, Connection, IDLE_DEADLINE, RelayEnvelope, RelayReply, RouterAddress, accept,
         },
+        roster::MAX_MEMBERS_PER_NODE,
         text::Label,
         transport::{Endpoint, MeshListener},
     };
@@ -1471,7 +1535,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dead_or_stalled_pending_spawns_do_not_exhaust_the_worker_limit() {
+    async fn worker_limit_keeps_sent_spawns_but_discards_abandoned_stalled_retries() {
         let mut harness = SpawnRouter::start().await;
         let (lab, mut conn) = harness.connect_lab().await;
         let lead = lab
@@ -1543,8 +1607,7 @@ mod tests {
             assert_eq!(state.pending_spawn_count(), MAX_WORKERS);
         }
 
-        // Now all MAX_WORKERS pending/stalled spawns have closed callers (`is_over()`). A brand-new
-        // spawn must prune them and succeed rather than failing with LimitReached { limit: 256 }.
+        // Stalled retries can be discarded. The sent starts may already have succeeded.
         let bus = lab.bus().clone();
         let lead_id = lead.id().clone();
         let fresh_req = spawn_named("Fresh".into());
@@ -1556,16 +1619,32 @@ mod tests {
             .unwrap();
         let confirmed = timeout(SOON, &mut fresh).await.unwrap().unwrap().unwrap();
         assert_eq!(confirmed.member.as_str(), "Fresh");
+        {
+            let state = lock(&lab.inner.state);
+            assert_eq!(state.pending_spawn_count(), 0);
+            assert_eq!(state.workers.len(), pending_count + 1);
+            let ghost = MemberAddress::new(harness.desktop.node_id(), "Ghost0".parse().unwrap());
+            let tracked = state.workers.get(&ghost).unwrap();
+            assert!(matches!(
+                tracked.confirmation,
+                SpawnConfirmation::Uncertain(_)
+            ));
+            assert_eq!(&tracked.rights.spawner, lead.id());
+        }
 
-        // Control: live in-flight spawns (still awaited) still enforce MAX_WORKERS.
-        lock(&lab.inner.state).workers.clear();
-        let mut live_handles = Vec::with_capacity(MAX_WORKERS);
-        for index in 0..MAX_WORKERS {
+        // Only Fresh is confirmed. Reclaim the absent uncertain workers at the next limit.
+        let mut live_handles = Vec::with_capacity(MAX_WORKERS - 1);
+        for index in 1..MAX_WORKERS {
             let bus = lab.bus().clone();
             let lead_id = lead.id().clone();
             let req = spawn_named(format!("Live{index}"));
             live_handles.push(tokio::spawn(async move { bus.spawn(&lead_id, req).await }));
             let _ = next_envelope(&mut conn).await;
+        }
+        {
+            let state = lock(&lab.inner.state);
+            assert_eq!(state.workers.len(), 1);
+            assert!(state.workers.contains_key(&confirmed));
         }
         let overflow = lab
             .bus()
@@ -1584,6 +1663,465 @@ mod tests {
         );
         for handle in live_handles {
             handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_limit_rechecks_all_abandoned_sent_spawns_before_refusal() {
+        let mut harness = SpawnRouter::start().await;
+        let (lab, mut conn) = harness.connect_lab().await;
+        let lead = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let spawn_named = |name: String| SpawnRequest {
+            member: MemberAddress::new(harness.desktop.node_id(), name.parse().unwrap()).into(),
+            role: "guest".parse().unwrap(),
+            model: None,
+            task: "hello".parse().unwrap(),
+            channels: BTreeSet::new(),
+            capabilities: MeshCap::worker(),
+        };
+
+        for index in 0..MAX_WORKERS {
+            let bus = lab.bus().clone();
+            let lead_id = lead.id().clone();
+            let request = spawn_named(format!("Ghost{index}"));
+            let handle = tokio::spawn(async move { bus.spawn(&lead_id, request).await });
+            let _ = next_envelope(&mut conn).await;
+            handle.abort();
+            assert!(handle.await.is_err());
+        }
+        assert_eq!(lock(&lab.inner.state).pending_spawn_count(), MAX_WORKERS);
+
+        let bus = lab.bus().clone();
+        let lead_id = lead.id().clone();
+        let request = spawn_named("Fresh".to_owned());
+        let spawning = tokio::spawn(async move { bus.spawn(&lead_id, request).await });
+        let envelope = next_envelope(&mut conn).await;
+        conn.writer
+            .send(
+                &harness
+                    .reply_from_desktop(&envelope, &ReplyBody::Spawned("Fresh".parse().unwrap())),
+            )
+            .await
+            .unwrap();
+        let confirmed = timeout(SOON, spawning).await.unwrap().unwrap().unwrap();
+        assert_eq!(confirmed.member.as_str(), "Fresh");
+        let state = lock(&lab.inner.state);
+        assert_eq!(state.pending_spawn_count(), 0);
+        assert_eq!(state.workers.len(), 1);
+        assert!(state.workers.contains_key(&confirmed));
+    }
+
+    #[tokio::test]
+    async fn worker_limit_preserves_renewal_when_a_confirmed_workers_node_reconnects() {
+        let mut harness = SpawnRouter::start().await;
+        let (lab, mut conn) = harness.connect_lab().await;
+        let lead = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let desktop = harness.desktop.node_id();
+        let certificate = harness
+            .mesh
+            .control_plane
+            .issue(desktop)
+            .unwrap()
+            .certificate;
+        let roster = |left| {
+            Frame::RosterSync(Box::new(crate::protocol::RosterSync {
+                node: certificate.clone(),
+                session: 1,
+                complete: true,
+                members: Vec::new(),
+                removed: Vec::new(),
+                left,
+            }))
+        };
+        lab.inner.receive(roster(false)).await.unwrap();
+
+        let bus = lab.bus().clone();
+        let from = lead.id().clone();
+        let request = harness.spawn_request();
+        let spawning = tokio::spawn(async move { bus.spawn(&from, request).await });
+        let env = next_envelope(&mut conn).await;
+        let spawned = ReplyBody::Spawned("Visitor".parse().unwrap());
+        lab.inner
+            .receive(harness.reply_from_desktop(&env, &spawned))
+            .await
+            .unwrap();
+        let visitor = timeout(SOON, spawning).await.unwrap().unwrap().unwrap();
+        let server = harness.server.node_id();
+        {
+            let mut state = lock(&lab.inner.state);
+            let rights = state.workers.get(&visitor).unwrap().rights.clone();
+            for index in 1..MAX_WORKERS {
+                let addr = MemberAddress::new(server, format!("Filler{index}").parse().unwrap());
+                state
+                    .record_worker(addr, SpawnConfirmation::Confirmed(0), rights.clone())
+                    .unwrap();
+            }
+        }
+
+        lab.inner.receive(roster(true)).await.unwrap();
+        let mut overflow = harness.spawn_request();
+        overflow.member = MemberAddress::new(server, "Extra".parse().unwrap()).into();
+        let result = timeout(SOON, lab.bus().spawn(lead.id(), overflow))
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(MeshError::LimitReached {
+                limit: MAX_WORKERS,
+                ..
+            })
+        ));
+        assert_eq!(lock(&lab.inner.state).workers.len(), MAX_WORKERS);
+
+        lab.inner.receive(roster(false)).await.unwrap();
+        let renewal = next_envelope(&mut conn).await;
+        assert_eq!(renewal.header.to, EnvelopeTarget::Member(visitor));
+        let opened = renewal
+            .open(&harness.mesh.control_plane.trust_root(), lab.bus().now_ms())
+            .unwrap();
+        assert!(matches!(opened.body, EnvelopeBody::RenewCredential(_)));
+    }
+
+    #[tokio::test]
+    async fn explicit_roster_removal_defers_then_reclaims_a_confirmed_worker_slot() {
+        let mut harness = SpawnRouter::start().await;
+        let (lab, mut conn) = harness.connect_lab().await;
+        let lead = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let desktop = harness.desktop.node_id();
+        let certificate = harness
+            .mesh
+            .control_plane
+            .issue(desktop)
+            .unwrap()
+            .certificate;
+
+        let oversized = lab
+            .inner
+            .receive(Frame::RosterSync(Box::new(crate::protocol::RosterSync {
+                node: certificate.clone(),
+                session: 1,
+                complete: false,
+                members: Vec::new(),
+                removed: vec![MemberId::main(); MAX_MEMBERS_PER_NODE + 1],
+                left: false,
+            })))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            oversized,
+            MeshError::LimitReached {
+                limit: MAX_MEMBERS_PER_NODE,
+                ..
+            }
+        ));
+
+        lab.inner
+            .receive(Frame::RosterSync(Box::new(crate::protocol::RosterSync {
+                node: certificate.clone(),
+                session: 1,
+                complete: true,
+                members: Vec::new(),
+                removed: Vec::new(),
+                left: false,
+            })))
+            .await
+            .unwrap();
+
+        let bus = lab.bus().clone();
+        let from = lead.id().clone();
+        let request = harness.spawn_request();
+        let spawning = tokio::spawn(async move { bus.spawn(&from, request).await });
+        let env = next_envelope(&mut conn).await;
+        let spawned = ReplyBody::Spawned("Visitor".parse().unwrap());
+        lab.inner
+            .receive(harness.reply_from_desktop(&env, &spawned))
+            .await
+            .unwrap();
+        let visitor = timeout(SOON, spawning).await.unwrap().unwrap().unwrap();
+        let rights = lock(&lab.inner.state)
+            .workers
+            .get(&visitor)
+            .unwrap()
+            .rights
+            .clone();
+        {
+            let mut state = lock(&lab.inner.state);
+            for index in 1..MAX_WORKERS {
+                let addr = MemberAddress::new(
+                    harness.server.node_id(),
+                    format!("Filler{index}").parse().unwrap(),
+                );
+                state
+                    .record_worker(addr, SpawnConfirmation::Confirmed(0), rights.clone())
+                    .unwrap();
+            }
+            assert_eq!(state.workers.len(), MAX_WORKERS);
+        }
+
+        let visitor_record = crate::roster::MemberRecord {
+            member_id: visitor.member.clone(),
+            node_id: desktop,
+            role: Label::default(),
+            model: None,
+            state: crate::roster::MemberState::Idle,
+            channels: BTreeSet::new(),
+            capabilities: MeshCap::worker(),
+            waiting_for: None,
+            spawned_by: None,
+            updated_at_ms: 1,
+        };
+        // A contradictory removal hint cannot evict a member re-listed in the same frame.
+        lab.inner
+            .receive(Frame::RosterSync(Box::new(crate::protocol::RosterSync {
+                node: certificate.clone(),
+                session: 1,
+                complete: false,
+                members: vec![visitor_record.clone()],
+                removed: vec![visitor.member.clone()],
+                left: false,
+            })))
+            .await
+            .unwrap();
+        {
+            let state = lock(&lab.inner.state);
+            let tracked = state.workers.get(&visitor).unwrap();
+            assert!(matches!(
+                tracked.confirmation,
+                SpawnConfirmation::Confirmed(_)
+            ));
+            assert!(!tracked.router_removed);
+        }
+
+        // A policy-filtered complete roster can omit a live worker; omission alone is not an end.
+        lab.inner
+            .receive(Frame::RosterSync(Box::new(crate::protocol::RosterSync {
+                node: certificate.clone(),
+                session: 1,
+                complete: true,
+                members: Vec::new(),
+                removed: Vec::new(),
+                left: false,
+            })))
+            .await
+            .unwrap();
+        {
+            let state = lock(&lab.inner.state);
+            let tracked = state.workers.get(&visitor).unwrap();
+            assert!(matches!(
+                tracked.confirmation,
+                SpawnConfirmation::Confirmed(_)
+            ));
+            assert!(!tracked.router_removed);
+        }
+
+        let extra_request = || {
+            let mut request = harness.spawn_request();
+            request.member = MemberAddress::new(desktop, "Extra".parse().unwrap()).into();
+            request
+        };
+        assert!(matches!(
+            lab.bus().spawn(lead.id(), extra_request()).await,
+            Err(MeshError::LimitReached {
+                limit: MAX_WORKERS,
+                ..
+            })
+        ));
+
+        // An explicit router hint keeps the signed confirmation and sequence floor intact.
+        lab.inner
+            .receive(Frame::RosterSync(Box::new(crate::protocol::RosterSync {
+                node: certificate.clone(),
+                session: 1,
+                complete: false,
+                members: Vec::new(),
+                removed: vec![visitor.member.clone()],
+                left: false,
+            })))
+            .await
+            .unwrap();
+        {
+            let state = lock(&lab.inner.state);
+            let tracked = state.workers.get(&visitor).unwrap();
+            assert_eq!(state.workers.len(), MAX_WORKERS);
+            assert!(matches!(
+                tracked.confirmation,
+                SpawnConfirmation::Confirmed(_)
+            ));
+            assert!(tracked.router_removed);
+            assert!(state.has_newer_confirmed_spawn(&visitor, tracked.confirmation.seq()));
+        }
+
+        // An unsigned router acknowledgement settles the letter but cannot clear the hint.
+        {
+            let mut state = lock(&lab.inner.state);
+            lab.inner
+                .renew_workers(&mut state, |worker, _| *worker == visitor);
+        }
+        let acked_renewal = next_envelope(&mut conn).await;
+        lab.inner
+            .receive(Frame::Ack {
+                request: acked_renewal.header.seq,
+            })
+            .await
+            .unwrap();
+        assert!(
+            lock(&lab.inner.state)
+                .workers
+                .get(&visitor)
+                .unwrap()
+                .router_removed
+        );
+
+        // A remote-node-signed positive renewal reply does clear it.
+        {
+            let mut state = lock(&lab.inner.state);
+            lab.inner
+                .renew_workers(&mut state, |worker, _| *worker == visitor);
+        }
+        let signed_renewal = next_envelope(&mut conn).await;
+        lab.inner
+            .receive(harness.reply_from_desktop(&signed_renewal, &ReplyBody::Done))
+            .await
+            .unwrap();
+        assert!(
+            !lock(&lab.inner.state)
+                .workers
+                .get(&visitor)
+                .unwrap()
+                .router_removed
+        );
+
+        // A policy-filtered complete roster after signed recovery cannot reclaim it at capacity.
+        lab.inner
+            .receive(Frame::RosterSync(Box::new(crate::protocol::RosterSync {
+                node: certificate.clone(),
+                session: 1,
+                complete: true,
+                members: Vec::new(),
+                removed: Vec::new(),
+                left: false,
+            })))
+            .await
+            .unwrap();
+        assert!(matches!(
+            lab.bus().spawn(lead.id(), extra_request()).await,
+            Err(MeshError::LimitReached {
+                limit: MAX_WORKERS,
+                ..
+            })
+        ));
+
+        // Set the hint again so a later live listing exercises the second clearing path.
+        lab.inner
+            .receive(Frame::RosterSync(Box::new(crate::protocol::RosterSync {
+                node: certificate.clone(),
+                session: 1,
+                complete: false,
+                members: Vec::new(),
+                removed: vec![visitor.member.clone()],
+                left: false,
+            })))
+            .await
+            .unwrap();
+
+        // A later live listing clears the current router's hint.
+        lab.inner
+            .receive(Frame::RosterSync(Box::new(crate::protocol::RosterSync {
+                node: certificate.clone(),
+                session: 1,
+                complete: false,
+                members: vec![visitor_record.clone()],
+                removed: Vec::new(),
+                left: false,
+            })))
+            .await
+            .unwrap();
+        {
+            let state = lock(&lab.inner.state);
+            let tracked = state.workers.get(&visitor).unwrap();
+            assert!(!tracked.router_removed);
+            assert!(matches!(
+                tracked.confirmation,
+                SpawnConfirmation::Confirmed(_)
+            ));
+        }
+
+        // A subsequent `left` reconnect after re-listing also preserves the recovered worker.
+        lab.inner
+            .receive(Frame::RosterSync(Box::new(crate::protocol::RosterSync {
+                node: certificate.clone(),
+                session: 1,
+                complete: true,
+                members: Vec::new(),
+                removed: Vec::new(),
+                left: true,
+            })))
+            .await
+            .unwrap();
+        assert!(matches!(
+            lab.bus().spawn(lead.id(), extra_request()).await,
+            Err(MeshError::LimitReached {
+                limit: MAX_WORKERS,
+                ..
+            })
+        ));
+
+        // Re-list it before exercising the final explicit-removal eviction.
+        lab.inner
+            .receive(Frame::RosterSync(Box::new(crate::protocol::RosterSync {
+                node: certificate.clone(),
+                session: 2,
+                complete: false,
+                members: vec![visitor_record],
+                removed: Vec::new(),
+                left: false,
+            })))
+            .await
+            .unwrap();
+
+        // Mark it once more; capacity pressure may now reclaim the absent hinted worker.
+        lab.inner
+            .receive(Frame::RosterSync(Box::new(crate::protocol::RosterSync {
+                node: certificate,
+                session: 2,
+                complete: false,
+                members: Vec::new(),
+                removed: vec![visitor.member.clone()],
+                left: false,
+            })))
+            .await
+            .unwrap();
+        assert!(
+            lock(&lab.inner.state)
+                .workers
+                .get(&visitor)
+                .unwrap()
+                .router_removed
+        );
+
+        {
+            let mut state = lock(&lab.inner.state);
+            state.prune_ended_workers(&BTreeSet::new(), &BTreeSet::new());
+            assert!(!state.workers.contains_key(&visitor));
+            assert_eq!(state.workers.len(), MAX_WORKERS - 1);
         }
     }
 
@@ -3316,6 +3854,12 @@ mod tests {
         let mut harness = SpawnRouter::start().await;
         let (lab, mut conn) = harness.connect_lab().await;
         let server_id = harness.server.node_id();
+        let server_cert = harness
+            .mesh
+            .control_plane
+            .issue(server_id)
+            .unwrap()
+            .certificate;
         let lead = lab
             .bus()
             .register(MemberSpec {
@@ -3364,8 +3908,43 @@ mod tests {
             .unwrap();
         let confirmed_entry = lock(&lab.inner.state).workers.get(&worker_addr).unwrap().id;
 
-        // 2. While `server/Worker` is running, Muted attempts a duplicate spawn and gets a router
-        //    error: Lead's confirmed worker entry and rights must remain intact.
+        // 2. An explicit router removal below capacity leaves the signed confirmation and rights
+        //    intact. Muted then attempts a duplicate spawn and gets a router error.
+        lab.inner
+            .receive(Frame::RosterSync(Box::new(crate::protocol::RosterSync {
+                node: server_cert,
+                session: 1,
+                complete: false,
+                members: Vec::new(),
+                removed: vec![worker_addr.member.clone()],
+                left: false,
+            })))
+            .await
+            .unwrap();
+        {
+            let state = lock(&lab.inner.state);
+            let tracked = state.workers.get(&worker_addr).unwrap();
+            assert!(tracked.router_removed);
+            assert_eq!(
+                tracked.confirmation,
+                SpawnConfirmation::Confirmed(lead_env.header.seq)
+            );
+            assert_eq!(tracked.rights.caps, MeshCap::worker());
+        }
+        let removal_renewal = next_envelope(&mut conn).await;
+        lab.inner
+            .receive(Frame::Ack {
+                request: removal_renewal.header.seq,
+            })
+            .await
+            .unwrap();
+        assert!(
+            lock(&lab.inner.state)
+                .workers
+                .get(&worker_addr)
+                .unwrap()
+                .router_removed
+        );
         let mut muted_spawn = {
             let bus = lab.bus().clone();
             let from = muted.id().clone();
@@ -3398,27 +3977,25 @@ mod tests {
             );
             assert_eq!(tracked.rights.spawner.as_str(), "Lead");
             assert_eq!(tracked.rights.caps, MeshCap::worker());
+            assert!(tracked.router_removed);
         }
 
-        // 3. Lead itself attempts a duplicate spawn with narrowed DISCOVER-only caps and the link
-        //    disconnects before any reply: Lead's confirmed worker still retains its worker caps.
-        let mut narrowed_spawn = {
-            let bus = lab.bus().clone();
-            let from = lead.id().clone();
-            let req = spawn_req(MeshCap::DISCOVER);
-            tokio::spawn(async move { bus.spawn(&from, req).await })
-        };
-        let _narrowed_env = next_envelope(&mut conn).await;
-        lab.inner.disconnect();
-        assert!(
-            timeout(SOON, &mut narrowed_spawn)
-                .await
-                .unwrap()
-                .unwrap()
-                .is_err()
-        );
+        // 3. At capacity, disconnecting from this router clears its unsigned hint. A subsequent
+        //    policy-filtered empty roster therefore cannot reclaim the confirmed worker.
         {
-            let state = lock(&lab.inner.state);
+            let mut state = lock(&lab.inner.state);
+            let rights = state.workers.get(&worker_addr).unwrap().rights.clone();
+            for index in 1..MAX_WORKERS {
+                let addr = MemberAddress::new(server_id, format!("Filler{index}").parse().unwrap());
+                state
+                    .record_worker(addr, SpawnConfirmation::Confirmed(0), rights.clone())
+                    .unwrap();
+            }
+            assert_eq!(state.workers.len(), MAX_WORKERS);
+        }
+        lab.inner.disconnect();
+        {
+            let mut state = lock(&lab.inner.state);
             let tracked = state.workers.get(&worker_addr).unwrap();
             assert_eq!(tracked.id, confirmed_entry);
             assert_eq!(
@@ -3427,6 +4004,13 @@ mod tests {
             );
             assert_eq!(tracked.rights.spawner.as_str(), "Lead");
             assert_eq!(tracked.rights.caps, MeshCap::worker());
+            assert!(
+                !tracked.router_removed,
+                "disconnect did not clear the unsigned router removal hint"
+            );
+            state.prune_ended_workers(&BTreeSet::new(), &BTreeSet::new());
+            assert_eq!(state.workers.len(), MAX_WORKERS);
+            assert!(state.workers.contains_key(&worker_addr));
         }
     }
 
@@ -4390,11 +4974,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pruning_ended_workers_at_capacity_preserves_confirmed_spawn_floor_against_reordered_replies()
-     {
+    async fn pruning_router_removed_worker_preserves_spawn_floor_against_reordered_replies() {
         let mut harness = SpawnRouter::start().await;
         let (lab, mut conn) = harness.connect_lab().await;
         let server_id = harness.server.node_id();
+        let server_cert = harness
+            .mesh
+            .control_plane
+            .issue(server_id)
+            .unwrap()
+            .certificate;
+        // Establish the remote session before any workers exist so later roster updates do not
+        // enqueue unrelated renewal frames ahead of the capacity-pressure spawn.
+        lab.inner
+            .receive(Frame::RosterSync(Box::new(crate::protocol::RosterSync {
+                node: server_cert.clone(),
+                session: 1,
+                complete: false,
+                members: Vec::new(),
+                removed: Vec::new(),
+                left: false,
+            })))
+            .await
+            .unwrap();
 
         let lead = lab
             .bus()
@@ -4421,15 +5023,22 @@ mod tests {
         };
 
         let pruned_addr = MemberAddress::new(server_id, "Pruned".parse().unwrap());
-        // 1. Two parallel spawns for `Pruned`: withhold the older Lead spawn and confirm the newer
-        //    Muted spawn.
-        let mut old_spawn = {
+        // 1. Start two older Lead spawns for `Pruned`, withhold both, then confirm a newer Muted
+        //    spawn. One older reply is exercised before eviction and one after eviction.
+        let mut old_before_spawn = {
             let bus = lab.bus().clone();
             let from = lead.id().clone();
             let req = spawn_req("Pruned", MeshCap::ALL);
             tokio::spawn(async move { bus.spawn(&from, req).await })
         };
-        let old_env = next_envelope(&mut conn).await;
+        let old_before_env = next_envelope(&mut conn).await;
+        let mut old_after_spawn = {
+            let bus = lab.bus().clone();
+            let from = lead.id().clone();
+            let req = spawn_req("Pruned", MeshCap::ALL);
+            tokio::spawn(async move { bus.spawn(&from, req).await })
+        };
+        let old_after_env = next_envelope(&mut conn).await;
 
         let mut new_spawn = {
             let bus = lab.bus().clone();
@@ -4438,8 +5047,8 @@ mod tests {
             tokio::spawn(async move { bus.spawn(&from, req).await })
         };
         let new_env = next_envelope(&mut conn).await;
-        assert!(new_env.header.seq > old_env.header.seq);
-
+        assert!(old_after_env.header.seq > old_before_env.header.seq);
+        assert!(new_env.header.seq > old_after_env.header.seq);
         conn.writer
             .send(&harness.reply_from(
                 &harness.server,
@@ -4454,8 +5063,8 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // 2. Bump policy epoch so a resurrected `old_spawn` would immediately attempt a renewal
-        //    under Lead's rights; drain the legitimate renewal for Muted's `Pruned`.
+        // 2. Bump policy epoch so either resurrected older spawn would immediately attempt a
+        //    renewal under Lead's rights; drain the legitimate renewal for Muted's `Pruned`.
         let epoch_two = harness
             .mesh
             .control_plane
@@ -4470,13 +5079,13 @@ mod tests {
         let legit_renew = next_envelope(&mut conn).await;
         assert_eq!(legit_renew.token.grant().policy_epoch, epoch_two);
         assert_eq!(legit_renew.header.from.member.as_str(), "Muted");
-        conn.writer
-            .send(&harness.reply_from(&harness.server, &legit_renew, &ReplyBody::Done))
+        lab.inner
+            .receive(harness.reply_from(&harness.server, &legit_renew, &ReplyBody::Done))
             .await
             .unwrap();
 
-        // 3. Fill `state.workers` to MAX_WORKERS - 1 (with 1 in-flight `old_env`, total reaches
-        //    MAX_WORKERS) and publish a roster where every filler is running EXCEPT `Pruned`.
+        // 3. Fill `state.workers` to MAX_WORKERS - 1. The roster explicitly removes `Pruned`
+        //    without re-listing it, setting only the ephemeral router hint.
         let mut live_records = Vec::with_capacity(MAX_WORKERS - 2);
         {
             let mut state = lock(&lab.inner.state);
@@ -4508,34 +5117,90 @@ mod tests {
                 });
             }
             assert_eq!(state.workers.len(), MAX_WORKERS - 1);
-            assert_eq!(state.pending_spawn_count(), 1);
+            assert_eq!(state.pending_spawn_count(), 2);
         }
-        let server_cert = harness
-            .mesh
-            .control_plane
-            .issue(server_id)
-            .unwrap()
-            .certificate;
-        lab.bus()
-            .apply_roster(crate::protocol::RosterSync {
-                node: server_cert,
+        lab.inner
+            .receive(Frame::RosterSync(Box::new(crate::protocol::RosterSync {
+                node: server_cert.clone(),
                 session: 1,
                 complete: true,
                 members: live_records,
                 removed: Vec::new(),
                 left: false,
-            })
+            })))
+            .await
             .unwrap();
+        lab.inner
+            .receive(Frame::RosterSync(Box::new(crate::protocol::RosterSync {
+                node: server_cert,
+                session: 1,
+                complete: false,
+                members: Vec::new(),
+                removed: vec![pruned_addr.member.clone()],
+                left: false,
+            })))
+            .await
+            .unwrap();
+        {
+            let state = lock(&lab.inner.state);
+            let tracked = state.workers.get(&pruned_addr).unwrap();
+            assert!(tracked.router_removed);
+            assert_eq!(
+                tracked.confirmation,
+                SpawnConfirmation::Confirmed(new_env.header.seq)
+            );
+            assert_eq!(state.pending_spawn_count(), 2);
+        }
+        // 4. The first withheld older confirmation cannot overwrite the confirmed worker before
+        //    eviction, including its narrower Muted rights.
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &old_before_env,
+                &ReplyBody::Spawned("Pruned".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, &mut old_before_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        {
+            let state = lock(&lab.inner.state);
+            let tracked = state.workers.get(&pruned_addr).unwrap();
+            assert_eq!(
+                tracked.confirmation,
+                SpawnConfirmation::Confirmed(new_env.header.seq)
+            );
+            assert_eq!(tracked.rights.spawner.as_str(), "Muted");
+            assert_eq!(tracked.rights.caps, MeshCap::worker());
+            assert!(tracked.router_removed);
+            assert_eq!(state.pending_spawn_count(), 1);
+        }
 
-        // 4. Starting another worker hits MAX_WORKERS, evicting ended `Pruned` from `state.workers`
-        //    while preserving its confirmed `spawn_seq` floor because `old_env` is still pending.
+        assert!(
+            !lab.bus()
+                .members()
+                .iter()
+                .any(|record| record.address() == pruned_addr),
+            "explicit removal left the hinted worker in the running roster"
+        );
+
+        // 5. Starting another worker hits MAX_WORKERS, evicting hinted `Pruned` while preserving
+        //    its confirmed sequence floor because `old_after_env` is still pending.
         let mut next_spawn = {
             let bus = lab.bus().clone();
             let from = muted.id().clone();
             let req = spawn_req("NextWorker", MeshCap::worker());
             tokio::spawn(async move { bus.spawn(&from, req).await })
         };
-        let next_env = next_envelope(&mut conn).await;
+        let next_env = tokio::select! {
+            outcome = &mut next_spawn => {
+                panic!("capacity-pressure spawn ended before dispatch: {outcome:?}")
+            }
+            envelope = next_envelope(&mut conn) => envelope,
+        };
         {
             let state = lock(&lab.inner.state);
             assert!(!state.workers.contains_key(&pruned_addr));
@@ -4559,17 +5224,17 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // 5. Delivering the withheld older `Spawned("Pruned")` reply must NOT resurrect `Pruned`
-        //    in `state.workers` or emit a renewal from Lead, and must prune the floor afterward.
+        // 6. Delivering the second withheld older `Spawned("Pruned")` reply must NOT resurrect
+        //    `Pruned` or emit a renewal from Lead, and must prune the floor afterward.
         conn.writer
             .send(&harness.reply_from(
                 &harness.server,
-                &old_env,
+                &old_after_env,
                 &ReplyBody::Spawned("Pruned".parse().unwrap()),
             ))
             .await
             .unwrap();
-        timeout(SOON, &mut old_spawn)
+        timeout(SOON, &mut old_after_spawn)
             .await
             .unwrap()
             .unwrap()
@@ -4594,5 +5259,221 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn pruning_stopped_worker_at_capacity_preserves_confirmed_spawn_floor() {
+        let mut harness = SpawnRouter::start().await;
+        let (lab, mut conn) = harness.connect_lab().await;
+        let server_id = harness.server.node_id();
+        let lead = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let muted = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Muted".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let spawn_req = |name: &str, caps: MeshCap| SpawnRequest {
+            member: MemberAddress::new(server_id, name.parse().unwrap()).into(),
+            role: "worker".parse().unwrap(),
+            model: None,
+            task: "work".parse().unwrap(),
+            channels: BTreeSet::new(),
+            capabilities: caps,
+        };
+        let stopped_addr = MemberAddress::new(server_id, "Stopped".parse().unwrap());
+
+        let mut old_spawn = {
+            let bus = lab.bus().clone();
+            let from = lead.id().clone();
+            let request = spawn_req("Stopped", MeshCap::ALL);
+            tokio::spawn(async move { bus.spawn(&from, request).await })
+        };
+        let old_env = next_envelope(&mut conn).await;
+        let mut new_spawn = {
+            let bus = lab.bus().clone();
+            let from = muted.id().clone();
+            let request = spawn_req("Stopped", MeshCap::worker());
+            tokio::spawn(async move { bus.spawn(&from, request).await })
+        };
+        let new_env = next_envelope(&mut conn).await;
+        assert!(new_env.header.seq > old_env.header.seq);
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &new_env,
+                &ReplyBody::Spawned("Stopped".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, &mut new_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        {
+            let mut state = lock(&lab.inner.state);
+            let rights = state.workers.get(&stopped_addr).unwrap().rights.clone();
+            for index in 0..MAX_WORKERS {
+                if state.workers.len() >= MAX_WORKERS - 1 {
+                    break;
+                }
+                let filler =
+                    MemberAddress::new(server_id, format!("StoppedFiller{index}").parse().unwrap());
+                state
+                    .record_worker(filler, SpawnConfirmation::Confirmed(0), rights.clone())
+                    .unwrap();
+            }
+            assert_eq!(state.workers.len(), MAX_WORKERS - 1);
+            assert_eq!(state.pending_spawn_count(), 1);
+        }
+
+        let certificate = harness
+            .mesh
+            .control_plane
+            .issue(server_id)
+            .unwrap()
+            .certificate;
+        lab.bus()
+            .apply_roster(crate::protocol::RosterSync {
+                node: certificate,
+                session: 1,
+                complete: true,
+                members: vec![crate::roster::MemberRecord {
+                    member_id: stopped_addr.member.clone(),
+                    node_id: server_id,
+                    role: Label::default(),
+                    model: None,
+                    state: crate::roster::MemberState::Stopped,
+                    channels: BTreeSet::new(),
+                    capabilities: MeshCap::worker(),
+                    waiting_for: None,
+                    spawned_by: None,
+                    updated_at_ms: 1,
+                }],
+                removed: Vec::new(),
+                left: false,
+            })
+            .unwrap();
+
+        let mut next_spawn = {
+            let bus = lab.bus().clone();
+            let from = muted.id().clone();
+            let request = spawn_req("AfterStopped", MeshCap::worker());
+            tokio::spawn(async move { bus.spawn(&from, request).await })
+        };
+        let next_env = next_envelope(&mut conn).await;
+        {
+            let state = lock(&lab.inner.state);
+            assert!(!state.workers.contains_key(&stopped_addr));
+            assert_eq!(
+                state.ended_confirmed_spawns.get(&stopped_addr),
+                Some(&new_env.header.seq)
+            );
+        }
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &next_env,
+                &ReplyBody::Spawned("AfterStopped".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, &mut next_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &old_env,
+                &ReplyBody::Spawned("Stopped".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, &mut old_spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let state = lock(&lab.inner.state);
+        assert!(!state.workers.contains_key(&stopped_addr));
+        assert!(state.ended_confirmed_spawns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn disconnecting_same_spawner_duplicate_keeps_confirmed_worker_rights() {
+        let mut harness = SpawnRouter::start().await;
+        let (lab, mut conn) = harness.connect_lab().await;
+        let server_id = harness.server.node_id();
+        let lead = lab
+            .bus()
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker("Lead".parse().unwrap(), Label::default())
+            })
+            .unwrap();
+        let worker = MemberAddress::new(server_id, "Worker".parse().unwrap());
+        let spawn_req = |caps: MeshCap| SpawnRequest {
+            member: worker.clone().into(),
+            role: "worker".parse().unwrap(),
+            model: None,
+            task: "work".parse().unwrap(),
+            channels: BTreeSet::new(),
+            capabilities: caps,
+        };
+
+        let mut initial = {
+            let bus = lab.bus().clone();
+            let from = lead.id().clone();
+            let request = spawn_req(MeshCap::worker());
+            tokio::spawn(async move { bus.spawn(&from, request).await })
+        };
+        let initial_env = next_envelope(&mut conn).await;
+        conn.writer
+            .send(&harness.reply_from(
+                &harness.server,
+                &initial_env,
+                &ReplyBody::Spawned("Worker".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        timeout(SOON, &mut initial).await.unwrap().unwrap().unwrap();
+        let initial_entry = lock(&lab.inner.state).workers.get(&worker).unwrap().id;
+
+        let mut duplicate = {
+            let bus = lab.bus().clone();
+            let from = lead.id().clone();
+            let request = spawn_req(MeshCap::DISCOVER);
+            tokio::spawn(async move { bus.spawn(&from, request).await })
+        };
+        let _duplicate_env = next_envelope(&mut conn).await;
+        lab.inner.disconnect();
+        assert!(
+            timeout(SOON, &mut duplicate)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        let state = lock(&lab.inner.state);
+        let tracked = state.workers.get(&worker).unwrap();
+        assert_eq!(tracked.id, initial_entry);
+        assert_eq!(
+            tracked.confirmation,
+            SpawnConfirmation::Confirmed(initial_env.header.seq)
+        );
+        assert_eq!(tracked.rights.spawner.as_str(), "Lead");
+        assert_eq!(tracked.rights.caps, MeshCap::worker());
     }
 }
