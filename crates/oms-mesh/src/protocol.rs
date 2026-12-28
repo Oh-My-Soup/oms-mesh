@@ -32,7 +32,8 @@ pub use self::{
 };
 
 /// Raised when the messages change in a way that older programs do not understand.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// Version 2 signs the delegators of each attenuation, even when the list is empty.
+pub const PROTOCOL_VERSION: u16 = 2;
 /// Longest encrypted frame.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Longest message of the handshake.

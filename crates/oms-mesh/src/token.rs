@@ -14,7 +14,7 @@ use oms_mesh_kernel as kernel;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    address::{MemberAddress, MemberId, NodeName, printable},
+    address::{MemberAddress, MemberId, NodeName},
     canonical::Canonical,
     caps::MeshCap,
     error::MeshError,
@@ -29,8 +29,8 @@ pub const MAX_TOKEN_HOPS: usize = 8;
 pub const MAX_SCOPE_PATTERNS: usize = 40;
 /// Most delegating members recorded on a single delegation hop.
 pub const MAX_DELEGATORS_PER_HOP: usize = 64;
-/// The text before the digits of an encoded token.
-const TOKEN_PREFIX: &str = "omsmesh-token1-";
+/// Version 2 credentials sign the list of delegators on every hop.
+const TOKEN_PREFIX: &str = "omsmesh-token2-";
 /// Longest encoded token. The largest valid one has about 130 KiB.
 const MAX_TOKEN_TEXT_BYTES: usize = 256 * 1024;
 
@@ -344,7 +344,7 @@ impl FromStr for MeshToken {
         let digits = text.trim().strip_prefix(TOKEN_PREFIX).ok_or_else(|| {
             MeshError::malformed(
                 "credential",
-                &format!("`{}` does not begin with `{TOKEN_PREFIX}`", printable(text)),
+                &format!("expected `{TOKEN_PREFIX}`; run `token delegate` again"),
             )
         })?;
         let json =
@@ -548,6 +548,20 @@ mod tests {
         assert_eq!(verified.holder(), bob.node_id());
         assert_eq!(read.caps(), MeshCap::SEND_A2A);
         assert_eq!(read.not_after_ms(), 5_000);
+    }
+
+    #[test]
+    fn version_one_text_is_refused_even_with_a_valid_delegation_payload() {
+        let (control_plane, alice, bob) = (identity(1), identity(2), identity(3));
+        let token = root(&control_plane, &alice)
+            .attenuate(&alice, narrow(&bob))
+            .unwrap();
+        let encoded = token.encode().unwrap();
+        let payload = encoded.strip_prefix("omsmesh-token2-").unwrap();
+        let old = format!("omsmesh-token1-{payload}");
+        let error = old.parse::<MeshToken>().unwrap_err().to_string();
+        assert!(error.contains("omsmesh-token2-"));
+        assert!(!error.contains("omsmesh-token1-"));
     }
 
     #[test]
